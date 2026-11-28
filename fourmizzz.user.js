@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.05-worker
+// @version      0.6.06-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.05-worker";
+  const SCRIPT_VERSION = "0.6.06-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -3831,6 +3831,10 @@
         padding:11px;
         box-shadow:0 12px 28px rgba(0,0,0,.68);
       }
+      #fmz-gb-left-dock #fmz-gb-card:not(.fmz-player-page){
+        max-height:calc(100vh - 150px);
+        max-height:calc(100dvh - 150px);
+      }
       #fmz-gb-card.fmz-hud-enter{
         animation:fmzHudEnter .16s ease-out;
       }
@@ -3843,8 +3847,8 @@
         width:auto;
         max-width:none;
         height:auto;
-        max-height:calc(100vh - 76px);
-        max-height:calc(100dvh - 76px);
+        max-height:calc(100vh - 126px);
+        max-height:calc(100dvh - 126px);
         overflow-y:auto;
         overscroll-behavior:contain;
         -webkit-overflow-scrolling:touch;
@@ -4231,6 +4235,11 @@
           <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
           <button id="fmz-gb-st-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
         </div>
+      </div>
+
+      <div class="fmz-gb-summary" style="display:flex;flex-direction:column;gap:6px">
+        ${legendRow("ok", "<b>Bulle verte</b> = attaque possible")}
+        ${legendRow("no", "<b>Bulle rouge</b> = attaque échouée <span style=\"color:#94a3b8\">(hors 50–300 % maintenant ou à l'arrivée)</span>")}
       </div>
 
       ${renderSectionBlock("st_legend", "Légende", "", legendHtml, "", collapsedMap.st_legend !== undefined ? !!collapsedMap.st_legend : true)}
@@ -5250,9 +5259,31 @@
     }
   }
 
+  function handleOutsideClickCollapse(e) {
+    const anyOpen =
+      isGlobalBubbleOpen() || isConvoyBubbleOpen() || isAllianceBubbleOpen() ||
+      isStatsBubbleOpen() || isPlayersBubbleOpen();
+    if (!anyOpen) return;
+    const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+    const isOwnUi = (el) => el && el.id && (el.id === "fmz-gb-root" || el.id === "fmz-gb-left-dock");
+    let inside = path.some(isOwnUi);
+    if (!inside && !path.length && e.target && e.target.closest) {
+      inside = !!e.target.closest("#fmz-gb-root, #fmz-gb-left-dock");
+    }
+    if (inside) return;
+    setGlobalBubbleOpen(false);
+    setConvoyBubbleOpen(false);
+    setAllianceBubbleOpen(false);
+    setStatsBubbleOpen(false);
+    setPlayersBubbleOpen(false);
+    accountDrawerOpen = false;
+    renderGlobalBubble(true);
+  }
+
   function bindGlobalBubbleEvents() {
     if (document.body.dataset.fmzGbEventsBound === "1") return;
     document.body.dataset.fmzGbEventsBound = "1";
+    document.addEventListener("click", handleOutsideClickCollapse, true);
     document.addEventListener("click", handleGlobalBubbleClick);
     document.addEventListener("input", handleGlobalBubbleChange);
     document.addEventListener("change", handleGlobalBubbleChange);
