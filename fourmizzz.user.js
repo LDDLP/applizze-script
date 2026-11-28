@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.5.85-worker
+// @version      0.5.84-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
-// @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et roulette d'icônes fluide.
+// @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
 // @match        *://s5.fourmizzz.fr/*
 // @run-at       document-end
 // @grant        GM_xmlhttpRequest
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.5.85-worker";
+  const SCRIPT_VERSION = "0.5.84-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -36,7 +36,6 @@
   const IS_COMMERCE = PATH.includes("commerce.php");
   const IS_CONSTRUCTION = PATH.includes("construction.php");
   const IS_LABORATOIRE = PATH.includes("laboratoire.php");
-  const IS_MEMBERS_PAGE = PATH.includes("alliance.php") && (SEARCH.includes("membres") || HREF.includes("membres"));
 
   const OWN_ALLIANCE_TAG = "LDDLP";
 
@@ -100,9 +99,8 @@
   let selectedPlayerTab = "overview";
   let buildingHubTab = "buildings";
   let updateAvailableInfo = { available: false, remoteVersion: "" };
-  let wheelOpen = false;
-  let pendingRenderForce = false;
 
+  let lastLeftDockSig = "";
   let lastRootSig = "";
   let lastMembersTableSig = "";
   let lastConstructionSig = "";
@@ -343,6 +341,7 @@
       setTimeout(() => tag.remove(), 1850);
     }
   }
+
   function getDevUser() {
     try {
       const val = localStorage.getItem(STORAGE_KEYS.devUser);
@@ -440,7 +439,7 @@
 
   function readPageTextWithoutOwnUi() {
     const hidden = [];
-    document.querySelectorAll("#fmz-gb-root, #fmz-armee-badge-wrap, #fmz-celebration-layer").forEach((el) => {
+    document.querySelectorAll("#fmz-gb-root, #fmz-gb-left-dock, #fmz-armee-badge-wrap, #fmz-celebration-layer").forEach((el) => {
       hidden.push([el, el.style.visibility]);
       el.style.visibility = "hidden";
     });
@@ -1027,7 +1026,7 @@
     let total = 0;
     let rowsFound = 0;
     document.querySelectorAll("tr").forEach((tr) => {
-      if (tr.closest("#fmz-gb-root")) return;
+      if (tr.closest("#fmz-gb-root, #fmz-gb-left-dock")) return;
       const first = tr.querySelector("td, th");
       if (!first || !ATTACK_UNIT_LABELS.includes(foldName(first.textContent))) return;
       rowsFound += 1;
@@ -1158,6 +1157,7 @@
     }
     update();
   }
+
   let tdcChainCache = { at: 0, attacks: new Map(), hunts: new Map(), finalTdc: new Map() };
 
   function getTdcChains() {
@@ -1406,7 +1406,6 @@
       reason
     };
   }
-
   function resetAccountSession(newPseudo = "") {
     setStoredToken("");
     setStoredPassword("");
@@ -1901,6 +1900,7 @@
 
     return res;
   }
+
   function archiveFinishedHunts(activeList, now = Date.now()) {
     const activeIds = new Set((activeList || []).map((h) => String(h.sig || h.id)));
     const prevStored = readJsonArray(STORAGE_KEYS.hunts);
@@ -2253,7 +2253,7 @@
     if (!document.body || !isMembersPageView()) return 0;
 
     const tables = Array.from(document.querySelectorAll("table")).filter(
-      (tbl) => !(tbl.closest && tbl.closest("#fmz-gb-root"))
+      (tbl) => !(tbl.closest && (tbl.closest("#fmz-gb-root") || tbl.closest("#fmz-gb-left-dock")))
     );
     const currentSig = tables.map((t) => (t.innerText || "").trim()).join("||");
     if (!forceScan && currentSig && currentSig === lastMembersTableSig) {
@@ -2596,7 +2596,7 @@
 
   function findHuntAreaInput() {
     const inputs = Array.from(document.querySelectorAll("input[type='text'], input[type='number'], input:not([type])"))
-      .filter((el) => !(el.closest && el.closest("#fmz-gb-root")));
+      .filter((el) => !(el.closest && (el.closest("#fmz-gb-root") || el.closest("#fmz-gb-left-dock"))));
     for (const inp of inputs) {
       const ctx = ((inp.parentElement && inp.parentElement.innerText) || "") + " " + (inp.name || "") + " " + (inp.id || "");
       if (/cm(?:²|2)|terrain|superficie/i.test(ctx)) return inp;
@@ -2715,7 +2715,7 @@
       (e) => {
         const btn = e.target && e.target.closest ? e.target.closest("input[type='submit'], button") : null;
         if (!btn) return;
-        if (btn.closest && btn.closest("#fmz-gb-root")) return;
+        if (btn.closest && (btn.closest("#fmz-gb-root") || btn.closest("#fmz-gb-left-dock"))) return;
         const label = ((btn.value || btn.innerText || "")).trim();
         if (/lancer\s+la\s+chasse/i.test(label)) {
           handleLaunchAttempt(e);
@@ -3094,7 +3094,7 @@
     const swaps = [];
     try {
       document.body.querySelectorAll("img").forEach((img) => {
-        if (!img.parentNode || (img.closest && img.closest("#fmz-gb-root"))) return;
+        if (!img.parentNode || (img.closest && img.closest("#fmz-gb-root, #fmz-gb-left-dock"))) return;
         const tok = resourceTokenFromImg(img);
         if (!tok) return;
         const t = document.createTextNode(` ${tok} `);
@@ -3246,7 +3246,7 @@
     if (!IS_COMMERCE) return { filledCount: 0, totalVisibleFields: 0 };
 
     const isVisibleField = (el) => {
-      if (!el || (el.closest && el.closest("#fmz-gb-root"))) return false;
+      if (!el || (el.closest && (el.closest("#fmz-gb-root") || el.closest("#fmz-gb-left-dock")))) return false;
       const type = String(el.type || "").toLowerCase();
       if (["hidden", "submit", "button", "checkbox", "radio", "reset", "file", "image"].includes(type)) {
         return false;
@@ -3619,6 +3619,7 @@
       message: `✓ Convoi préparé vers ${destName}.`
     };
   }
+
   function formatTdcChangeBadge(label, beforeVal, afterVal, deltaVal) {
     if (beforeVal == null || beforeVal <= 0) {
       return `<span class="fmz-gb-tdc-delta fmz-gb-tdc-flat">${esc(label)} : ?</span>`;
@@ -3641,6 +3642,18 @@
     const style = document.createElement("style");
     style.id = "fmz-global-bubble-style";
     style.textContent = `
+      @keyframes fmzUpdateBlink {
+        0%, 100% {
+          background:rgba(153,27,27,.95);
+          border-color:#f87171;
+          color:#ffffff;
+        }
+        50% {
+          background:rgba(220,38,38,.98);
+          border-color:#fecaca;
+          color:#ffffff;
+        }
+      }
       @keyframes fmzHudEnter {
         from { opacity:0; }
         to { opacity:1; }
@@ -3685,7 +3698,7 @@
         background:rgba(6,78,59,.94);border:1px solid rgba(52,211,153,.75);color:#d1fae5;
       }
       #fmz-armee-badge-wrap{
-        position:fixed;right:12px;bottom:64px;z-index:10001;
+        position:fixed;right:12px;bottom:58px;z-index:10001;
         display:flex;align-items:center;gap:8px;
         font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;pointer-events:none;
       }
@@ -3707,121 +3720,63 @@
         width:16px;height:16px;border-radius:999px;
         background:rgba(52,211,153,.24);color:#6ee7b7;font-size:11px;font-weight:900;
       }
+      #fmz-gb-left-dock{
+        position:fixed;left:12px;bottom:14px;z-index:10000;
+        display:flex;flex-direction:column;align-items:flex-start;gap:6px;
+        font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;
+        font-size:12px;color:#e2e8f0;font-variant-numeric:tabular-nums;
+      }
       #fmz-gb-root{
-        position:fixed;right:14px;bottom:14px;z-index:10010;
+        position:fixed;right:12px;bottom:14px;z-index:10000;
         display:flex;flex-direction:column;align-items:flex-end;gap:8px;
         font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;
         font-size:12px;color:#e2e8f0;font-variant-numeric:tabular-nums;
       }
-      #fmz-gb-root.compact-page{
-        right:10px;bottom:10px;
+      #fmz-gb-root.has-armee-badge #fmz-gb-card{margin-bottom:44px}
+      #fmz-gb-root *, #fmz-gb-left-dock *{box-sizing:border-box}
+      .fmz-gb-dock{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+      .fmz-gb-fab{
+        display:inline-flex;align-items:center;gap:6px;text-decoration:none;
+        background:rgba(15,23,42,.95);
+        color:#e2e8f0;border:1px solid rgba(56,189,248,.35);
+        box-shadow:0 4px 12px rgba(0,0,0,.45);
+        border-radius:999px;padding:7px 11px;cursor:pointer;
+        font-weight:700;font-size:12px;user-select:none;
+        transition:background-color .14s ease,border-color .14s ease,color .14s ease;
       }
-      #fmz-gb-root.compact-page #fmz-gb-card{
-        width:min(320px, calc(100vw - 20px));
-        font-size:11px;
-        padding:9px;
-      }
-      #fmz-gb-root *, #fmz-gb-root *::before, #fmz-gb-root *::after{box-sizing:border-box}
-
-      .fmz-wheel-wrap{
-        position:relative;
-        width:48px;height:48px;
-        display:flex;align-items:center;justify-content:center;
-      }
-      .fmz-wheel-ring{
-        position:absolute;
-        right:0;bottom:0;
-        width:48px;height:48px;
-        pointer-events:none;
-      }
-      .fmz-wheel-wrap.open .fmz-wheel-ring{
-        pointer-events:auto;
-      }
-      .fmz-wheel-item{
-        position:absolute;
-        right:3px;bottom:3px;
-        width:42px;height:42px;
-        border-radius:999px;
-        display:inline-flex;align-items:center;justify-content:center;
-        text-decoration:none;
-        background:rgba(15,23,42,.97);
-        color:#f8fafc;
-        border:1px solid rgba(56,189,248,.45);
-        box-shadow:0 6px 16px rgba(0,0,0,.55);
-        cursor:pointer;
-        font-size:16px;
-        opacity:0;
-        transform:translate3d(0, 0, 0) scale(.55);
-        transition:transform .2s cubic-bezier(.22,1,.36,1),opacity .16s ease,background-color .14s ease,border-color .14s ease;
-        user-select:none;
-      }
-      .fmz-wheel-wrap.open .fmz-wheel-item{
-        opacity:1;
-        transform:translate3d(var(--wx, 0px), var(--wy, 0px), 0) scale(1);
-      }
-      .fmz-wheel-item:hover{
-        background:rgba(30,41,59,.99);
-        border-color:#22d3ee;
-      }
-      .fmz-wheel-item.active{
-        background:rgba(8,145,178,.92);
-        border-color:#67e8f9;
-        color:#ecfeff;
-      }
-      .fmz-wheel-item.alert{
-        background:rgba(153,27,27,.95);
-        border-color:#fca5a5;
-        color:#fff;
-      }
-      .fmz-wheel-item.needs-update{
-        background:rgba(153,27,27,.96);
-        border-color:#f87171;
+      .fmz-gb-fab:hover{
+        background:rgba(30,41,59,.98);
+        border-color:rgba(34,211,238,.7);
         color:#ffffff;
       }
-      .fmz-wheel-badge{
-        position:absolute;top:-4px;right:-4px;
-        min-width:17px;height:17px;padding:0 4px;
-        border-radius:999px;
-        display:inline-flex;align-items:center;justify-content:center;
-        background:#020617;color:#67e8f9;
-        border:1px solid rgba(56,189,248,.55);
-        font-size:10px;font-weight:800;line-height:1;
+      .fmz-gb-fab.alert{
+        background:rgba(127,29,29,.95);
+        border-color:rgba(248,113,113,.75);color:#fff;
       }
-      .fmz-wheel-item.alert .fmz-wheel-badge{
-        background:#7f1d1d;color:#fecaca;border-color:#fca5a5;
+      .fmz-gb-fab.convoy.active, .fmz-gb-fab.alliance.active, .fmz-gb-fab.stats.active, .fmz-gb-fab.players.active{
+        background:rgba(14,116,144,.85);
+        border-color:#22d3ee;color:#ecfeff;
       }
-      .fmz-wheel-main{
-        position:relative;z-index:2;
-        width:48px;height:48px;border-radius:999px;
-        display:inline-flex;align-items:center;justify-content:center;
-        background:rgba(15,23,42,.98);
-        color:#f8fafc;
-        border:1.5px solid rgba(34,211,238,.6);
-        box-shadow:0 8px 20px rgba(0,0,0,.62);
-        cursor:pointer;font-size:20px;user-select:none;
-        transition:transform .16s ease,background-color .14s ease,border-color .14s ease;
+      .fmz-gb-fab.update{
+        background:rgba(6,95,70,.92);
+        border-color:rgba(52,211,153,.55);color:#d1fae5;
       }
-      .fmz-wheel-main:hover{
-        background:rgba(30,41,59,.99);
-        border-color:#67e8f9;
+      .fmz-gb-fab.update:hover{border-color:#34d399;color:#fff}
+      .fmz-gb-fab.update.needs-update{
+        animation:fmzUpdateBlink 1.2s infinite ease-in-out;
       }
-      .fmz-wheel-main.alert{
-        background:rgba(153,27,27,.96);
-        border-color:#f87171;
+      .fmz-gb-pill{
+        display:inline-block;
+        background:rgba(2,6,23,.85);border:1px solid rgba(56,189,248,.35);border-radius:999px;
+        padding:1px 7px;font-size:11px;color:#67e8f9;font-weight:700;
       }
-      .fmz-wheel-wrap.open .fmz-wheel-main{
-        background:rgba(8,145,178,.95);
-        border-color:#a5f3fc;
-        transform:scale(1.04);
+      .fmz-gb-fab.alert .fmz-gb-pill{
+        background:rgba(69,10,10,.9);border-color:rgba(252,165,165,.6);color:#fecaca;
       }
-
       #fmz-gb-card, .fmz-gb-card{
-        width:min(368px, calc(100vw - 24px));
-        max-height:calc(100vh - 86px);
-        max-height:calc(100dvh - 86px);
+        width:min(372px, calc(100vw - 24px));
+        max-height:calc(100vh - 125px);
         overflow-y:auto;
-        overscroll-behavior:contain;
-        -webkit-overflow-scrolling:touch;
         background:rgba(13,20,36,.97) !important;
         color:#e2e8f0 !important;
         opacity:1 !important;
@@ -3838,19 +3793,19 @@
       }
       #fmz-gb-card.fmz-player-page{
         position:fixed;
-        top:58px;left:12px;right:12px;bottom:auto;
+        top:64px;left:12px;right:12px;bottom:auto;
         width:auto;
         max-width:none;
         height:auto;
-        max-height:calc(100vh - 72px);
-        max-height:calc(100dvh - 72px);
+        max-height:calc(100vh - 76px);
+        max-height:calc(100dvh - 76px);
         overflow-y:auto;
         overscroll-behavior:contain;
         -webkit-overflow-scrolling:touch;
         margin:0 !important;
-        z-index:10025;
+        z-index:10020;
         border-radius:16px;
-        padding:13px;
+        padding:14px;
       }
       .fmz-gb-head{
         display:flex;justify-content:space-between;align-items:center;
@@ -3969,7 +3924,7 @@
       .fmz-gb-sub{color:#94a3b8;font-size:11px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
       .fmz-gb-tdc{color:#cbd5e1;font-size:11px;margin-top:2px}
       .fmz-gb-tdc-line{display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin-top:4px;font-size:11px}
-      .fmz-gb-tdc-delta{display:inline-flex;align-items:center;gap:3px;font-weight:700;padding:1px 6px;border-radius:6px;max-width:100%;overflow-wrap:anywhere}
+      .fmz-gb-tdc-delta{display:inline-flex;align-items:center;gap:3px;font-weight:700;padding:1px 6px;border-radius:6px}
       .fmz-gb-tdc-down{color:#fca5a5;background:rgba(127,29,29,.45);border:1px solid rgba(248,113,113,.45)}
       .fmz-gb-tdc-up{color:#6ee7b7;background:rgba(6,78,59,.45);border:1px solid rgba(52,211,153,.45)}
       .fmz-gb-tdc-flat{color:#cbd5e1;background:rgba(30,41,59,.75);border:1px solid rgba(148,163,184,.25)}
@@ -4035,35 +3990,9 @@
       .fmz-gb-lvl-name{color:#e2e8f0;font-weight:700}
       .fmz-gb-lvl-val{color:#67e8f9;font-weight:800;margin-top:2px}
       .fmz-gb-lvl-prog{color:#fbbf24;font-size:10px;margin-top:2px;font-weight:700}
-
-      @media (max-width: 600px) {
-        #fmz-gb-root{
-          right:10px;bottom:10px;
-        }
-        .fmz-wheel-wrap{
-          width:42px;height:42px;
-        }
-        .fmz-wheel-ring{
-          width:42px;height:42px;
-        }
-        .fmz-wheel-main{
-          width:42px;height:42px;font-size:18px;
-        }
-        .fmz-wheel-item{
-          width:36px;height:36px;font-size:14px;right:3px;bottom:3px;
-        }
-        #fmz-gb-card, .fmz-gb-card{
-          width:min(312px, calc(100vw - 20px));
-          max-height:calc(100vh - 78px);
-          max-height:calc(100dvh - 78px);
-          padding:9px;
-          font-size:11px;
-        }
-      }
     `;
     (document.head || document.body).appendChild(style);
   }
-
   function renderSyncStatusHtml() {
     const st = String(syncStatus.state || "idle");
     return `<span class="fmz-gb-sync-badge ${esc(st)}">${esc(syncStatus.label)}</span>`;
@@ -4071,6 +4000,15 @@
 
   function ensureContainersAttached() {
     if (!document.body) return false;
+
+    let leftDock = document.getElementById("fmz-gb-left-dock");
+    if (!leftDock) {
+      leftDock = document.createElement("div");
+      leftDock.id = "fmz-gb-left-dock";
+      document.body.appendChild(leftDock);
+    } else if (!document.body.contains(leftDock)) {
+      document.body.appendChild(leftDock);
+    }
 
     let root = document.getElementById("fmz-gb-root");
     if (!root) {
@@ -4081,7 +4019,6 @@
       document.body.appendChild(root);
     }
 
-    root.classList.toggle("compact-page", !IS_MEMBERS_PAGE && window.innerWidth <= 920);
     ensureImportToastContainer();
 
     return true;
@@ -4195,6 +4132,8 @@
       legendRow("ok", "<b>Bulle verte</b> : tu peux l'attaquer. Il est dans la plage 50–300 % de ton TDC, maintenant et à ton arrivée.") +
       legendRow("no", "<b>Bulle rouge</b> : hors de portée maintenant, ou risque d'échec à ton arrivée (TDC trop petit ou trop grand).") +
       legendRow("na", "<b>Bulle grise</b> : ton compte, ou vérification impossible (TDC, VA ou coordonnées manquants).");
+
+    const flashClass = Date.now() < cardFlashUntil ? "fmz-import-flash" : "";
 
     return `
       <div class="fmz-gb-head">
@@ -4957,24 +4896,9 @@
     `;
   }
 
-  function isEditingInsideCard(root) {
-    const active = document.activeElement;
-    if (!active || !root || !root.contains(active)) return false;
-    const tag = String(active.tagName || "").toUpperCase();
-    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
-  }
-
   function renderGlobalBubble(forceRender = false) {
     injectGlobalBubbleStyles();
     if (!ensureContainersAttached()) return;
-
-    const root = document.getElementById("fmz-gb-root");
-    if (!root) return;
-
-    if (!forceRender && isEditingInsideCard(root)) {
-      pendingRenderForce = true;
-      return;
-    }
 
     const now = Date.now();
     const devUser = getDevUser();
@@ -4992,6 +4916,40 @@
     const isStatsOpen = isStatsBubbleOpen();
     const isPlayersOpen = isPlayersBubbleOpen();
     const collapsedMap = getCollapsedSections();
+
+    const leftDock = document.getElementById("fmz-gb-left-dock");
+    const root = document.getElementById("fmz-gb-root");
+    if (!leftDock || !root) return;
+
+    const updateBtnClass = `fmz-gb-fab update${updateAvailableInfo.available ? " needs-update" : ""}`;
+    const updateBtnLabel = updateAvailableInfo.available
+      ? `⬆️ MàJ (${esc(updateAvailableInfo.remoteVersion)})`
+      : "⬆️ MàJ script";
+    const updateBtnTitle = updateAvailableInfo.available
+      ? `Nouvelle version ${updateAvailableInfo.remoteVersion} disponible (actuelle : ${SCRIPT_VERSION})`
+      : `Script à jour (${SCRIPT_VERSION})`;
+
+    const leftDockHtml = `
+      <a id="fmz-gb-discord-fab" class="fmz-gb-fab" href="${esc(SHORTCUT_LINKS.discordUrl)}" target="_blank" rel="noopener noreferrer" title="Ouvrir Discord">
+        <span>💬 Discord</span>
+      </a>
+      <a id="fmz-gb-site-fab" class="fmz-gb-fab" href="${esc(SHORTCUT_LINKS.siteUrl)}" target="_blank" rel="noopener noreferrer" title="Ouvrir le site applizzz">
+        <span>🌐 Site</span>
+      </a>
+      <a id="fmz-gb-update-fab" class="${updateBtnClass}" href="${esc(SHORTCUT_LINKS.scriptUpdateUrl)}" target="_blank" rel="noopener noreferrer" title="${esc(updateBtnTitle)}">
+        <span>${updateBtnLabel}</span>
+      </a>
+      <button id="fmz-gb-stats-fab" class="fmz-gb-fab stats ${isStatsOpen ? "active" : ""}" type="button" title="Tableau de bord de l'alliance">
+        <span>📊 Tableau de bord</span>
+      </button>
+    `;
+
+    const leftDockSig = [
+      updateBtnClass,
+      updateBtnLabel,
+      updateBtnTitle,
+      isStatsOpen ? 1 : 0
+    ].join("##");
 
     const activeCardMode = isStatsOpen
       ? "stats"
@@ -5012,9 +4970,6 @@
       syncStatus.state,
       syncStatus.label,
       activeCardMode,
-      wheelOpen ? 1 : 0,
-      updateAvailableInfo.available ? 1 : 0,
-      updateAvailableInfo.remoteVersion || "",
       allianceAttackFilter,
       allianceAttackSort,
       JSON.stringify(collapsedMap),
@@ -5030,6 +4985,26 @@
       finishedHunts.map((h) => `${h.sig || h.id}:${h.area}`).join(";"),
       isStatsOpen || isPlayersOpen ? JSON.stringify(readAllianceTdcMap()) : ""
     ].join("##");
+
+    if (forceRender || leftDockSig !== lastLeftDockSig) {
+      leftDock.innerHTML = leftDockHtml;
+      lastLeftDockSig = leftDockSig;
+
+      const statsFab = leftDock.querySelector("#fmz-gb-stats-fab");
+      if (statsFab) {
+        statsFab.onclick = () => {
+          const next = !isStatsBubbleOpen();
+          setStatsBubbleOpen(next);
+          if (next) {
+            setPlayersBubbleOpen(false);
+            setGlobalBubbleOpen(false);
+            setConvoyBubbleOpen(false);
+            setAllianceBubbleOpen(false);
+          }
+          renderGlobalBubble(true);
+        };
+      }
+    }
 
     if (!forceRender && rootSig === lastRootSig && root.innerHTML.trim() !== "") {
       return;
@@ -5318,209 +5293,121 @@
       `;
     }
 
-    const isMobile = window.innerWidth <= 600;
-    const wheelEntries = [
-      {
-        id: "dome",
-        kind: "btn",
-        icon: "🐜",
-        title: `Dôme (${domeBadge})`,
-        active: isDomeOpen,
-        alert: incomingAttacks.length > 0,
-        badge: incomingAttacks.length > 0 ? String(incomingAttacks.length) : ""
-      },
-      {
-        id: "convoy",
-        kind: "btn",
-        icon: "🚚",
-        title: `Convois (${openRequestsCount} ouverte(s))`,
-        active: isConvoyOpen,
-        alert: false,
-        badge: openRequestsCount > 0 ? String(openRequestsCount) : ""
-      },
-      {
-        id: "alliance",
-        kind: "btn",
-        icon: "🛡️",
-        title: `Alliance (${allAllianceAttacks.length} attaque(s))`,
-        active: isAllianceOpen,
-        alert: allAllianceAttacks.length > 0,
-        badge: allAllianceAttacks.length > 0 ? String(allAllianceAttacks.length) : ""
-      },
-      {
-        id: "buildings",
-        kind: "btn",
-        icon: "🏗️",
-        title: "Bâtiments & Laboratoire",
-        active: isPlayersOpen && !selectedPlayerKey,
-        alert: false,
-        badge: ""
-      },
-      {
-        id: "stats",
-        kind: "btn",
-        icon: "📊",
-        title: `Tableau de bord ${OWN_ALLIANCE_TAG}`,
-        active: isStatsOpen,
-        alert: false,
-        badge: ""
-      },
-      {
-        id: "discord",
-        kind: "link",
-        icon: "💬",
-        title: "Discord",
-        href: SHORTCUT_LINKS.discordUrl
-      },
-      {
-        id: "site",
-        kind: "link",
-        icon: "🌐",
-        title: "Site",
-        href: SHORTCUT_LINKS.siteUrl
-      },
-      {
-        id: "update",
-        kind: "btn",
-        icon: "⬆️",
-        title: updateAvailableInfo.available
-          ? `MàJ script (${updateAvailableInfo.remoteVersion})`
-          : "Vérifier mise à jour script",
-        active: false,
-        alert: false,
-        needsUpdate: updateAvailableInfo.available,
-        badge: updateAvailableInfo.available ? "!" : ""
-      }
-    ];
-
-    const radius = isMobile ? 76 : 92;
-    const nItems = wheelEntries.length;
-    const wheelItemsHtml = wheelEntries
-      .map((item, idx) => {
-        const angleDeg = 90 + (idx * 90) / Math.max(1, nItems - 1);
-        const rad = (angleDeg * Math.PI) / 180;
-        const wx = -Math.round(Math.cos(rad) * radius);
-        const wy = -Math.round(Math.sin(rad) * radius);
-        const cls = [
-          "fmz-wheel-item",
-          item.active ? "active" : "",
-          item.alert ? "alert" : "",
-          item.needsUpdate ? "needs-update" : ""
-        ]
-          .filter(Boolean)
-          .join(" ");
-        const badgeHtml = item.badge
-          ? `<span class="fmz-wheel-badge">${esc(item.badge)}</span>`
-          : "";
-        if (item.kind === "link") {
-          return `<a class="${cls}" href="${esc(item.href)}" target="_blank" rel="noopener noreferrer" title="${esc(item.title)}" style="--wx:${wx}px;--wy:${wy}px">${item.icon}</a>`;
-        }
-        return `<button class="${cls}" type="button" data-wheel-menu="${esc(item.id)}" title="${esc(item.title)}" style="--wx:${wx}px;--wy:${wy}px">${item.icon}${badgeHtml}</button>`;
-      })
-      .join("");
-
-    const mainIcon = incomingAttacks.length > 0 ? "🛡️" : "🐜";
-    const mainAlertClass = incomingAttacks.length > 0 ? "alert" : "";
-
-    const prevCard = root.querySelector("#fmz-gb-card");
-    const prevScrollTop = prevCard ? prevCard.scrollTop : 0;
-    const hadCard = !!prevCard;
-
-    const cardHtml = innerCardHtml
-      ? `<div id="fmz-gb-card" class="fmz-gb-card ${cardExtraClass} ${!hadCard ? "fmz-hud-enter" : ""} ${now < cardFlashUntil ? "fmz-import-flash" : ""}">${innerCardHtml}</div>`
-      : "";
-
-    root.innerHTML = `
-      ${cardHtml}
-      <div class="fmz-wheel-wrap ${wheelOpen ? "open" : ""}" id="fmz-wheel-wrap">
-        <div class="fmz-wheel-ring">${wheelItemsHtml}</div>
-        <button class="fmz-wheel-main ${mainAlertClass}" id="fmz-wheel-toggle" type="button" aria-expanded="${wheelOpen ? "true" : "false"}" title="Menu du Dôme (roulette)">${mainIcon}</button>
+    const dockHtml = `
+      <div class="fmz-gb-dock">
+        <button id="fmz-gb-players-fab" class="fmz-gb-fab players ${isPlayersOpen ? "active" : ""}" type="button" title="Bâtiments et Laboratoire">
+          <span>🏗️ Bâtiment</span>
+        </button>
+        <button id="fmz-gb-alliance-fab" class="fmz-gb-fab alliance ${isAllianceOpen ? "active" : ""} ${allAllianceAttacks.length > 0 ? "alert" : ""}" type="button" title="Toutes les attaques de l'alliance">
+          <span>🛡️ Alliance</span>
+          <span class="fmz-gb-pill">${allAllianceAttacks.length}</span>
+        </button>
+        <button id="fmz-gb-convoy-fab" class="fmz-gb-fab convoy ${isConvoyOpen ? "active" : ""}" type="button" title="Demandes et convois">
+          <span>🚚 Convois</span>
+          <span class="fmz-gb-pill">${openRequestsCount}</span>
+        </button>
+        <button id="fmz-gb-fab" class="fmz-gb-fab ${incomingAttacks.length > 0 ? "alert" : ""}" type="button" title="Résumé Dôme de la Paix">
+          <span>Dôme</span>
+          <span class="fmz-gb-pill">${esc(domeBadge)}</span>
+        </button>
       </div>
     `;
 
-    lastRootSig = rootSig;
-
-    const nextCard = root.querySelector("#fmz-gb-card");
-    if (nextCard && prevScrollTop > 0) {
-      nextCard.scrollTop = prevScrollTop;
+    let dockEl = root.querySelector(".fmz-gb-dock");
+    if (!dockEl) {
+      root.insertAdjacentHTML("afterbegin", dockHtml);
+      dockEl = root.querySelector(".fmz-gb-dock");
+    } else {
+      dockEl.outerHTML = dockHtml;
+      dockEl = root.querySelector(".fmz-gb-dock");
     }
 
-    const wheelToggle = root.querySelector("#fmz-wheel-toggle");
-    if (wheelToggle) {
-      wheelToggle.onclick = (e) => {
-        e.stopPropagation();
-        wheelOpen = !wheelOpen;
+    let cardEl = root.querySelector("#fmz-gb-card");
+    if (!innerCardHtml) {
+      if (cardEl) cardEl.remove();
+      Array.from(root.children).forEach((ch) => {
+        if (ch !== dockEl) ch.remove();
+      });
+    } else if (!cardEl) {
+      const card = document.createElement("div");
+      card.id = "fmz-gb-card";
+      card.className = `fmz-gb-card fmz-hud-enter ${cardExtraClass}`.trim();
+      card.innerHTML = innerCardHtml;
+      root.insertBefore(card, dockEl);
+      cardEl = card;
+    } else {
+      const savedScrollTop = cardEl.scrollTop;
+      cardEl.className = `fmz-gb-card ${cardExtraClass}`.trim();
+      cardEl.innerHTML = innerCardHtml;
+      cardEl.scrollTop = savedScrollTop;
+    }
+
+    lastRootSig = rootSig;
+
+    const fabBtn = root.querySelector("#fmz-gb-fab");
+    if (fabBtn) {
+      fabBtn.onclick = () => {
+        const next = !isGlobalBubbleOpen();
+        setGlobalBubbleOpen(next);
+        if (next) {
+          setConvoyBubbleOpen(false);
+          setAllianceBubbleOpen(false);
+          setStatsBubbleOpen(false);
+          setPlayersBubbleOpen(false);
+        }
         renderGlobalBubble(true);
       };
     }
 
-    const closeAllPanels = () => {
-      setGlobalBubbleOpen(false);
-      setConvoyBubbleOpen(false);
-      setAllianceBubbleOpen(false);
-      setStatsBubbleOpen(false);
-      setPlayersBubbleOpen(false);
-    };
+    const convoyFab = root.querySelector("#fmz-gb-convoy-fab");
+    if (convoyFab) {
+      convoyFab.onclick = () => {
+        const next = !isConvoyBubbleOpen();
+        setConvoyBubbleOpen(next);
+        if (next) {
+          setGlobalBubbleOpen(false);
+          setAllianceBubbleOpen(false);
+          setStatsBubbleOpen(false);
+          setPlayersBubbleOpen(false);
+        }
+        renderGlobalBubble(true);
+      };
+    }
 
-    root.querySelectorAll("button[data-wheel-menu]").forEach((btn) => {
-      btn.onclick = async (e) => {
-        e.stopPropagation();
-        const menu = btn.dataset.wheelMenu;
-        wheelOpen = false;
-        if (menu === "dome") {
-          const next = !isGlobalBubbleOpen();
-          closeAllPanels();
-          setGlobalBubbleOpen(next);
-          renderGlobalBubble(true);
-        } else if (menu === "convoy") {
-          const next = !isConvoyBubbleOpen();
-          closeAllPanels();
-          setConvoyBubbleOpen(next);
-          renderGlobalBubble(true);
-        } else if (menu === "alliance") {
-          const next = !isAllianceBubbleOpen();
-          closeAllPanels();
-          setAllianceBubbleOpen(next);
-          renderGlobalBubble(true);
-        } else if (menu === "buildings") {
-          const next = !(isPlayersOpen && !selectedPlayerKey);
-          closeAllPanels();
+    const allianceFab = root.querySelector("#fmz-gb-alliance-fab");
+    if (allianceFab) {
+      allianceFab.onclick = () => {
+        const next = !isAllianceBubbleOpen();
+        setAllianceBubbleOpen(next);
+        if (next) {
+          setGlobalBubbleOpen(false);
+          setConvoyBubbleOpen(false);
+          setStatsBubbleOpen(false);
+          setPlayersBubbleOpen(false);
+        }
+        renderGlobalBubble(true);
+      };
+    }
+
+    const playersFab = root.querySelector("#fmz-gb-players-fab");
+    if (playersFab) {
+      playersFab.onclick = () => {
+        const next = !isPlayersBubbleOpen();
+        if (next) {
           selectedPlayerKey = "";
-          setPlayersBubbleOpen(next);
-          renderGlobalBubble(true);
-        } else if (menu === "stats") {
-          const next = !isStatsBubbleOpen();
-          closeAllPanels();
-          setStatsBubbleOpen(next);
-          renderGlobalBubble(true);
-        } else if (menu === "update") {
-          const info = await checkScriptUpdate(true);
-          if (info.available) {
-            window.open(SHORTCUT_LINKS.scriptUpdateUrl, "_blank", "noopener,noreferrer");
-            showImportedToast(`MàJ ${info.remoteVersion} disponible`);
-          } else {
-            showImportedToast(`À jour (${SCRIPT_VERSION})`);
-          }
-          renderGlobalBubble(true);
+          selectedPlayerTab = "overview";
+          buildingHubTab = "buildings";
         }
-      };
-    });
-
-    root.querySelectorAll("[data-toggle-sec]").forEach((hdr) => {
-      hdr.onclick = (e) => {
-        e.stopPropagation();
-        const key = hdr.dataset.toggleSec;
-        if (!key) return;
-        const secEl = hdr.closest(".fmz-gb-sec");
-        const isNowCollapsed = toggleSectionCollapsed(key);
-        if (secEl) {
-          secEl.classList.toggle("collapsed", isNowCollapsed);
-          const arrow = secEl.querySelector(".fmz-gb-sec-arrow");
-          if (arrow) arrow.textContent = isNowCollapsed ? "▸" : "▾";
+        setPlayersBubbleOpen(next);
+        if (next) {
+          setGlobalBubbleOpen(false);
+          setConvoyBubbleOpen(false);
+          setAllianceBubbleOpen(false);
+          setStatsBubbleOpen(false);
         }
-        lastRootSig = "";
+        renderGlobalBubble(true);
       };
-    });
+    }
 
     const closeBtn = root.querySelector("#fmz-gb-close");
     if (closeBtn) {
@@ -5574,34 +5461,34 @@
 
     root.querySelectorAll("[data-bh-tab]").forEach((btn) => {
       btn.onclick = () => {
-        buildingHubTab = btn.dataset.bhTab === "lab" ? "lab" : "buildings";
-        renderGlobalBubble(true);
-      };
-    });
-
-    root.querySelectorAll("[data-dashboard-player]").forEach((btn) => {
-      btn.onclick = () => {
-        const key = String(btn.dataset.dashboardPlayer || "");
-        if (!key) return;
-        selectedPlayerKey = key;
-        selectedPlayerTab = "overview";
-        setStatsBubbleOpen(false);
-        setPlayersBubbleOpen(true);
+        buildingHubTab = btn.dataset.bhTab || "buildings";
         renderGlobalBubble(true);
       };
     });
 
     root.querySelectorAll("[data-pl-tab]").forEach((btn) => {
       btn.onclick = () => {
-        const t = String(btn.dataset.plTab || "overview");
-        selectedPlayerTab = ["overview", "buildings", "lab"].includes(t) ? t : "overview";
+        selectedPlayerTab = btn.dataset.plTab || "overview";
+        renderGlobalBubble(true);
+      };
+    });
+
+    root.querySelectorAll("[data-dashboard-player]").forEach((btn) => {
+      btn.onclick = () => {
+        selectedPlayerKey = btn.dataset.dashboardPlayer || "";
+        selectedPlayerTab = "overview";
+        setStatsBubbleOpen(false);
+        setGlobalBubbleOpen(false);
+        setConvoyBubbleOpen(false);
+        setAllianceBubbleOpen(false);
+        setPlayersBubbleOpen(true);
         renderGlobalBubble(true);
       };
     });
 
     root.querySelectorAll("[data-al-filter]").forEach((btn) => {
       btn.onclick = () => {
-        allianceAttackFilter = btn.dataset.alFilter === "incoming" ? "incoming" : "all";
+        allianceAttackFilter = btn.dataset.alFilter || "all";
         renderGlobalBubble(true);
       };
     });
@@ -5609,136 +5496,86 @@
     const refreshBtn = root.querySelector("#fmz-gb-refresh");
     if (refreshBtn) {
       refreshBtn.onclick = async () => {
-        if (IS_HUNT_PAGE) reconcileHunts();
-        if (IS_ARMEE) reconcileArmeeAttacks();
-        if (IS_COMMERCE) reconcileCommerceConvoys();
-        if (IS_CONSTRUCTION) scrapeConstructionPage(true);
-        if (IS_LABORATOIRE) scrapeLaboratoirePage(true);
-        if (isMembersPageView()) scrapeAllianceMembersTdc(true);
+        runPageScans(true);
         await pullFromWorker(true);
+        checkScriptUpdate(true);
         renderGlobalBubble(true);
       };
     }
 
     const accBtn = root.querySelector("#fmz-gb-acc");
-    if (accBtn && !locked) {
+    if (accBtn) {
       accBtn.onclick = () => {
+        if (isSessionLocked()) return;
         accountDrawerOpen = !accountDrawerOpen;
         renderGlobalBubble(true);
       };
     }
 
-    const savePseudoBtn = root.querySelector("#fmz-gb-pseudo-save");
-    const pseudoInput = root.querySelector("#fmz-gb-pseudo-input");
-    if (savePseudoBtn && pseudoInput && !locked) {
-      const applyPseudo = async () => {
-        setDevUser(pseudoInput.value);
+    const saveBtn = root.querySelector("#fmz-gb-pseudo-save");
+    const pseudoInp = root.querySelector("#fmz-gb-pseudo-input");
+    if (saveBtn && pseudoInp) {
+      saveBtn.onclick = () => {
+        if (isSessionLocked()) return;
+        setDevUser(pseudoInp.value);
         accountDrawerOpen = false;
         renderGlobalBubble(true);
-        await pullFromWorker(true);
-        renderGlobalBubble(true);
+        pullFromWorker(true).then(() => renderGlobalBubble(true));
       };
-      savePseudoBtn.onclick = applyPseudo;
-      pseudoInput.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") applyPseudo();
-      });
     }
 
     const logoutBtn = root.querySelector("#fmz-gb-logout-btn");
-    if (logoutBtn && !locked) {
+    if (logoutBtn) {
       logoutBtn.onclick = () => {
-        resetAccountSession(pseudoInput ? pseudoInput.value : "");
-        accountDrawerOpen = true;
+        if (isSessionLocked()) return;
+        resetAccountSession();
+        accountDrawerOpen = false;
         renderGlobalBubble(true);
       };
     }
 
-    bindConvoyBubbleEvents(root);
-  }
+    root.querySelectorAll("[data-toggle-sec]").forEach((hdr) => {
+      hdr.onclick = () => {
+        const secKey = hdr.dataset.toggleSec;
+        if (!secKey) return;
+        const nowCollapsed = toggleSectionCollapsed(secKey);
+        const secBox = hdr.closest(".fmz-gb-sec");
+        const arrow = hdr.querySelector(".fmz-gb-sec-arrow");
+        if (secBox) secBox.classList.toggle("collapsed", nowCollapsed);
+        if (arrow) arrow.textContent = nowCollapsed ? "▸" : "▾";
+        lastRootSig = "";
+      };
+    });
 
-  document.addEventListener("click", (e) => {
-    if (!wheelOpen) return;
-    const wrap = document.getElementById("fmz-wheel-wrap");
-    if (wrap && !wrap.contains(e.target)) {
-      wheelOpen = false;
-      renderGlobalBubble(true);
+    if (isConvoyOpen) {
+      bindConvoyBubbleEvents(root);
     }
-  });
-
-  document.addEventListener("focusout", () => {
-    const root = document.getElementById("fmz-gb-root");
-    if (!root || !pendingRenderForce) return;
-    setTimeout(() => {
-      if (!isEditingInsideCard(root) && pendingRenderForce) {
-        pendingRenderForce = false;
-        renderGlobalBubble(true);
-      }
-    }, 80);
-  });
+  }
 
   function tickCountdownBadges() {
     const now = Date.now();
-    document.querySelectorAll(".fmz-gb-cd[data-cd]").forEach((el) => {
-      const arr = Number(el.dataset.cd || 0);
-      if (!arr) return;
-      const leftSec = Math.max(0, Math.ceil((arr - now) / 1000));
+    document.querySelectorAll("[data-cd]").forEach((el) => {
+      const target = Number(el.dataset.cd || 0);
+      if (!target) return;
+      const leftSec = Math.max(0, Math.ceil((target - now) / 1000));
       el.textContent = formatDuration(leftSec);
-      if (el.closest(".fmz-gb-lvl-prog")) return;
-      el.classList.remove("critical", "warn");
-      if (leftSec <= 15 * 60) {
-        el.classList.add("critical");
-      } else if (leftSec <= 30 * 60) {
-        el.classList.add("warn");
-      }
+      el.classList.toggle("critical", leftSec > 0 && leftSec <= 15 * 60);
+      el.classList.toggle("warn", leftSec > 0 && leftSec <= 30 * 60);
     });
+    if (IS_ACQUERIR_TERRAIN) {
+      updateAcquerirTerrainPreview();
+    }
   }
 
-  function refreshAll() {
+  function runPageScans(forceScan = false) {
+    removeLegacyRessourcesPanel();
     if (IS_HUNT_PAGE) {
-      removeLegacyRessourcesPanel();
       reconcileHunts();
-      if (IS_ACQUERIR_TERRAIN) {
-        updateAcquerirTerrainPreview();
-        setupAcquerirTerrainGuard();
-      }
     }
-    if (IS_ARMEE) {
-      reconcileArmeeAttacks();
+    if (IS_ACQUERIR_TERRAIN) {
+      setupAcquerirTerrainGuard();
     }
-    if (IS_ENNEMIE) {
-      setupAllianceAttackLimitBubble();
-    }
-    if (IS_COMMERCE) {
-      reconcileCommerceConvoys();
-    }
-    if (IS_CONSTRUCTION) {
-      scrapeConstructionPage(false);
-    }
-    if (IS_LABORATOIRE) {
-      scrapeLaboratoirePage(false);
-    }
-    if (isMembersPageView()) {
-      scrapeAllianceMembersTdc(false);
-    }
-    renderGlobalBubble();
-    tickCountdownBadges();
-  }
-
-  function init() {
-    cleanAllianceTdcMap();
-    injectGlobalBubbleStyles();
-    ensureContainersAttached();
-    renderGlobalBubble();
-
-    if (IS_HUNT_PAGE) {
-      removeLegacyRessourcesPanel();
-      reconcileHunts();
-      if (IS_ACQUERIR_TERRAIN) {
-        updateAcquerirTerrainPreview();
-        setupAcquerirTerrainGuard();
-      }
-    }
-    if (IS_ARMEE) {
+    if (IS_ATTACK_PAGE) {
       reconcileArmeeAttacks();
     }
     if (IS_ENNEMIE) {
@@ -5749,59 +5586,62 @@
       reconcileCommerceConvoys();
     }
     if (IS_CONSTRUCTION) {
-      scrapeConstructionPage(true);
+      scrapeConstructionPage(forceScan);
     }
     if (IS_LABORATOIRE) {
-      scrapeLaboratoirePage(true);
+      scrapeLaboratoirePage(forceScan);
     }
-    if (isMembersPageView()) {
-      scrapeAllianceMembersTdc(true);
-    }
+    scrapeAllianceMembersTdc(forceScan);
+    renderGlobalBubble();
+  }
 
-    renderGlobalBubble(true);
-    tickCountdownBadges();
-
-    pullFromWorker(false).then((changed) => {
-      if (changed) renderGlobalBubble(true);
-    });
-
-    checkScriptUpdate(false);
-
-    setInterval(refreshAll, 15000);
+  function init() {
+    cleanAllianceTdcMap();
+    ensureContainersAttached();
+    runPageScans(true);
     setInterval(tickCountdownBadges, 1000);
-    setInterval(() => {
-      pullFromWorker(false).then((changed) => {
-        if (changed) renderGlobalBubble(true);
+
+    let rescanTimer = null;
+    const scheduleDomRescan = () => {
+      if (rescanTimer) clearTimeout(rescanTimer);
+      rescanTimer = setTimeout(() => {
+        runPageScans(false);
+      }, 350);
+    };
+
+    if (document.body) {
+      const observer = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+          const targetEl = m.target && m.target.nodeType === 1 ? m.target : m.target && m.target.parentElement;
+          if (
+            targetEl &&
+            targetEl.closest &&
+            targetEl.closest("#fmz-gb-root, #fmz-gb-left-dock, #fmz-armee-badge-wrap, #fmz-celebration-layer, #fmz-alliance-attack-limit")
+          ) {
+            continue;
+          }
+          scheduleDomRescan();
+          break;
+        }
       });
-    }, 30000);
+      observer.observe(document.body, { childList: true, subtree: true });
+    }
+
+    setTimeout(() => {
+      pullFromWorker(true).then(() => renderGlobalBubble(true));
+      checkScriptUpdate(false);
+    }, 800);
+
+    setInterval(() => {
+      checkFinishedConvoysCelebration(Date.now());
+      pullFromWorker(false).then((updated) => {
+        if (updated) renderGlobalBubble(true);
+      });
+    }, 15000);
+
     setInterval(() => {
       checkScriptUpdate(false);
-    }, 10 * 60 * 1000);
-
-    window.addEventListener("storage", (e) => {
-      if (
-        e &&
-        [
-          STORAGE_KEYS.hunts,
-          STORAGE_KEYS.huntHistory,
-          STORAGE_KEYS.attacks,
-          STORAGE_KEYS.movements,
-          STORAGE_KEYS.convoyRequests,
-          STORAGE_KEYS.convoyLog,
-          STORAGE_KEYS.allianceTdc,
-          STORAGE_KEYS.allianceStats,
-          STORAGE_KEYS.playerProfiles
-        ].includes(e.key)
-      ) {
-        if (e.key === STORAGE_KEYS.convoyRequests) {
-          convoyRequests = readJsonArray(STORAGE_KEYS.convoyRequests);
-          convoyRequests.forEach((r) => {
-            if (!Array.isArray(r.deliveries)) r.deliveries = [];
-          });
-        }
-        renderGlobalBubble();
-      }
-    });
+    }, 15 * 60 * 1000);
   }
 
   if (document.readyState === "loading") {
