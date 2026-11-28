@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.04-worker
+// @version      0.6.05-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.04-worker";
+  const SCRIPT_VERSION = "0.6.05-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -3766,8 +3766,18 @@
         font-size:12px;color:#e2e8f0;font-variant-numeric:tabular-nums;
       }
       #fmz-gb-root.has-armee-badge #fmz-gb-card{margin-bottom:44px}
-      @media (max-width:640px){
-        #fmz-gb-left-dock{bottom:58px}
+      #fmz-gb-root, #fmz-gb-left-dock{
+        -webkit-text-size-adjust:100% !important;text-size-adjust:100% !important;
+      }
+      #fmz-gb-root #fmz-gb-card *, #fmz-gb-left-dock #fmz-gb-card *{
+        -webkit-text-size-adjust:100% !important;text-size-adjust:100% !important;
+      }
+      @media (max-width:430px){
+        #fmz-gb-left-dock{left:8px}
+        #fmz-gb-root{right:8px}
+        .fmz-gb-dock{gap:4px;flex-wrap:nowrap}
+        .fmz-gb-fab{padding:6px 8px;font-size:11px;gap:4px}
+        .fmz-gb-pill{padding:1px 6px;font-size:10px}
       }
       #fmz-gb-root *, #fmz-gb-left-dock *{box-sizing:border-box}
       .fmz-gb-dock{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end}
@@ -4241,6 +4251,63 @@
     `;
   }
 
+  // Carte de chasse unique (Dôme + fiche joueur) : TDC actuel, à l'arrivée, vols d'ici là.
+  function renderHuntCardHtml(h, now) {
+    const leftSec = Math.max(0, Math.ceil((Number(h.arrivalAt || 0) - now) / 1000));
+    const player = playerDisplayName(h.player || getDevUser());
+    const playerKey = normalizePseudo(player);
+    const gain = Math.max(0, Number(h.area) || 0);
+    const arrivalAt = Number(h.arrivalAt || 0);
+
+    const sim = getTdcChains();
+    const entry = sim.hunts.get(String(h.sig || h.id));
+    const baseNow = getPlayerTdc(player);
+    const beforeHunt = entry && entry.before > 0 ? entry.before : (baseNow > 0 ? baseNow : null);
+    const afterHunt = beforeHunt != null ? beforeHunt + gain : null;
+
+    let stolen = 0, stolenCount = 0, won = 0, wonCount = 0;
+    sim.attacks.forEach((ev) => {
+      if (!ev || ev.willFail || !(ev.taken > 0)) return;
+      if (Number(ev.item.arrivalAt || 0) > arrivalAt) return;
+      if (normalizePseudo(ev.item.target) === playerKey) { stolen += ev.taken; stolenCount++; }
+      else if (normalizePseudo(ev.item.attacker) === playerKey) { won += ev.taken; wonCount++; }
+    });
+
+    const arrivalTxt = h.arrivalLabel
+      ? esc(h.arrivalLabel)
+      : new Date(arrivalAt || now).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+
+    const badges = [];
+    if (baseNow > 0 && beforeHunt != null && beforeHunt !== baseNow) {
+      badges.push(formatTdcChangeBadge("D'ici l'arrivée", baseNow, beforeHunt, beforeHunt - baseNow));
+    }
+    if (beforeHunt != null) {
+      badges.push(formatTdcChangeBadge("Chasse", beforeHunt, afterHunt, gain));
+    }
+    const tdcBlock = badges.length
+      ? `<div class="fmz-gb-tdc-line">${badges.join("")}</div>`
+      : `<div class="fmz-gb-sub">TDC non chargé · <a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.membersUrl)}">ouvrir Membres</a></div>`;
+
+    const notes = [];
+    if (baseNow > 0) notes.push(`TDC actuel : ${formatNumber(baseNow)} cm²`);
+    if (stolen > 0) notes.push(`<span style="color:#fca5a5">Volé d'ici l'arrivée : -${formatNumber(stolen)} cm² (${stolenCount} attaque${stolenCount > 1 ? "s" : ""})</span>`);
+    else if (baseNow > 0) notes.push("Aucun vol prévu d'ici l'arrivée");
+    if (won > 0) notes.push(`<span style="color:#6ee7b7">Gagné en attaquant : +${formatNumber(won)} cm² (${wonCount})</span>`);
+    if (afterHunt != null) notes.push(`<b>TDC à l'arrivée : ${formatNumber(afterHunt)} cm²</b>`);
+
+    return `
+      <div class="fmz-gb-row">
+        <div class="fmz-gb-row-top">
+          <span>🏹 <b>${esc(player)}</b> · +${formatNumber(gain)} cm²</span>
+          <span class="fmz-gb-cd" data-cd="${arrivalAt}">${formatDuration(leftSec)}</span>
+        </div>
+        <div class="fmz-gb-sub">🕒 ${arrivalTxt}</div>
+        ${tdcBlock}
+        ${notes.map((n) => `<div class="fmz-gb-sub">${n}</div>`).join("")}
+      </div>
+    `;
+  }
+
   // Carte d'attaque unique, utilisée dans tous les menus (Attaques, Dôme, fiche joueur).
   function renderAttackCardHtml(a, now, devUser) {
     const leftSec = Math.max(0, Math.ceil((Number(a.arrivalAt || 0) - now) / 1000));
@@ -4579,17 +4646,9 @@
     const huntsHtml = !activeHunts.length
       ? `<div class="fmz-gb-empty">Aucune chasse en cours pour ${esc(displayName)}.</div>`
       : activeHunts
-          .map((h) => {
-            const leftSec = Math.max(0, Math.ceil((Number(h.arrivalAt || 0) - now) / 1000));
-            return `
-              <div class="fmz-gb-row">
-                <div class="fmz-gb-row-top">
-                  <span>🏹 +${formatNumber(h.area || 0)} cm²</span>
-                  <span class="fmz-gb-cd" data-cd="${h.arrivalAt}">${formatDuration(leftSec)}</span>
-                </div>
-              </div>
-            `;
-          })
+          .slice()
+          .sort((x, y) => Number(x.arrivalAt || 0) - Number(y.arrivalAt || 0))
+          .map((h) => renderHuntCardHtml(h, now))
           .join("");
 
     const renderConvoyRows = (list, emptyText) =>
@@ -4790,22 +4849,9 @@
         const huntsHtml = !myHunts.length
           ? `<div class="fmz-gb-empty">Aucune chasse en cours.</div>`
           : myHunts
-              .map((h) => {
-                const leftSec = Math.max(0, Math.ceil((Number(h.arrivalAt || 0) - now) / 1000));
-                const tdcSum = getHuntTdcSummary(h);
-                const tdcLine = tdcSum.hasTdc
-                  ? `<div class="fmz-gb-tdc-line">${formatTdcChangeBadge("TDC", tdcSum.beforeTdc, tdcSum.afterTdc, tdcSum.gainedTdc)}</div>`
-                  : "";
-                return `
-                  <div class="fmz-gb-row">
-                    <div class="fmz-gb-row-top">
-                      <span>🏹 +${formatNumber(h.area || 0)} cm²</span>
-                      <span class="fmz-gb-cd" data-cd="${h.arrivalAt}">${formatDuration(leftSec)}</span>
-                    </div>
-                    ${tdcLine}
-                  </div>
-                `;
-              })
+              .slice()
+              .sort((x, y) => Number(x.arrivalAt || 0) - Number(y.arrivalAt || 0))
+              .map((h) => renderHuntCardHtml(h, now))
               .join("");
 
         const convoysHtml = !myConvoyTotal
