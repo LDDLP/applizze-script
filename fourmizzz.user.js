@@ -41,6 +41,7 @@
 
   const SHORTCUT_LINKS = {
     discordUrl: "https://discord.com/app",
+    siteUrl: "https://applizzz.pages.dev/",
     membersUrl: "https://s5.fourmizzz.fr/alliance.php?Membres",
     scriptUpdateUrl: "https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js"
   };
@@ -92,7 +93,6 @@
   const RETRY_DELAY_MS = 60 * 1000;
   let lastSyncUpdatedAt = 0;
   let syncStatus = { state: "idle", label: "Prêt", at: 0 };
-  let accountStatusMessage = "";
   let allianceAttackFilter = "all";
   let allianceAttackSort = "time";
   let selectedPlayerKey = "";
@@ -169,6 +169,45 @@
     if (!norm) return false;
     LDDLP_KEYS.add(norm);
     return true;
+  }
+
+  function getAllianceMemberNamesSorted(extraNames = []) {
+    const byNorm = new Map();
+    const addName = (raw) => {
+      const clean = playerDisplayName(raw);
+      if (!isCleanPlayerName(clean)) return;
+      const norm = normalizePseudo(clean);
+      if (!norm) return;
+      if (!byNorm.has(norm)) {
+        byNorm.set(norm, clean);
+      }
+    };
+
+    (DEFAULT_PLAYERS || []).forEach((p) => addName(p && p.name));
+
+    try {
+      const tdcRaw = JSON.parse(localStorage.getItem(STORAGE_KEYS.allianceTdc) || "{}");
+      if (tdcRaw && typeof tdcRaw === "object") {
+        for (const [k, v] of Object.entries(tdcRaw)) {
+          if (!k || k.startsWith("_")) continue;
+          addName((v && v.pseudo) || k);
+        }
+      }
+    } catch (e) {}
+
+    try {
+      const stRaw = JSON.parse(localStorage.getItem(STORAGE_KEYS.allianceStats) || "null");
+      const top = stRaw && (stRaw.topPlayers || stRaw.ranking || stRaw.items);
+      if (Array.isArray(top)) {
+        for (const item of top) {
+          addName(item && (item.name || item.pseudo || item.player));
+        }
+      }
+    } catch (e) {}
+
+    (extraNames || []).forEach((n) => addName(n));
+
+    return Array.from(byNorm.values()).sort((a, b) => a.localeCompare(b, "fr"));
   }
 
   const TAB_ID = Math.random().toString(36).slice(2);
@@ -279,11 +318,14 @@
   }
 
   function isSessionLocked() {
-    return false;
+    return syncStatus.state === "ok" || !!getStoredToken();
   }
 
   function setSyncState(state, label) {
     syncStatus = { state, label, at: Date.now() };
+    if (isSessionLocked()) {
+      accountDrawerOpen = false;
+    }
   }
 
   function triggerCardImportFlash() {
@@ -321,21 +363,11 @@
       p.textContent = icon;
       const dx = (i - (icons.length - 1) / 2) * 26 + (Math.random() * 10 - 5);
       const dy = -58 - Math.random() * 34;
-      p.style.right = `${baseRight}px`;
-      p.style.bottom = `${baseBottom}px`;
-      p.style.setProperty("--dx", `${dx.toFixed(1)}px`);
-      p.style.setProperty("--dy", `${dy.toFixed(1)}px`);
-      p.style.animationDelay = `${i * 55}ms`;
-      layer.appendChild(p);
-      setTimeout(() => p.remove(), 1450);
-    });
-
-    if (labelText) {
-      const tag = document.createElement("div");
-      tag.className = `fmz-burst-label ${type === "convoy" ? "convoy" : "hunt"}`;
+      p.style.right = `${baseRight}px`; p.style.bottom = `${baseBottom}px`;
+      p.style.setProperty("--dx", `${dx.toFixed(1)}px`); p.style.setProperty("--dy", `${dy.toFixed(1)}px`);
+      p.style.animationDelay = `${i * 55}ms`; layer.appendChild(p); setTimeout(() => p.remove(), 1450); });  if (labelText) { const tag = document.createElement("div"); tag.className = `fmz-burst-label ${type === "convoy" ? "convoy" : "hunt"}`;
       tag.textContent = labelText;
-      tag.style.right = `${Math.max(16, baseRight - 32)}px`;
-      tag.style.bottom = `${baseBottom + 18}px`;
+      tag.style.right = `${Math.max(16, baseRight - 32)}px`; tag.style.bottom = `${baseBottom + 18}px`;
       layer.appendChild(tag);
       setTimeout(() => tag.remove(), 1850);
     }
@@ -360,6 +392,7 @@
   }
 
   function setDevUser(name) {
+    if (isSessionLocked()) return getDevUser();
     const clean = String(name || "").trim() || DEFAULT_DEV_USER;
     const changed = normalizePseudo(getDevUser()) !== normalizePseudo(clean);
     try {
@@ -593,7 +626,6 @@
       renderGlobalBubble(true);
     }
   }
-
   function readAllianceTdcMap() {
     try {
       const raw = localStorage.getItem(STORAGE_KEYS.allianceTdc);
@@ -1442,69 +1474,12 @@
     Object.keys(lastSentSig).forEach((k) => delete lastSentSig[k]);
     lastSyncUpdatedAt = 0;
     nextRetryAt = 0;
-    accountStatusMessage = "";
     if (newPseudo && String(newPseudo).trim()) {
       try {
         localStorage.setItem(STORAGE_KEYS.devUser, String(newPseudo).trim());
       } catch (e) {}
     }
     setSyncState("idle", "Déconnecté");
-  }
-
-  async function authenticateDirect(pseudoInput, passwordInput, actionMode = "login") {
-    const baseUrl = String(WORKER_CONFIG.endpoint || "").replace(/\/+$/, "");
-    const cleanPseudo = String(pseudoInput || "").trim();
-    const cleanPass = String(passwordInput || "").trim();
-
-    if (!baseUrl) {
-      accountStatusMessage = "⚠️ URL du Worker manquante.";
-      return { ok: false, error: accountStatusMessage };
-    }
-    if (!cleanPseudo) {
-      accountStatusMessage = "⚠️ Pseudo requis.";
-      return { ok: false, error: accountStatusMessage };
-    }
-    if (cleanPass.length < 4) {
-      accountStatusMessage = "⚠️ Mot de passe : 4 caractères minimum.";
-      return { ok: false, error: accountStatusMessage };
-    }
-
-    try {
-      localStorage.setItem(STORAGE_KEYS.devUser, cleanPseudo);
-    } catch (e) {}
-    setStoredToken("");
-    setStoredPassword(cleanPass);
-    Object.keys(lastSentSig).forEach((k) => delete lastSentSig[k]);
-    lastSyncUpdatedAt = 0;
-    nextRetryAt = 0;
-    promptedThisLoad = true;
-
-    const endpoint = actionMode === "register" ? "/api/auth/register" : "/api/auth/login";
-    setSyncState("syncing", actionMode === "register" ? "Inscription…" : "Connexion…");
-    renderGlobalBubble(true);
-
-    const res = await httpJsonRequest("POST", `${baseUrl}${endpoint}`, {
-      mode: "member",
-      pseudo: cleanPseudo,
-      password: cleanPass
-    });
-
-    if (res.ok && res.data && res.data.token) {
-      setStoredToken(res.data.token);
-      setStoredPassword(cleanPass);
-      accountDrawerOpen = false;
-      accountStatusMessage = actionMode === "register"
-        ? `✓ Compte créé et connecté (${cleanPseudo}).`
-        : `✓ Connecté (${cleanPseudo}).`;
-      await pullFromWorker(true);
-      renderGlobalBubble(true);
-      return { ok: true };
-    }
-
-    setSyncState("error", res.error || "Échec auth");
-    accountStatusMessage = `⚠️ ${res.error || "Échec de l'authentification."}`;
-    renderGlobalBubble(true);
-    return { ok: false, error: res.error || "Échec de l'authentification." };
   }
 
   function getStoredPassword() {
@@ -2579,7 +2554,6 @@
     }
     return count;
   }
-
   function extractHuntsFromPage() {
     const now = Date.now();
     const playerName = getDevUser();
@@ -2833,6 +2807,7 @@
       true
     );
   }
+
   function getIncomingAttacksForCurrentUser() {
     const now = Date.now();
     const meNorm = normalizePseudo(getDevUser());
@@ -3743,7 +3718,6 @@
     const diffAbs = Math.abs(rawDelta);
     return `<span class="fmz-gb-tdc-delta ${cls}">${esc(label)} : ${formatNumber(beforeVal)} → ${formatNumber(cleanAfter)} (${sign}${formatNumber(diffAbs)})</span>`;
   }
-
   function injectGlobalBubbleStyles() {
     if (!document.body && !document.head) return;
     if (document.getElementById("fmz-global-bubble-style")) return;
@@ -4112,6 +4086,7 @@
         background:rgba(8,145,178,.32) !important;color:#ecfeff !important;
         border-color:#22d3ee;
       }
+      /* Onglets et filtres : même hauteur, largeur égale, centrés, insensibles au CSS du jeu */
       .fmz-gb-tabs, .fmz-gb-filters{
         display:flex !important;flex-direction:row !important;align-items:stretch !important;
         gap:6px !important;width:100% !important;margin:0 0 10px 0 !important;padding:0 !important;
@@ -4310,6 +4285,7 @@
         ${legendRow("ok", "<b>Bulle verte</b> = attaque possible")}
         ${legendRow("no", "<b>Bulle rouge</b> = attaque échouée <span style=\"color:#94a3b8\">(hors 50–300 % maintenant ou à l'arrivée)</span>")}
       </div>
+
 
       <div class="fmz-gb-status-bar">
         ${renderSyncStatusHtml()}
@@ -4651,6 +4627,7 @@
       ${msgHtml}
     `;
   }
+
   function renderPlayersPageHtml(devUser, now) {
     const key = normalizePseudo(selectedPlayerKey || devUser);
     const tdcMap = readAllianceTdcMap();
@@ -4898,29 +4875,27 @@
     let cardHtml = "";
     if (!playersOpen) {
       if (domeOpen) {
-        const storedPass = getStoredPassword();
-        const isAuthActive = !!getStoredToken() && syncStatus.state === "ok";
-        const accountBoxHtml = accountDrawerOpen
-          ? `
-            <div class="fmz-gb-account-box">
-              <div class="fmz-gb-sub" style="margin-top:0;color:#cbd5e1">
-                Compte actif : <b>${esc(devUser)}</b> ${isAuthActive ? '<span style="color:#34d399">● connecté</span>' : '<span style="color:#94a3b8">○ non connecté</span>'}
+        const pseudoOptions = getAllianceMemberNamesSorted([devUser]);
+        const activeNorm = normalizePseudo(devUser);
+        const accountBoxHtml =
+          accountDrawerOpen && !isSessionLocked()
+            ? `
+              <div class="fmz-gb-account-box">
+                <div class="fmz-gb-sub" style="margin-top:0;color:#cbd5e1">Pseudo actif : <b>${esc(devUser)}</b></div>
+                <div class="fmz-gb-account-row">
+                  <select id="fmz-gb-pseudo-input" class="fmz-gb-account-input" aria-label="Choisir un pseudo de l'alliance">
+                    ${pseudoOptions
+                      .map(
+                        (pName) =>
+                          `<option value="${esc(pName)}" ${normalizePseudo(pName) === activeNorm ? "selected" : ""}>${esc(pName)}</option>`
+                      )
+                      .join("")}
+                  </select>
+                  <button id="fmz-gb-pseudo-save" class="fmz-gb-btn primary" type="button">OK</button>
+                </div>
               </div>
-              <label class="fmz-gb-lbl">Pseudo</label>
-              <input id="fmz-gb-pseudo-input" class="fmz-gb-account-input" type="text" value="${esc(devUser)}" placeholder="Ton pseudo Fourmizzz">
-              <label class="fmz-gb-lbl">Mot de passe (4 car. min)</label>
-              <input id="fmz-gb-pass-input" class="fmz-gb-account-input" type="password" value="${esc(storedPass)}" placeholder="Mot de passe">
-              <div class="fmz-gb-actions">
-                <button id="fmz-gb-auth-login" class="fmz-gb-btn primary" type="button">🔑 Connexion</button>
-                <button id="fmz-gb-auth-register" class="fmz-gb-btn accent" type="button">✨ Inscription</button>
-              </div>
-              <div class="fmz-gb-actions">
-                <button id="fmz-gb-auth-logout" class="fmz-gb-btn" type="button">🚪 Déconnexion</button>
-              </div>
-              ${accountStatusMessage ? `<div class="fmz-gb-msg ${accountStatusMessage.startsWith("⚠️") ? "warn" : ""}">${esc(accountStatusMessage)}</div>` : ""}
-            </div>
-          `
-          : "";
+            `
+            : "";
 
         const attacksHtml = !myAttacks.length
           ? `<div class="fmz-gb-empty">Aucune attaque envoyée en cours.</div>`
@@ -4961,14 +4936,18 @@
             <div class="fmz-gb-head">
               <b>🏛️ Dôme · ${esc(devUser)}</b>
               <div class="fmz-gb-head-actions">
-                <button id="fmz-gb-account-btn" class="fmz-gb-btn" type="button" title="Connexion / Inscription / Compte">👤</button>
+                ${
+                  !isSessionLocked()
+                    ? `<button id="fmz-gb-account-btn" class="fmz-gb-btn" type="button" title="Changer de pseudo">👤</button>`
+                    : ""
+                }
                 <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
                 <button id="fmz-gb-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
               </div>
             </div>
             <div class="fmz-gb-status-bar">
               ${renderSyncStatusHtml()}
-              <span style="color:#94a3b8">${esc(OWN_ALLIANCE_TAG)} · Worker</span>
+              <a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.siteUrl)}" target="_blank" rel="noopener noreferrer">🌐 Site</a>
             </div>
             ${accountBoxHtml}
             ${renderSectionBlock("dome_hunts", "🏹 Mes chasses", myHunts.length, huntsHtml, "hunt", !!collapsedMap.dome_hunts)}
@@ -4993,7 +4972,6 @@
       allianceOpen ? "1" : "0",
       playersOpen ? "1" : "0",
       accountDrawerOpen ? "1" : "0",
-      accountStatusMessage,
       allianceAttackFilter,
       allianceAttackSort,
       domeCount,
@@ -5215,32 +5193,30 @@
     }
 
     if (target.closest("#fmz-gb-account-btn")) {
+      if (isSessionLocked()) {
+        accountDrawerOpen = false;
+        renderGlobalBubble(true);
+        return;
+      }
       accountDrawerOpen = !accountDrawerOpen;
-      accountStatusMessage = "";
       renderGlobalBubble(true);
       const inp = document.getElementById("fmz-gb-pseudo-input");
       if (inp) inp.focus();
       return;
     }
 
-    if (target.closest("#fmz-gb-auth-login")) {
-      const pInp = document.getElementById("fmz-gb-pseudo-input");
-      const wInp = document.getElementById("fmz-gb-pass-input");
-      authenticateDirect(pInp ? pInp.value : getDevUser(), wInp ? wInp.value : "", "login");
-      return;
-    }
-
-    if (target.closest("#fmz-gb-auth-register")) {
-      const pInp = document.getElementById("fmz-gb-pseudo-input");
-      const wInp = document.getElementById("fmz-gb-pass-input");
-      authenticateDirect(pInp ? pInp.value : getDevUser(), wInp ? wInp.value : "", "register");
-      return;
-    }
-
-    if (target.closest("#fmz-gb-auth-logout")) {
-      resetAccountSession(getDevUser());
-      accountStatusMessage = "✓ Session déconnectée.";
-      renderGlobalBubble(true);
+    if (target.closest("#fmz-gb-pseudo-save")) {
+      if (isSessionLocked()) {
+        accountDrawerOpen = false;
+        renderGlobalBubble(true);
+        return;
+      }
+      const inp = document.getElementById("fmz-gb-pseudo-input");
+      if (inp && inp.value.trim()) {
+        setDevUser(inp.value.trim());
+        accountDrawerOpen = false;
+        pullFromWorker(true).finally(() => renderGlobalBubble(true));
+      }
       return;
     }
 
@@ -5313,87 +5289,105 @@
       const reqId = target.getAttribute("data-cv-did");
       const field = target.getAttribute("data-cv-df");
       const maxVal = Number(target.getAttribute("data-cv-max") || 0);
-      let val = clampNonNegativeInt(target.value);
-      if (maxVal >= 0 && val > maxVal) val = maxVal;
-      target.value = String(val);
-      if (!convoyDrafts[reqId]) convoyDrafts[reqId] = {};
-      convoyDrafts[reqId][field] = val;
+      const rawNum = Math.max(0, Math.floor(Number(target.value || 0)));
+      const clamped = Number.isFinite(rawNum) ? Math.min(maxVal, rawNum) : 0;
+      if (String(clamped) !== String(target.value)) {
+        target.value = String(clamped);
+      }
+      convoyDrafts[reqId] = {
+        ...(convoyDrafts[reqId] || {}),
+        [field]: clamped
+      };
     }
   }
 
   function handleGlobalBubbleKeydown(e) {
-    if (e.key === "Enter" && e.target && (e.target.id === "fmz-gb-pseudo-input" || e.target.id === "fmz-gb-pass-input")) {
-      const pInp = document.getElementById("fmz-gb-pseudo-input");
-      const wInp = document.getElementById("fmz-gb-pass-input");
-      authenticateDirect(pInp ? pInp.value : getDevUser(), wInp ? wInp.value : "", "login");
+    if (e.key === "Enter" && e.target && e.target.id === "fmz-gb-pseudo-input") {
+      e.preventDefault();
+      const saveBtn = document.getElementById("fmz-gb-pseudo-save");
+      if (saveBtn) saveBtn.click();
     }
   }
 
-  function startGlobalBubble() {
-    if (!document.body) return;
-    if (IS_HUNT_PAGE) {
-      removeLegacyRessourcesPanel();
-      reconcileHunts();
-      if (IS_ACQUERIR_TERRAIN) setupAcquerirTerrainGuard();
+  function handleOutsideClickCollapse(e) {
+    const anyOpen =
+      isGlobalBubbleOpen() || isConvoyBubbleOpen() || isAllianceBubbleOpen() ||
+      isStatsBubbleOpen() || isPlayersBubbleOpen();
+    if (!anyOpen) return;
+    const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+    const isOwnUi = (el) => el && el.id && (el.id === "fmz-gb-root" || el.id === "fmz-gb-left-dock");
+    let inside = path.some(isOwnUi);
+    if (!inside && !path.length && e.target && e.target.closest) {
+      inside = !!e.target.closest("#fmz-gb-root, #fmz-gb-left-dock");
     }
-    if (IS_ATTACK_PAGE) {
-      reconcileArmeeAttacks();
-      setupAllianceAttackLimitBubble();
-    }
-    if (IS_COMMERCE) {
-      consumePendingCommerceFillIfNeeded();
-      reconcileCommerceConvoys();
-    }
-    if (IS_CONSTRUCTION) {
-      scrapeConstructionPage();
-    }
-    if (IS_LABORATOIRE) {
-      scrapeLaboratoirePage();
-    }
-    scrapeAllianceMembersTdc();
+    if (inside) return;
+    setGlobalBubbleOpen(false);
+    setConvoyBubbleOpen(false);
+    setAllianceBubbleOpen(false);
+    setStatsBubbleOpen(false);
+    setPlayersBubbleOpen(false);
+    accountDrawerOpen = false;
     renderGlobalBubble(true);
+  }
 
-    if (!document.body.dataset.fmzGbBound) {
-      document.body.dataset.fmzGbBound = "1";
-      document.addEventListener("click", handleGlobalBubbleClick, true);
-      document.addEventListener("change", handleGlobalBubbleChange, true);
-      document.addEventListener("keydown", handleGlobalBubbleKeydown, true);
-    }
+  function bindGlobalBubbleEvents() {
+    if (document.body.dataset.fmzGbEventsBound === "1") return;
+    document.body.dataset.fmzGbEventsBound = "1";
+    document.addEventListener("click", handleOutsideClickCollapse, true);
+    document.body.addEventListener("click", handleGlobalBubbleClick);
+    document.body.addEventListener("change", handleGlobalBubbleChange);
+    document.body.addEventListener("keydown", handleGlobalBubbleKeydown);
+  }
 
-    if (!window.__fmzGlobalBubbleInterval) {
-      window.__fmzGlobalBubbleInterval = setInterval(() => {
-        if (IS_HUNT_PAGE) {
-          reconcileHunts();
-          if (IS_ACQUERIR_TERRAIN) updateAcquerirTerrainPreview();
-        }
-        if (IS_ATTACK_PAGE) {
-          reconcileArmeeAttacks();
-          setupAllianceAttackLimitBubble();
-        }
-        if (IS_COMMERCE) reconcileCommerceConvoys();
-        if (IS_CONSTRUCTION) scrapeConstructionPage();
-        if (IS_LABORATOIRE) scrapeLaboratoirePage();
-        scrapeAllianceMembersTdc();
-        renderGlobalBubble();
-      }, 1000);
-    }
+  function startGlobalBubbleLoop() {
+    removeLegacyRessourcesPanel();
+    cleanAllianceTdcMap();
+    ensureContainersAttached();
+    bindGlobalBubbleEvents();
+    consumePendingCommerceFillIfNeeded();
+    if (IS_HUNT_PAGE) reconcileHunts();
+    if (IS_ACQUERIR_TERRAIN) setupAcquerirTerrainGuard();
+    if (IS_ATTACK_PAGE) reconcileArmeeAttacks();
+    if (IS_ENNEMIE) setupAllianceAttackLimitBubble();
+    if (IS_COMMERCE) reconcileCommerceConvoys();
+    if (IS_CONSTRUCTION) scrapeConstructionPage(true);
+    if (IS_LABORATOIRE) scrapeLaboratoirePage(true);
+    scrapeAllianceMembersTdc(true);
+    renderGlobalBubble(true);
+    checkScriptUpdate(false);
+    pullFromWorker(true).then((changed) => {
+      if (changed) renderGlobalBubble(true);
+    });
 
-    if (!window.__fmzWorkerSyncInterval) {
-      pullFromWorker(true).then((changed) => {
+    setInterval(() => {
+      removeLegacyRessourcesPanel();
+      cleanAllianceTdcMap();
+      checkFinishedConvoysCelebration(Date.now());
+      if (IS_HUNT_PAGE) reconcileHunts();
+      if (IS_ACQUERIR_TERRAIN) updateAcquerirTerrainPreview();
+      if (IS_ATTACK_PAGE) reconcileArmeeAttacks();
+      if (IS_ENNEMIE) setupAllianceAttackLimitBubble();
+      if (IS_COMMERCE) reconcileCommerceConvoys();
+      if (IS_CONSTRUCTION) scrapeConstructionPage(false);
+      if (IS_LABORATOIRE) scrapeLaboratoirePage(false);
+      scrapeAllianceMembersTdc(false);
+      renderGlobalBubble(false);
+    }, 1000);
+
+    setInterval(() => {
+      pullFromWorker(false).then((changed) => {
         if (changed) renderGlobalBubble(true);
       });
+    }, 10000);
+
+    setInterval(() => {
       checkScriptUpdate(false);
-      window.__fmzWorkerSyncInterval = setInterval(() => {
-        pullFromWorker(false).then((changed) => {
-          if (changed) renderGlobalBubble(true);
-        });
-      }, 30000);
-    }
+    }, 5 * 60 * 1000);
   }
 
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", startGlobalBubble);
+  if (document.body) {
+    startGlobalBubbleLoop();
   } else {
-    startGlobalBubble();
+    window.addEventListener("DOMContentLoaded", startGlobalBubbleLoop);
   }
 })();
