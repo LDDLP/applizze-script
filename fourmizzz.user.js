@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.03-worker
+// @version      0.6.04-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.03-worker";
+  const SCRIPT_VERSION = "0.6.04-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -4023,6 +4023,21 @@
         background:rgba(8,145,178,.32) !important;color:#ecfeff !important;
         border-color:#22d3ee;
       }
+      /* Onglets et filtres : même hauteur, largeur égale, centrés, insensibles au CSS du jeu */
+      .fmz-gb-tabs, .fmz-gb-filters{
+        display:flex !important;flex-direction:row !important;align-items:stretch !important;
+        gap:6px !important;width:100% !important;margin:0 0 10px 0 !important;padding:0 !important;
+      }
+      .fmz-gb-tab, .fmz-gb-filter-btn{
+        flex:1 1 0 !important;min-width:0 !important;width:auto !important;
+        height:34px !important;min-height:34px !important;max-height:34px !important;
+        margin:0 !important;padding:0 8px !important;box-sizing:border-box !important;
+        display:flex !important;align-items:center !important;justify-content:center !important;
+        font:inherit;font-size:12px !important;font-weight:700 !important;line-height:1 !important;
+        text-align:center !important;white-space:nowrap !important;overflow:hidden;text-overflow:ellipsis;
+        border-radius:8px !important;vertical-align:top;
+        -webkit-appearance:none;appearance:none;
+      }
     `;
     (document.head || document.body).appendChild(style);
   }
@@ -4226,6 +4241,69 @@
     `;
   }
 
+  // Carte d'attaque unique, utilisée dans tous les menus (Attaques, Dôme, fiche joueur).
+  function renderAttackCardHtml(a, now, devUser) {
+    const leftSec = Math.max(0, Math.ceil((Number(a.arrivalAt || 0) - now) / 1000));
+    const isCritical = leftSec <= 15 * 60;
+    const isWarn = leftSec <= 30 * 60;
+    const urgencyClass = isCritical ? "critical" : isWarn ? "warn" : "";
+    const isMeTarget = samePseudo(a.target, devUser);
+
+    const atkClean = playerDisplayName(a.attacker || "Inconnu");
+    const defClean = playerDisplayName(a.target || "?");
+    const atkLabel = esc(atkClean);
+    const defLabel = isMeTarget
+      ? `<span style="color:#fca5a5;font-weight:700">${esc(defClean)}</span>`
+      : `<b>${esc(defClean)}</b>`;
+
+    const sentAnts = getAttackSentAnts(a);
+    const atkTdc = getAttackerTdcSummary(a);
+    const defTdc = getAttackTdcSummary(a);
+    const willFail = defTdc.willFail;
+
+    const arrivalTxt = a.arrivalLabel
+      ? esc(a.arrivalLabel)
+      : new Date(Number(a.arrivalAt || now)).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+
+    const badges = [];
+    if (atkTdc.hasTdc) {
+      const atkAfter = !willFail && atkTdc.taken > 0 ? atkTdc.afterTdc : atkTdc.beforeTdc;
+      const atkDelta = !willFail && atkTdc.taken > 0 ? atkTdc.taken : 0;
+      badges.push(formatTdcChangeBadge(atkClean, atkTdc.beforeTdc, atkAfter, atkDelta));
+    }
+    if (defTdc.hasTdc) {
+      const defAfter = !willFail && defTdc.taken > 0 ? defTdc.afterTdc : defTdc.beforeTdc;
+      const defDelta = !willFail && defTdc.taken > 0 ? -defTdc.taken : 0;
+      badges.push(formatTdcChangeBadge(defClean, defTdc.beforeTdc, defAfter, defDelta));
+    }
+
+    const tdcBlock = badges.length
+      ? `<div class="fmz-gb-tdc-line">${badges.join("")}</div>`
+      : `<div class="fmz-gb-sub">TDC non chargé · <a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.membersUrl)}">ouvrir Membres</a></div>`;
+
+    let detailNote = "";
+    if (willFail) {
+      detailNote = `<div class="fmz-gb-fail">⚠️ Hors 50%–300% (0 cm²) : ${esc(defTdc.failReason)}</div>`;
+    } else if (defTdc.hasTdc && defTdc.taken > 0) {
+      const ratioTxt = defTdc.ratioPct != null ? ` · ${defTdc.ratioPct}%` : "";
+      detailNote = `<div class="fmz-gb-sub">Prise max : ${formatNumber(defTdc.taken)} cm²${ratioTxt}</div>`;
+    }
+
+    const antsTxt = sentAnts > 0 ? `🐜 ${formatNumber(sentAnts)}` : "🐜 effectif ?";
+
+    return `
+      <div class="fmz-gb-row ${isWarn ? "soon" : ""} ${isMeTarget ? "targeted-me" : ""} ${willFail ? "will-fail" : ""}">
+        <div class="fmz-gb-row-top">
+          <span>${willFail ? "⚠️" : isCritical ? "🚨" : "⚔️"} <b>${atkLabel}</b> → ${defLabel}</span>
+          <span class="fmz-gb-cd ${urgencyClass}" data-cd="${a.arrivalAt}">${formatDuration(leftSec)}</span>
+        </div>
+        <div class="fmz-gb-sub">🕒 ${arrivalTxt} · ${antsTxt}${a.targetKind ? ` · ${esc(a.targetKind)}` : ""}</div>
+        ${tdcBlock}
+        ${detailNote}
+      </div>
+    `;
+  }
+
   function buildAllianceBubbleHtml(devUser, now, collapsedMap) {
     const rawAttacks = getAllAllianceAttacks(now);
     const filteredAttacks = rawAttacks
@@ -4245,67 +4323,7 @@
     const attacksListHtml = !filteredAttacks.length
       ? `<div class="fmz-gb-empty">Aucune attaque correspondant à ce filtre.</div>`
       : filteredAttacks
-          .map((a) => {
-            const leftSec = Math.max(0, Math.ceil((Number(a.arrivalAt || 0) - now) / 1000));
-            const isCritical = leftSec <= 15 * 60;
-            const isWarn = leftSec <= 30 * 60;
-            const urgencyClass = isCritical ? "critical" : isWarn ? "warn" : "";
-            const isMeTarget = samePseudo(a.target, devUser);
-
-            const atkClean = playerDisplayName(a.attacker || "Inconnu");
-            const defClean = playerDisplayName(a.target || "?");
-            const atkLabel = esc(atkClean);
-            const defLabel = isMeTarget
-              ? `<span style="color:#fca5a5;font-weight:700">${esc(defClean)}</span>`
-              : `<b>${esc(defClean)}</b>`;
-
-            const sentAnts = getAttackSentAnts(a);
-            const atkTdc = getAttackerTdcSummary(a);
-            const defTdc = getAttackTdcSummary(a);
-            const willFail = defTdc.willFail;
-
-            const arrivalTxt = a.arrivalLabel
-              ? esc(a.arrivalLabel)
-              : new Date(Number(a.arrivalAt || now)).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
-
-            const badges = [];
-            if (atkTdc.hasTdc) {
-              const atkAfter = !willFail && atkTdc.taken > 0 ? atkTdc.afterTdc : atkTdc.beforeTdc;
-              const atkDelta = !willFail && atkTdc.taken > 0 ? atkTdc.taken : 0;
-              badges.push(formatTdcChangeBadge(atkClean, atkTdc.beforeTdc, atkAfter, atkDelta));
-            }
-            if (defTdc.hasTdc) {
-              const defAfter = !willFail && defTdc.taken > 0 ? defTdc.afterTdc : defTdc.beforeTdc;
-              const defDelta = !willFail && defTdc.taken > 0 ? -defTdc.taken : 0;
-              badges.push(formatTdcChangeBadge(defClean, defTdc.beforeTdc, defAfter, defDelta));
-            }
-
-            const tdcBlock = badges.length
-              ? `<div class="fmz-gb-tdc-line">${badges.join("")}</div>`
-              : `<div class="fmz-gb-sub">TDC non chargé · <a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.membersUrl)}">ouvrir Membres</a></div>`;
-
-            let detailNote = "";
-            if (willFail) {
-              detailNote = `<div class="fmz-gb-fail">⚠️ Hors 50%–300% (0 cm²) : ${esc(defTdc.failReason)}</div>`;
-            } else if (defTdc.hasTdc && defTdc.taken > 0) {
-              const ratioTxt = defTdc.ratioPct != null ? ` · ${defTdc.ratioPct}%` : "";
-              detailNote = `<div class="fmz-gb-sub">Prise max : ${formatNumber(defTdc.taken)} cm²${ratioTxt}</div>`;
-            }
-
-            const antsTxt = sentAnts > 0 ? `🐜 ${formatNumber(sentAnts)}` : "🐜 effectif ?";
-
-            return `
-              <div class="fmz-gb-row ${isWarn ? "soon" : ""} ${isMeTarget ? "targeted-me" : ""} ${willFail ? "will-fail" : ""}">
-                <div class="fmz-gb-row-top">
-                  <span>${willFail ? "⚠️" : isCritical ? "🚨" : "⚔️"} <b>${atkLabel}</b> → ${defLabel}</span>
-                  <span class="fmz-gb-cd ${urgencyClass}" data-cd="${a.arrivalAt}">${formatDuration(leftSec)}</span>
-                </div>
-                <div class="fmz-gb-sub">🕒 ${arrivalTxt} · ${antsTxt}${a.targetKind ? ` · ${esc(a.targetKind)}` : ""}</div>
-                ${tdcBlock}
-                ${detailNote}
-              </div>
-            `;
-          })
+          .map((a) => renderAttackCardHtml(a, now, devUser))
           .join("");
 
     return `
@@ -4553,19 +4571,9 @@
       !list.length
         ? `<div class="fmz-gb-empty">${esc(emptyText)}</div>`
         : list
-            .map((a) => {
-              const leftSec = Math.max(0, Math.ceil((Number(a.arrivalAt || 0) - now) / 1000));
-              const ants = getAttackSentAnts(a);
-              return `
-                <div class="fmz-gb-row">
-                  <div class="fmz-gb-row-top">
-                    <span>⚔️ <b>${esc(playerDisplayName(a.attacker))}</b> → <b>${esc(playerDisplayName(a.target))}</b></span>
-                    <span class="fmz-gb-cd" data-cd="${a.arrivalAt}">${formatDuration(leftSec)}</span>
-                  </div>
-                  <div class="fmz-gb-sub">${ants > 0 ? `🐜 ${formatNumber(ants)}` : "Effectif inconnu"}</div>
-                </div>
-              `;
-            })
+            .slice()
+            .sort((x, y) => Number(x.arrivalAt || 0) - Number(y.arrivalAt || 0))
+            .map((a) => renderAttackCardHtml(a, now, devUser))
             .join("");
 
     const huntsHtml = !activeHunts.length
@@ -4774,28 +4782,9 @@
         const attacksHtml = !myAttacks.length
           ? `<div class="fmz-gb-empty">Aucune attaque envoyée en cours.</div>`
           : myAttacks
-              .map((a) => {
-                const leftSec = Math.max(0, Math.ceil((Number(a.arrivalAt || 0) - now) / 1000));
-                const ev = getAttackEvaluation(a);
-                const defClean = playerDisplayName(a.target || "?");
-                const atkClean = playerDisplayName(a.attacker || devUser);
-                const tdcBadge = ev.target.before
-                  ? formatTdcChangeBadge(defClean, ev.target.before, ev.target.after, ev.willFail ? 0 : -ev.taken)
-                  : "";
-                const atkBadge = ev.attacker.before
-                  ? formatTdcChangeBadge(atkClean, ev.attacker.before, ev.attacker.after, ev.willFail ? 0 : ev.taken)
-                  : "";
-                return `
-                  <div class="fmz-gb-row">
-                    <div class="fmz-gb-row-top">
-                      <span>⚔️ → <b>${esc(defClean)}</b></span>
-                      <span class="fmz-gb-cd" data-cd="${a.arrivalAt}">${formatDuration(leftSec)}</span>
-                    </div>
-                    ${tdcBadge || atkBadge ? `<div class="fmz-gb-tdc-line">${atkBadge}${tdcBadge}</div>` : ""}
-                    ${ev.willFail ? `<div class="fmz-gb-fail">⚠️ ${esc(ev.failReason)}</div>` : ""}
-                  </div>
-                `;
-              })
+              .slice()
+              .sort((x, y) => Number(x.arrivalAt || 0) - Number(y.arrivalAt || 0))
+              .map((a) => renderAttackCardHtml(a, now, devUser))
               .join("");
 
         const huntsHtml = !myHunts.length
