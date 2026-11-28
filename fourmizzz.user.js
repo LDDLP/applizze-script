@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.5.79-worker
+// @version      0.5.80-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.5.79-worker";
+  const SCRIPT_VERSION = "0.5.80-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -950,7 +950,12 @@
 
     const ratio = targetAtArrival / attackerAtArrival;
     if (ratio < 0.5 || ratio > 3) {
-      return { ready: false, reason: `Hors règle 50%–300% à l'arrivée (${Math.round(ratio * 100)}%).` };
+      return {
+        ready: false,
+        outOfRange: true,
+        ratioPct: Math.round(ratio * 100),
+        reason: `Hors règle 50%–300% à l'arrivée (${Math.round(ratio * 100)}%).`
+      };
     }
 
     const theoreticalMax = Math.min(ants, Math.floor(targetAtArrival * 0.2));
@@ -1011,13 +1016,34 @@
     return match ? playerDisplayName(match[1].trim()) : "";
   }
 
+  const ATTACK_UNIT_LABELS = [
+    "jeune soldate naine", "soldate naine", "naine d'elite", "jeune soldate", "soldate", "concierge",
+    "artilleuse", "artilleuse d'elite", "soldate d'elite", "tank", "tueuse", "tueuse d'elite"
+  ];
+
   function getAttackPageArmyAnts() {
+    const skipTypes = ["hidden", "submit", "button", "checkbox", "radio", "image", "reset"];
+    let total = 0;
+    let rowsFound = 0;
+    document.querySelectorAll("tr").forEach((tr) => {
+      if (tr.closest("#fmz-gb-root, #fmz-gb-left-dock")) return;
+      const first = tr.querySelector("td, th");
+      if (!first || !ATTACK_UNIT_LABELS.includes(foldName(first.textContent))) return;
+      rowsFound += 1;
+      tr.querySelectorAll("input").forEach((el) => {
+        if (el.disabled || skipTypes.includes(String(el.type || "text").toLowerCase())) return;
+        total += Number(String(el.value || "").replace(/\D/g, "")) || 0;
+      });
+    });
+    if (rowsFound > 0) return total;
+
+    // Repli : anciens critères (formulaire du bouton « Attaquer »)
     const attackButton = Array.from(document.querySelectorAll("button, input[type='submit'], input[type='button']"))
       .find((el) => /attaquer/i.test(String(el.value || el.textContent || "")));
-    const scope = attackButton ? (attackButton.closest("form") || attackButton.parentElement && attackButton.parentElement.parentElement || document) : document;
-    const inputs = Array.from(scope.querySelectorAll("input[type='text'], input[type='number'], input:not([type])"))
-      .filter((el) => !el.disabled && el.offsetParent !== null && !el.closest("#fmz-gb-root"));
-    return inputs.reduce((sum, el) => sum + (parseFrInt(el.value) || 0), 0);
+    const scope = (attackButton && (attackButton.closest("form") || (attackButton.parentElement && attackButton.parentElement.parentElement))) || document;
+    return Array.from(scope.querySelectorAll("input[type='text'], input[type='number'], input:not([type])"))
+      .filter((el) => !el.disabled && el.offsetParent !== null && !el.closest("#fmz-gb-root"))
+      .reduce((sum, el) => sum + (parseFrInt(el.value) || 0), 0);
   }
 
   function getAttackPageArrivalAt(targetPseudo) {
@@ -1055,30 +1081,61 @@
       anchor.insertAdjacentElement("afterend", bubble);
     }
 
+    const paint = (state, html, title) => {
+      const th = {
+        ok: ["#34d399", "rgba(6,78,59,.94)"],
+        bad: ["#f87171", "rgba(127,29,29,.94)"],
+        warn: ["#d97706", "#172033"],
+        idle: ["#64748b", "#172033"]
+      }[state];
+      bubble.style.borderColor = th[0];
+      bubble.style.background = th[1];
+      bubble.innerHTML = html;
+      bubble.title = title || "";
+    };
+
     const update = () => {
       const ants = getAttackPageArmyAnts();
       const arrivalAt = getAttackPageArrivalAt(target);
+      const key = [target, ants, arrivalAt ? Math.floor(arrivalAt / 5000) : 0].join("|");
+      if (bubble.dataset.fmzKey === key) return;
+      bubble.dataset.fmzKey = key;
+
       if (!arrivalAt) {
-        bubble.style.borderColor = "#d97706";
-        bubble.textContent = "🎯 TDC max : VA / coordonnées manquantes";
+        paint("warn", "🎯 VA / coordonnées manquantes<br><span style=\"font-weight:500\">Ouvre le Laboratoire et la page Membres</span>");
         return;
       }
       if (ants <= 0) {
-        bubble.style.borderColor = "#64748b";
-        bubble.textContent = "🎯 TDC max récupérable : renseigne ton armée";
+        paint("idle", "🎯 Renseigne ton armée pour voir si l'attaque arrive");
         return;
       }
       const result = evaluateSafeAttackTake(target, getDevUser(), ants, arrivalAt);
-      if (!result.ready) {
-        bubble.style.borderColor = "#d97706";
-        bubble.textContent = `🎯 TDC max : indisponible · ${result.reason}`;
+      if (result.outOfRange) {
+        paint(
+          "bad",
+          `✖ L'attaque n'arrivera pas<br><span style="font-weight:500">Cible à ${result.ratioPct} % de ton TDC (règle 50–300 %)</span>`,
+          result.reason
+        );
         return;
       }
-      const color = result.constrained ? "#f59e0b" : "#34d399";
-      bubble.style.borderColor = color;
-      bubble.innerHTML = `🎯 TDC max récupérable : <span style="color:${color}">${formatNumber(result.maxTake)} cm²</span>` +
-        (result.constrained ? `<br><span style="font-weight:500">⚠️ Limite pour préserver les autres attaques</span>` : `<br><span style="font-weight:500">✓ Autres attaques préservées</span>`);
-      bubble.title = result.reason;
+      if (!result.ready) {
+        paint("warn", `🎯 Calcul indisponible<br><span style="font-weight:500">${esc(result.reason)}</span>`, result.reason);
+        return;
+      }
+      if (!(result.maxTake > 0)) {
+        paint("bad", "✖ Rien à prendre<br><span style=\"font-weight:500\">Prise maximale nulle</span>", result.reason);
+        return;
+      }
+      const extra = ants > result.maxTake
+        ? `Envoie ${formatNumber(result.maxTake)} fourmis max (${formatNumber(ants - result.maxTake)} en trop)`
+        : result.constrained
+          ? "Limité pour préserver les autres attaques"
+          : "Autres attaques préservées";
+      paint(
+        "ok",
+        `✔ L'attaque arrivera · TDC max : <span style="color:#6ee7b7">${formatNumber(result.maxTake)} cm²</span><br><span style="font-weight:500">${extra}</span>`,
+        result.reason
+      );
     };
 
     if (!bubble.dataset.fmzBound) {
@@ -1088,6 +1145,14 @@
       const scope = attackButton ? (attackButton.closest("form") || attackButton.parentElement && attackButton.parentElement.parentElement || document) : document;
       scope.addEventListener("input", update, true);
       scope.addEventListener("change", update, true);
+      document.addEventListener("click", () => setTimeout(update, 80), true);
+      const timer = setInterval(() => {
+        if (!document.body.contains(bubble)) {
+          clearInterval(timer);
+          return;
+        }
+        update();
+      }, 1000);
     }
     update();
   }
