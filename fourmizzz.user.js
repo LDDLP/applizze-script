@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.5.86-worker
+// @version      0.5.87-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.5.86-worker";
+  const SCRIPT_VERSION = "0.5.87-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -531,6 +531,7 @@
     writePlayerProfilesMap(map);
 
     if (syncRemote && getKnownAllianceKeys().has(norm)) {
+      const curTdc = getPlayerTdc(cleanName);
       syncWithWorker(
         {
           kind: "players",
@@ -539,6 +540,7 @@
             {
               name: next.pseudo,
               pseudo: next.pseudo,
+              ...(curTdc != null && curTdc > 0 ? { tdc: curTdc } : {}),
               attackSpeed: next.attackSpeed,
               buildings: next.buildings,
               lab: next.lab,
@@ -730,13 +732,16 @@
       const rawTdc = p.tdc ?? p.terrain ?? p.area ?? 0;
       const num = parseLeadingFrNumber(rawTdc);
       if (!norm || !Number.isFinite(num) || num <= 0) continue;
-      if (!map[norm] || map[norm].source !== "alliance_page") {
+      const remoteUpdated = Number(p.updatedAt || 0);
+      const localEntry = map[norm];
+      const localUpdated = Number((localEntry && localEntry.updatedAt) || 0);
+      if (!localEntry || localEntry.source !== "alliance_page" || (remoteUpdated && remoteUpdated > localUpdated)) {
         map[norm] = {
           pseudo: name,
           tdc: Math.floor(num),
           alliance: OWN_ALLIANCE_TAG,
-          source: "worker",
-          updatedAt: now
+          source: localEntry && localEntry.source === "alliance_page" ? "alliance_page" : "worker",
+          updatedAt: remoteUpdated || now
         };
         updated = true;
       }
@@ -752,11 +757,18 @@
 
   function getPlayerTdc(pseudo) {
     const norm = normalizePseudo(pseudo);
-    if (!norm || !getKnownAllianceKeys().has(norm)) return null;
+    if (!norm) return null;
     const map = readAllianceTdcMap();
     const entry = map[norm];
     if (entry && typeof entry.tdc === "number" && entry.tdc > 0) {
       return Math.floor(entry.tdc);
+    }
+    const stats = readAllianceStats();
+    const top = stats && (stats.topPlayers || stats.ranking || stats.items);
+    if (Array.isArray(top)) {
+      const found = top.find((p) => normalizePseudo(p && (p.name || p.pseudo || p.player)) === norm);
+      const val = found ? parseLeadingFrNumber(found.tdc ?? found.terrain ?? found.value) : null;
+      if (val && val > 0) return Math.floor(val);
     }
     const fallback = DEFAULT_PLAYERS.find((p) => normalizePseudo(p.name) === norm);
     if (fallback && typeof fallback.tdc === "number" && fallback.tdc > 0) {
@@ -939,13 +951,31 @@
       return { ready: false, reason: "Renseigne ton armée et vérifie les données d'attaque." };
     }
 
+    const directTargetTdc = getPlayerTdc(targetPseudo);
+    const directAttackerTdc = getPlayerTdc(attackerPseudo);
     const beforeArrival = simulateTimeline(now, [], arrivalAt - 1);
-    const targetAtArrival = beforeArrival.finalTdc.has(targetKey)
-      ? beforeArrival.finalTdc.get(targetKey) : getPlayerTdc(targetPseudo);
-    const attackerAtArrival = beforeArrival.finalTdc.has(attackerKey)
-      ? beforeArrival.finalTdc.get(attackerKey) : getPlayerTdc(attackerPseudo);
+    const targetAtArrival = beforeArrival.finalTdc.has(targetKey) && beforeArrival.finalTdc.get(targetKey) > 0
+      ? beforeArrival.finalTdc.get(targetKey)
+      : directTargetTdc;
+    const attackerAtArrival = beforeArrival.finalTdc.has(attackerKey) && beforeArrival.finalTdc.get(attackerKey) > 0
+      ? beforeArrival.finalTdc.get(attackerKey)
+      : directAttackerTdc;
+
     if (!(targetAtArrival > 0) || !(attackerAtArrival > 0)) {
       return { ready: false, reason: "TDC de la cible ou de l'attaquant indisponible." };
+    }
+
+    if (targetKey === attackerKey) {
+      const maxTake = Math.min(ants, Math.floor(targetAtArrival * 0.2));
+      return {
+        ready: true,
+        maxTake,
+        targetAtArrival,
+        attackerAtArrival,
+        theoreticalMax: maxTake,
+        constrained: false,
+        reason: "Simulation sur ton propre compte (100%)"
+      };
     }
 
     const ratio = targetAtArrival / attackerAtArrival;
@@ -1320,9 +1350,9 @@
     const travel = estimateAttackTravelSeconds(attackerPseudo, targetPseudo, attackerVa);
     const arrivalAt = travel ? nowMs + travel.seconds * 1000 : null;
     const arrivalSim = arrivalAt ? simulateTimeline(nowMs, [], arrivalAt - 1) : null;
-    const arrivalTargetTdc = arrivalSim && arrivalSim.finalTdc.has(targetNorm)
+    const arrivalTargetTdc = arrivalSim && arrivalSim.finalTdc.has(targetNorm) && arrivalSim.finalTdc.get(targetNorm) > 0
       ? arrivalSim.finalTdc.get(targetNorm) : baseTargetTdc;
-    const arrivalAttackerTdc = arrivalSim && arrivalSim.finalTdc.has(attackerNorm)
+    const arrivalAttackerTdc = arrivalSim && arrivalSim.finalTdc.has(attackerNorm) && arrivalSim.finalTdc.get(attackerNorm) > 0
       ? arrivalSim.finalTdc.get(attackerNorm) : baseAttackerTdc;
     const arrivalRatioPct = arrivalTargetTdc > 0 && arrivalAttackerTdc > 0
       ? Math.round((arrivalTargetTdc / arrivalAttackerTdc) * 100) : null;
@@ -3993,6 +4023,7 @@
     `;
     (document.head || document.body).appendChild(style);
   }
+
   function renderSyncStatusHtml() {
     const st = String(syncStatus.state || "idle");
     return `<span class="fmz-gb-sync-badge ${esc(st)}">${esc(syncStatus.label)}</span>`;
@@ -4132,8 +4163,6 @@
       legendRow("ok", "<b>Bulle verte</b> : tu peux l'attaquer. Il est dans la plage 50–300 % de ton TDC, maintenant et à ton arrivée.") +
       legendRow("no", "<b>Bulle rouge</b> : hors de portée maintenant, ou risque d'échec à ton arrivée (TDC trop petit ou trop grand).") +
       legendRow("na", "<b>Bulle grise</b> : ton compte, ou vérification impossible (TDC, VA ou coordonnées manquants).");
-
-    const flashClass = Date.now() < cardFlashUntil ? "fmz-import-flash" : "";
 
     return `
       <div class="fmz-gb-head">
@@ -4348,75 +4377,65 @@
       .map((r) => {
         const activeArr = getActiveDeliveryArrivalAt(r, now);
         const leftSec = activeArr > 0 ? Math.max(0, Math.ceil((activeArr - now) / 1000)) : 0;
-        const cdHtml = activeArr > 0
-          ? `<span class="fmz-gb-cd" data-cd="${activeArr}">${formatDuration(leftSec)}</span>`
-          : `<span class="fmz-gb-cd">Partielle</span>`;
+        const del = reqDelivered(r);
+        const rem = reqRemaining(r);
+        const totalReq = (Number(r.wood) || 0) + (Number(r.apples) || 0);
+        const totalDel = (Number(del.wood) || 0) + (Number(del.apples) || 0);
+        const pct = totalReq > 0 ? Math.min(100, Math.round((totalDel / totalReq) * 100)) : 0;
+        const lastBy = r.deliveries && r.deliveries.length ? r.deliveries[r.deliveries.length - 1].by : "";
+
         return `
           <div class="fmz-gb-row">
             <div class="fmz-gb-row-top">
-              <span><b>${esc(playerDisplayName(r.player))}</b> · 🪵 ${formatNumber(r.wood)} · 🍎 ${formatNumber(r.apples)}</span>
-              ${cdHtml}
+              <span><b>${esc(playerDisplayName(r.player))}</b>${lastBy ? ` ← ${esc(playerDisplayName(lastBy))}` : ""}</span>
+              ${
+                activeArr > 0
+                  ? `<span class="fmz-gb-cd" data-cd="${activeArr}">${formatDuration(leftSec)}</span>`
+                  : `<span class="fmz-gb-cd">${pct}%</span>`
+              }
             </div>
+            <div class="fmz-gb-tdc">Livré 🪵 ${formatNumber(del.wood)} · 🍎 ${formatNumber(del.apples)} (${pct}%) / Reste 🪵 ${formatNumber(rem.wood)} · 🍎 ${formatNumber(rem.apples)}</div>
+            <div class="fmz-gb-prog"><span style="width:${pct}%"></span></div>
           </div>
         `;
       });
 
-    const convoyRows = ongoingDirectConvoys
+    const directRows = ongoingDirectConvoys
       .sort((a, b) => Number(a.arrivalAt || 0) - Number(b.arrivalAt || 0))
       .map((m) => {
-        const arrAt = Number(m.arrivalAt || 0);
-        const leftSec = Math.max(0, Math.ceil((arrAt - now) / 1000));
-        const fromName = playerDisplayName((m.from && m.from.name) || m.createdBy || "Joueur");
-        const toName = playerDisplayName((m.to && m.to.name) || "Destinataire");
+        const leftSec = Math.max(0, Math.ceil((Number(m.arrivalAt || 0) - now) / 1000));
+        const fromN = playerDisplayName((m.from && m.from.name) || m.createdBy || "Joueur");
+        const toN = playerDisplayName((m.to && m.to.name) || "Destinataire");
         return `
           <div class="fmz-gb-row">
             <div class="fmz-gb-row-top">
-              <span><b>${esc(fromName)} → ${esc(toName)}</b> · 🪵 ${formatNumber(m.wood)} · 🍎 ${formatNumber(m.apples)}</span>
-              <span class="fmz-gb-cd" data-cd="${arrAt}">${formatDuration(leftSec)}</span>
+              <span><b>${esc(fromN)}</b> → <b>${esc(toN)}</b></span>
+              <span class="fmz-gb-cd" data-cd="${m.arrivalAt}">${formatDuration(leftSec)}</span>
             </div>
+            <div class="fmz-gb-tdc">🪵 ${formatNumber(m.wood)} · 🍎 ${formatNumber(m.apples)}</div>
           </div>
         `;
       });
 
-    const ongoingHtml = partialRows.concat(convoyRows).join("") || `<div class="fmz-gb-empty">Aucun convoi en cours.</div>`;
+    const ongoingHtml = !ongoingTotal
+      ? `<div class="fmz-gb-empty">Aucun convoi en cours.</div>`
+      : partialRows.concat(directRows).join("");
 
-    const newReqBodyHtml = `
-      <div class="fmz-gb-grid2">
-        <div><label class="fmz-gb-lbl">🪵 Bois</label><input class="fmz-gb-inp" id="fmz-cv-new-wood" type="number" min="0" placeholder="0"></div>
-        <div><label class="fmz-gb-lbl">🍎 Pommes</label><input class="fmz-gb-inp" id="fmz-cv-new-apples" type="number" min="0" placeholder="0"></div>
-      </div>
-      <label class="fmz-gb-lbl">Motif du convoi · Mise à niveau</label>
-      <select class="fmz-gb-inp" id="fmz-cv-new-note">
-        <option value="">— Choisir une mise à niveau —</option>
-        <optgroup label="🏗️ Constructions">
-          ${BUILDING_NAMES.map((name) => `<option value="Construction : ${esc(name)}">${esc(name)}</option>`).join("")}
-        </optgroup>
-        <optgroup label="🔬 Laboratoires">
-          ${LAB_NAMES.map((name) => `<option value="Laboratoire : ${esc(name)}">${esc(name)}</option>`).join("")}
-        </optgroup>
-      </select>
+    const createFormHtml = `
+      <label class="fmz-gb-lbl">🪵 Bois demandé</label>
+      <input id="fmz-cv-wood" class="fmz-gb-inp" type="number" min="0" placeholder="0">
+      <label class="fmz-gb-lbl">🍎 Pommes demandées</label>
+      <input id="fmz-cv-apples" class="fmz-gb-inp" type="number" min="0" placeholder="0">
+      <label class="fmz-gb-lbl">Motif (obligatoire)</label>
+      <input id="fmz-cv-note" class="fmz-gb-inp" type="text" placeholder="Ex: ponte reine, bâtiment...">
       <div class="fmz-gb-actions">
-        <button class="fmz-gb-btn primary" id="fmz-cv-add-req" type="button">📨 Envoyer la demande</button>
+        <button id="fmz-cv-create" class="fmz-gb-btn primary" type="button">➕ Envoyer la demande</button>
       </div>
-      <div class="fmz-gb-msg ${lastCommerceMessage.startsWith("⚠️") || lastCommerceMessage.startsWith("🔒") ? "warn" : ""}" id="fmz-cv-msg">${esc(lastCommerceMessage)}</div>
     `;
 
-    const logs = readJsonArray(STORAGE_KEYS.convoyLog).slice().reverse().slice(0, 10);
-    const historyHtml = !logs.length
-      ? `<div class="fmz-gb-empty">Aucun convoi dans l'historique.</div>`
-      : logs
-          .map((item) => {
-            const inTransit = Number(item.arrivalAt || 0) > now;
-            return `
-              <div class="fmz-gb-row">
-                <div class="fmz-gb-row-top">
-                  <span><b>${esc(playerDisplayName(item.from || "Joueur"))} → ${esc(playerDisplayName(item.to || "Destinataire"))}</b> · 🪵 ${formatNumber(item.wood)} · 🍎 ${formatNumber(item.apples)}</span>
-                  <span class="fmz-gb-cd">${inTransit ? "En route" : "Livré"}</span>
-                </div>
-              </div>
-            `;
-          })
-          .join("");
+    const msgHtml = lastCommerceMessage
+      ? `<div class="fmz-gb-msg ${lastCommerceMessage.startsWith("⚠️") || lastCommerceMessage.startsWith("🔒") ? "warn" : ""}">${esc(lastCommerceMessage)}</div>`
+      : "";
 
     return `
       <div class="fmz-gb-head">
@@ -4429,1224 +4448,855 @@
 
       <div class="fmz-gb-status-bar">
         ${renderSyncStatusHtml()}
-        <a class="fmz-gb-link" href="/commerce.php">Page Commerce</a>
+        <a class="fmz-gb-link" href="/commerce.php">🛒 Page Commerce</a>
       </div>
 
-      ${renderSectionBlock(
-        "cv_open",
-        "📋 Demandes à traiter",
-        openCount,
-        toTreatHtml,
-        "out",
-        !!collapsedMap.cv_open
-      )}
-
-      ${renderSectionBlock(
-        "cv_ongoing",
-        "🚚 Convois en cours",
-        ongoingTotal,
-        ongoingHtml,
-        "in",
-        !!collapsedMap.cv_ongoing
-      )}
-
-      ${renderSectionBlock(
-        "cv_new",
-        "📬 Nouvelle demande",
-        "",
-        newReqBodyHtml,
-        "hunt",
-        !!collapsedMap.cv_new
-      )}
-
-      ${renderSectionBlock(
-        "cv_hist",
-        "📜 Historique",
-        logs.length,
-        historyHtml,
-        "",
-        collapsedMap.cv_hist !== undefined ? !!collapsedMap.cv_hist : true
-      )}
+      ${renderSectionBlock("cv_treat", "📥 Demandes à traiter", openCount, toTreatHtml, "in", !!collapsedMap.cv_treat)}
+      ${renderSectionBlock("cv_ongoing", "🚚 Convois en cours", ongoingTotal, ongoingHtml, "out", !!collapsedMap.cv_ongoing)}
+      ${renderSectionBlock("cv_create", "➕ Demander des ressources", "", createFormHtml, "hunt", !!collapsedMap.cv_create)}
+      ${msgHtml}
     `;
   }
 
-  function bindConvoyBubbleEvents(root) {
-    root.querySelectorAll("[data-cv-df]").forEach((inp) => {
-      inp.addEventListener("input", () => {
-        const id = inp.dataset.cvDid;
-        const maxVal = clampNonNegativeInt(inp.dataset.cvMax);
-        let val = clampNonNegativeInt(inp.value);
-        if (val > maxVal) {
-          val = maxVal;
-          inp.value = String(maxVal);
-          lastCommerceMessage = `⚠️ Maximum : ${formatNumber(maxVal)}.`;
-          const msgEl = root.querySelector("#fmz-cv-msg");
-          if (msgEl) {
-            msgEl.className = "fmz-gb-msg warn";
-            msgEl.textContent = lastCommerceMessage;
-          }
-        }
-        convoyDrafts[id] = convoyDrafts[id] || {};
-        convoyDrafts[id][inp.dataset.cvDf] = val;
-      });
-    });
-
-    const addReqBtn = root.querySelector("#fmz-cv-add-req");
-    if (addReqBtn) {
-      addReqBtn.onclick = () => {
-        const res = createConvoyRequest({
-          wood: root.querySelector("#fmz-cv-new-wood")?.value,
-          apples: root.querySelector("#fmz-cv-new-apples")?.value,
-          note: root.querySelector("#fmz-cv-new-note")?.value
-        });
-        lastCommerceMessage = res.message;
-        renderGlobalBubble(true);
-      };
-    }
-
-    root.querySelectorAll("button[data-cv-act]").forEach((btn) => {
-      btn.onclick = () => {
-        const r = convoyRequests.find((item) => item.id === btn.dataset.cvId);
-        if (!r) return;
-        const act = btn.dataset.cvAct;
-        const rem = reqRemaining(r);
-        if (act === "half") {
-          convoyDrafts[r.id] = {
-            wood: Math.floor(rem.wood * 0.5),
-            apples: Math.floor(rem.apples * 0.5)
-          };
-          lastCommerceMessage = `✓ 50% du reste sélectionné pour ${r.player}.`;
-          renderGlobalBubble(true);
-        } else if (act === "max") {
-          convoyDrafts[r.id] = { wood: rem.wood, apples: rem.apples };
-          lastCommerceMessage = `✓ Max sélectionné pour ${r.player}.`;
-          renderGlobalBubble(true);
-        } else if (act === "send") {
-          const card = btn.closest("[data-cv-card]");
-          const wInp = card?.querySelector('[data-cv-df="wood"]');
-          const aInp = card?.querySelector('[data-cv-df="apples"]');
-          setConvoyBubbleOpen(false);
-          renderGlobalBubble(true);
-          prepareConvoyDelivery({
-            requestId: r.id,
-            rawWood: wInp ? wInp.value : 0,
-            rawApples: aInp ? aInp.value : 0,
-            redirectToCommerce: true
-          });
-        }
-      };
-    });
-  }
-
-  function getKnownPlayers(now) {
-    const byKey = new Map();
+  function renderPlayersPageHtml(devUser, now) {
+    const key = normalizePseudo(selectedPlayerKey || devUser);
     const tdcMap = readAllianceTdcMap();
     const knownKeys = getKnownAllianceKeys();
+    const tdcEntry = key && tdcMap[key] ? tdcMap[key] : null;
+    const rawName = (tdcEntry && tdcEntry.pseudo) || selectedPlayerKey || devUser;
+    const displayName = playerDisplayName(rawName);
+    const prof = getPlayerProfile(displayName);
+    const tdc = getPlayerTdc(displayName);
+    const va = getPlayerAttackSpeed(displayName);
+    const coords = getPlayerCoordinates(displayName);
 
-    for (const p of DEFAULT_PLAYERS) {
-      const display = playerDisplayName(p.name);
-      const key = normalizePseudo(display);
-      if (!key || !display || !knownKeys.has(key)) continue;
-      const storedEntry = tdcMap[key];
-      const tdcVal =
-        storedEntry && typeof storedEntry.tdc === "number" && storedEntry.tdc > 0
-          ? Math.floor(storedEntry.tdc)
-          : (typeof p.tdc === "number" && p.tdc > 0 ? Math.floor(p.tdc) : null);
-      const atkEval = evaluateTargetAttackability(display, getDevUser(), now);
-      byKey.set(key, {
-        key,
-        name: display,
-        tdc: tdcVal,
-        count: 0,
-        hunts: 0,
-        attackEval: atkEval
-      });
-    }
+    const isMe = normalizePseudo(displayName) === normalizePseudo(devUser);
+    const atkEval = isMe ? null : evaluateTargetAttackability(displayName, devUser, now);
 
-    for (const [k, v] of Object.entries(tdcMap || {})) {
-      if (!k || k.startsWith("_") || !v || typeof v !== "object") continue;
-      const display = playerDisplayName(v.pseudo || k);
-      const key = normalizePseudo(display);
-      if (!key || !display || !isCleanPlayerName(display) || !knownKeys.has(key)) continue;
-      const tdcVal = typeof v.tdc === "number" && v.tdc > 0 ? Math.floor(v.tdc) : null;
-      if (!byKey.has(key)) {
-        byKey.set(key, {
-          key,
-          name: display,
-          tdc: tdcVal,
-          count: 0,
-          hunts: 0,
-          attackEval: evaluateTargetAttackability(display, getDevUser(), now)
-        });
-      } else if (tdcVal != null) {
-        byKey.get(key).tdc = tdcVal;
-      }
-    }
-
-    getAllAllianceAttacks(now).forEach((a) => {
-      const p = byKey.get(normalizePseudo(a.target));
-      if (p) p.count++;
-    });
-    getAllActiveHunts(now).forEach((h) => {
-      const p = byKey.get(normalizePseudo(h.player));
-      if (p) p.hunts++;
-    });
-
-    return Array.from(byKey.values()).sort(
-      (x, y) => y.count - x.count || y.hunts - x.hunts || x.name.localeCompare(y.name, "fr", { sensitivity: "base" })
+    const activeHunts = getAllActiveHunts(now).filter((h) => normalizePseudo(h.player) === key);
+    const activeAttacks = getAllAllianceAttacks(now).filter(
+      (a) => normalizePseudo(a.attacker) === key || normalizePseudo(a.target) === key
     );
-  }
+    const convoySum = getConvoySummaryForUser(displayName, now);
+    const activeConvoys = convoySum.incoming.concat(convoySum.outgoing);
 
-  function formatRemainingTimeBadge(info, now = Date.now()) {
-    if (!info) return "";
-    if (info.finishAt && Number(info.finishAt) > now) {
-      const leftSec = Math.max(0, Math.ceil((Number(info.finishAt) - now) / 1000));
-      return `<span class="fmz-gb-cd" data-cd="${info.finishAt}">${formatDuration(leftSec)}</span>`;
-    }
-    if (info.remainingText) {
-      return `<span class="fmz-gb-cd">${esc(info.remainingText)}</span>`;
-    }
-    return "";
-  }
+    const tdcBadge =
+      tdc && tdc > 0
+        ? `<b>${formatNumber(tdc)} cm²</b>`
+        : `<span style="color:#94a3b8">Inconnu</span>`;
 
-  function renderLevelGridHtml(entriesObj, emptyMsg, sourceUrl, now = Date.now()) {
-    const entries = Object.entries(entriesObj || {}).sort((a, b) => a[0].localeCompare(b[0], "fr"));
-    if (!entries.length) {
-      return `<div class="fmz-gb-empty">${esc(emptyMsg)} · <a class="fmz-gb-link" href="${esc(sourceUrl)}">Ouvrir la page</a></div>`;
-    }
-    return `
-      <div class="fmz-gb-lvl-grid">
-        ${entries
-          .map(([name, info]) => {
-            const lvl = info && info.level != null ? info.level : 0;
-            const target = info && info.targetLevel != null ? info.targetLevel : null;
-            const remBadge = target != null ? formatRemainingTimeBadge(info, now) : "";
+    const vaBadge =
+      va != null
+        ? `<b>${va}</b>`
+        : `<span style="color:#94a3b8">Non renseignée</span>`;
+
+    const coordsBadge =
+      coords
+        ? `<b>(${coords.x} ; ${coords.y})</b>`
+        : `<span style="color:#94a3b8">Non renseignées</span>`;
+
+    const atkBadge = isMe
+      ? `<span style="color:#94a3b8">Ton compte</span>`
+      : atkEval && atkEval.attackable === true
+        ? `<span style="color:#6ee7b7;font-weight:700">✓ Attaquable (${atkEval.ratioPct}%)</span>`
+        : atkEval && atkEval.attackable === false
+          ? `<span style="color:#fca5a5;font-weight:700">✕ Non attaquable (${atkEval.ratioPct}%)</span>`
+          : `<span style="color:#94a3b8">${esc((atkEval && atkEval.reason) || "TDC manquant")}</span>`;
+
+    const arrivalBadge = isMe
+      ? `<span style="color:#94a3b8">—</span>`
+      : atkEval && atkEval.arrivalAttackable === true
+        ? `<span style="color:#6ee7b7;font-weight:700">✓ À portée (${atkEval.arrivalRatioPct}%)</span>`
+        : atkEval && atkEval.arrivalAttackable === false
+          ? `<span style="color:#fca5a5;font-weight:700">✕ Hors portée (${atkEval.arrivalRatioPct}%)</span>`
+          : `<span style="color:#94a3b8">${esc((atkEval && atkEval.arrivalReason) || "—")}</span>`;
+
+    const huntsHtml = !activeHunts.length
+      ? `<div class="fmz-gb-empty">Aucune chasse en cours.</div>`
+      : activeHunts
+          .map((h) => {
+            const leftSec = Math.max(0, Math.ceil((Number(h.arrivalAt || 0) - now) / 1000));
             return `
-              <div class="fmz-gb-lvl-card">
-                <div class="fmz-gb-lvl-name">${esc(name)}</div>
-                <div class="fmz-gb-lvl-val">Niveau ${esc(lvl)}</div>
-                ${target != null ? `<div class="fmz-gb-lvl-prog">En cours → niv. ${esc(target)}${remBadge ? ` · ${remBadge}` : ""}</div>` : ""}
+              <div class="fmz-gb-row">
+                <div class="fmz-gb-row-top">
+                  <span>🏹 +${formatNumber(h.area || 0)} cm²</span>
+                  <span class="fmz-gb-cd" data-cd="${h.arrivalAt}">${formatDuration(leftSec)}</span>
+                </div>
               </div>
             `;
           })
-          .join("")}
-      </div>
-    `;
-  }
+          .join("");
 
-  function buildBuildingHubHtml(devUser, now) {
-    const profile = getPlayerProfile(devUser);
-    const vaVal = getPlayerAttackSpeed(devUser);
-    const bCount = Object.keys(profile.buildings || {}).length;
-    const lCount = Object.keys(profile.lab || {}).length;
+    const attacksHtml = !activeAttacks.length
+      ? `<div class="fmz-gb-empty">Aucune attaque impliquant ce joueur.</div>`
+      : activeAttacks
+          .map((a) => {
+            const leftSec = Math.max(0, Math.ceil((Number(a.arrivalAt || 0) - now) / 1000));
+            const ants = getAttackSentAnts(a);
+            return `
+              <div class="fmz-gb-row">
+                <div class="fmz-gb-row-top">
+                  <span>⚔️ <b>${esc(playerDisplayName(a.attacker))}</b> → <b>${esc(playerDisplayName(a.target))}</b></span>
+                  <span class="fmz-gb-cd" data-cd="${a.arrivalAt}">${formatDuration(leftSec)}</span>
+                </div>
+                <div class="fmz-gb-sub">${ants > 0 ? `🐜 ${formatNumber(ants)}` : "Effectif inconnu"}</div>
+              </div>
+            `;
+          })
+          .join("");
 
-    const contentHtml =
-      buildingHubTab === "lab"
-        ? `
-          <div class="fmz-gb-summary">
-            🔬 <b>Laboratoire · ${esc(devUser)}</b> · Import auto depuis <a class="fmz-gb-link" href="/laboratoire.php">laboratoire.php</a> · VA : <b>${vaVal != null ? `niv. ${esc(vaVal)}` : "?"}</b>.
-          </div>
-          ${renderLevelGridHtml(profile.lab, "Aucune recherche importée", "/laboratoire.php", now)}
-        `
-        : `
-          <div class="fmz-gb-summary">
-            🏗️ <b>Bâtiments · ${esc(devUser)}</b> · Import auto depuis <a class="fmz-gb-link" href="/construction.php">construction.php</a>.
-          </div>
-          ${renderLevelGridHtml(profile.buildings, "Aucun bâtiment importé", "/construction.php", now)}
-        `;
-
-    return `
-      <div class="fmz-gb-head">
-        <b>🏗️ Bâtiment · ${esc(devUser)}</b>
-        <div class="fmz-gb-head-actions">
-          <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
-          <button id="fmz-gb-pl-list-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
-        </div>
-      </div>
-
-      <div class="fmz-gb-status-bar">
-        ${renderSyncStatusHtml()}
-        <a class="fmz-gb-link" href="${buildingHubTab === "lab" ? "/laboratoire.php" : "/construction.php"}">${buildingHubTab === "lab" ? "Page Laboratoire" : "Page Bâtiments"}</a>
-      </div>
-
-      <div class="fmz-gb-tabs">
-        <button class="fmz-gb-tab ${buildingHubTab !== "lab" ? "active" : ""}" data-bh-tab="buildings" type="button">🏗️ Bâtiments (${bCount})</button>
-        <button class="fmz-gb-tab ${buildingHubTab === "lab" ? "active" : ""}" data-bh-tab="lab" type="button">🔬 Laboratoire (${lCount})</button>
-      </div>
-
-      ${contentHtml}
-    `;
-  }
-
-  function buildPlayersBubbleHtml(devUser, now, collapsedMap) {
-    const players = getKnownPlayers(now);
-    const meKey = normalizePseudo(devUser);
-    const selected = selectedPlayerKey ? players.find((p) => p.key === selectedPlayerKey) : null;
-
-    if (!selected) {
-      return buildBuildingHubHtml(devUser, now);
-    }
-
-    const attacks = getAllAllianceAttacks(now).filter((a) => normalizePseudo(a.target) === selected.key);
-    const hunts = getAllActiveHunts(now).filter((h) => normalizePseudo(h.player) === selected.key);
-    const playerConvoys = getConvoySummaryForUser(selected.name, now);
-    const sim = getTdcChains();
-    const currentTdc = getPlayerTdc(selected.name);
-    const projected = sim.finalTdc && sim.finalTdc.has(selected.key) ? sim.finalTdc.get(selected.key) : null;
-    const profile = getPlayerProfile(selected.name);
-    const vaVal = getPlayerAttackSpeed(selected.name);
-    const atkEval = selected.attackEval || evaluateTargetAttackability(selected.name, devUser, now);
-    const isMe = selected.key === meKey;
-
-    let totalTaken = 0;
-    attacks.forEach((a) => {
-      const ch = sim.attacks.get(String(a.sig || a.id));
-      if (ch && !ch.willFail) {
-        totalTaken += ch.taken || 0;
-      }
-    });
-
-    const arrivalInfoHtml = !isMe
-      ? `<div style="margin-top:5px">🚀 Trajet estimé : <b>${atkEval.travelSec != null ? formatDuration(atkEval.travelSec) : "indisponible"}</b>${atkEval.distance != null ? ` · Distance : <b>${atkEval.distance.toFixed(2)}</b>` : ""}${atkEval.arrivalAt ? ` · Arrivée : <b>${new Date(atkEval.arrivalAt).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}</b>` : ""}<br>📊 TDC estimés à l'arrivée : <b>${atkEval.arrivalTargetTdc != null ? formatNumber(atkEval.arrivalTargetTdc) : "?"}</b> vs <b>${atkEval.arrivalAttackerTdc != null ? formatNumber(atkEval.arrivalAttackerTdc) : "?"}</b> cm² (${atkEval.arrivalRatioPct != null ? `${atkEval.arrivalRatioPct}%` : "ratio inconnu"})</div>`
-      : "";
-
-    const tdcBadgeHtml = currentTdc
-      ? formatTdcChangeBadge(
-          "TDC",
-          currentTdc,
-          projected != null ? projected : currentTdc,
-          projected != null ? (projected - currentTdc) : 0
-        )
-      : `<span class="fmz-gb-tdc-delta fmz-gb-tdc-flat">TDC : inconnu</span>`;
+    const convoysHtml = !activeConvoys.length
+      ? `<div class="fmz-gb-empty">Aucun convoi en cours.</div>`
+      : activeConvoys
+          .map((c) => {
+            const leftSec = Math.max(0, Math.ceil((Number(c.arrivalAt || 0) - now) / 1000));
+            return `
+              <div class="fmz-gb-row">
+                <div class="fmz-gb-row-top">
+                  <span>🚚 <b>${esc(c.fromName)}</b> → <b>${esc(c.toName)}</b></span>
+                  <span class="fmz-gb-cd" data-cd="${c.arrivalAt}">${formatDuration(leftSec)}</span>
+                </div>
+                <div class="fmz-gb-sub">🪵 ${formatNumber(c.wood)} · 🍎 ${formatNumber(c.apples)}</div>
+              </div>
+            `;
+          })
+          .join("");
 
     const overviewTabHtml = `
       <div class="fmz-gb-summary">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px">
-          <b>🎯 Règle 50%–300% (vs ${esc(devUser)})</b>
-        </div>
-        <div>${esc(atkEval.safeReason || atkEval.reason)}</div>
-        ${arrivalInfoHtml}
-        <div class="fmz-gb-tdc-line">${tdcBadgeHtml}</div>
-        <div style="margin-top:6px">
-          ⚡ Vitesse d'attaque (VA) : <b>${vaVal != null ? `niveau ${esc(vaVal)}` : "non renseignée"}</b><br>
-          ⚔️ Attaques sur lui : <b>${attacks.length}</b> · 📉 Pris max : <b>${formatNumber(totalTaken)} cm²</b> · 🏹 Chasses : <b>${hunts.length}</b><br>
-          🚚 Convois entrants : <b>${playerConvoys.incoming.length}</b> · sortants : <b>${playerConvoys.outgoing.length}</b>
-        </div>
+        <div>📐 TDC : ${tdcBadge}</div>
+        <div>⚡ Vitesse d'attaque (VA) : ${vaBadge}</div>
+        <div>📍 Coordonnées : ${coordsBadge}</div>
+        <div>🎯 Portée actuelle (50%–300%) : ${atkBadge}</div>
+        <div>🕒 Portée à l'arrivée : ${arrivalBadge}</div>
       </div>
-      ${renderSectionBlock(
-        "pl_attacks",
-        "⚔️ Attaques en cours sur ce joueur",
-        attacks.length,
-        !attacks.length
-          ? `<div class="fmz-gb-empty">Aucune attaque en cours sur ${esc(selected.name)}.</div>`
-          : attacks
-              .map((a) => {
-                const leftSec = Math.max(0, Math.ceil((Number(a.arrivalAt || 0) - now) / 1000));
-                const isCritical = leftSec <= 15 * 60;
-                const isWarn = leftSec <= 30 * 60;
-                const urgencyClass = isCritical ? "critical" : isWarn ? "warn" : "";
-                const sentAnts = getAttackSentAnts(a);
-                const defTdc = getAttackTdcSummary(a);
-                const atkTdc = getAttackerTdcSummary(a);
-                const willFail = defTdc.willFail;
-                const arrivalTxt = a.arrivalLabel
-                  ? esc(a.arrivalLabel)
-                  : new Date(Number(a.arrivalAt || now)).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
-                const badges = [];
-                if (defTdc.hasTdc) {
-                  const defAfter = !willFail && defTdc.taken > 0 ? defTdc.afterTdc : defTdc.beforeTdc;
-                  const defDelta = !willFail && defTdc.taken > 0 ? -defTdc.taken : 0;
-                  badges.push(formatTdcChangeBadge(selected.name, defTdc.beforeTdc, defAfter, defDelta));
-                }
-                if (atkTdc.hasTdc) {
-                  const atkAfter = !willFail && atkTdc.taken > 0 ? atkTdc.afterTdc : atkTdc.beforeTdc;
-                  const atkDelta = !willFail && atkTdc.taken > 0 ? atkTdc.taken : 0;
-                  badges.push(formatTdcChangeBadge(playerDisplayName(a.attacker || "Attaquant"), atkTdc.beforeTdc, atkAfter, atkDelta));
-                }
-                return `
-                  <div class="fmz-gb-row ${isWarn ? "soon" : ""} ${willFail ? "will-fail" : ""}">
-                    <div class="fmz-gb-row-top">
-                      <span>${willFail ? "⚠️" : isCritical ? "🚨" : "⚔️"} <b>${esc(playerDisplayName(a.attacker || "Inconnu"))}</b></span>
-                      <span class="fmz-gb-cd ${urgencyClass}" data-cd="${a.arrivalAt}">${formatDuration(leftSec)}</span>
-                    </div>
-                    <div class="fmz-gb-sub">🕒 ${arrivalTxt} · ${sentAnts > 0 ? `🐜 ${formatNumber(sentAnts)}` : "🐜 effectif ?"}</div>
-                    ${badges.length ? `<div class="fmz-gb-tdc-line">${badges.join("")}</div>` : ""}
-                    ${willFail ? `<div class="fmz-gb-fail">⚠️ ${esc(defTdc.failReason)}</div>` : ""}
-                  </div>
-                `;
-              })
-              .join(""),
-        `danger ${attacks.some((a) => (Number(a.arrivalAt || 0) - now) <= 30 * 60 * 1000) ? "urgent" : ""}`,
-        !!collapsedMap.pl_attacks
-      )}
-      ${renderSectionBlock(
-        "pl_hunts",
-        "🏹 Chasses en cours",
-        hunts.length,
-        !hunts.length
-          ? `<div class="fmz-gb-empty">Aucune chasse en cours.</div>`
-          : hunts
-              .slice()
-              .sort((x, y) => Number(x.arrivalAt || 0) - Number(y.arrivalAt || 0))
-              .map((h) => {
-                const leftSec = Math.max(0, Math.ceil((Number(h.arrivalAt || 0) - now) / 1000));
-                const tdcInfo = getHuntTdcSummary(h);
-                return `
-                  <div class="fmz-gb-row">
-                    <div class="fmz-gb-row-top">
-                      <span>🏹 <b>${esc(selected.name)}</b>${h.area ? ` · +${formatNumber(h.area)} cm²` : ""}</span>
-                      <span class="fmz-gb-cd" data-cd="${h.arrivalAt}">${formatDuration(leftSec)}</span>
-                    </div>
-                    ${
-                      tdcInfo.hasTdc
-                        ? `<div class="fmz-gb-tdc-line">${formatTdcChangeBadge("TDC", tdcInfo.beforeTdc, tdcInfo.afterTdc, tdcInfo.gainedTdc)}</div>`
-                        : `<div class="fmz-gb-sub">TDC inconnu</div>`
-                    }
-                  </div>
-                `;
-              })
-              .join(""),
-        "hunt",
-        !!collapsedMap.pl_hunts
-      )}
-      ${renderSectionBlock(
-        "pl_convoy_in",
-        "📥 Convois entrants",
-        playerConvoys.incoming.length,
-        !playerConvoys.incoming.length
-          ? `<div class="fmz-gb-empty">Aucun convoi entrant.</div>`
-          : playerConvoys.incoming
-              .map((c) => {
-                const leftSec = Math.max(0, Math.ceil((c.arrivalAt - now) / 1000));
-                return `<div class="fmz-gb-row"><div class="fmz-gb-row-top"><span>De <b>${esc(c.fromName)}</b> · 🪵 ${formatNumber(c.wood)} · 🍎 ${formatNumber(c.apples)}</span><span class="fmz-gb-cd" data-cd="${c.arrivalAt}">${formatDuration(leftSec)}</span></div></div>`;
-              })
-              .join(""),
-        "in",
-        !!collapsedMap.pl_convoy_in
-      )}
-      ${renderSectionBlock(
-        "pl_convoy_out",
-        "📤 Convois sortants",
-        playerConvoys.outgoing.length,
-        !playerConvoys.outgoing.length
-          ? `<div class="fmz-gb-empty">Aucun convoi sortant.</div>`
-          : playerConvoys.outgoing
-              .map((c) => {
-                const leftSec = Math.max(0, Math.ceil((c.arrivalAt - now) / 1000));
-                return `<div class="fmz-gb-row"><div class="fmz-gb-row-top"><span>Vers <b>${esc(c.toName)}</b> · 🪵 ${formatNumber(c.wood)} · 🍎 ${formatNumber(c.apples)}</span><span class="fmz-gb-cd" data-cd="${c.arrivalAt}">${formatDuration(leftSec)}</span></div></div>`;
-              })
-              .join(""),
-        "out",
-        !!collapsedMap.pl_convoy_out
-      )}
+
+      <div class="fmz-gb-sec hunt">
+        <div class="fmz-gb-sec-title"><span>🏹 Chasses en cours</span><span>${activeHunts.length}</span></div>
+        <div class="fmz-gb-sec-body">${huntsHtml}</div>
+      </div>
+
+      <div class="fmz-gb-sec danger">
+        <div class="fmz-gb-sec-title"><span>⚔️ Attaques liées</span><span>${activeAttacks.length}</span></div>
+        <div class="fmz-gb-sec-body">${attacksHtml}</div>
+      </div>
+
+      <div class="fmz-gb-sec out">
+        <div class="fmz-gb-sec-title"><span>🚚 Convois liés</span><span>${activeConvoys.length}</span></div>
+        <div class="fmz-gb-sec-body">${convoysHtml}</div>
+      </div>
     `;
 
+    const renderLevelCards = (namesList, dataMap, emptyHint) => {
+      const entries = namesList.filter((n) => dataMap && dataMap[n] && Number.isFinite(Number(dataMap[n].level)));
+      if (!entries.length) {
+        return `<div class="fmz-gb-empty">${emptyHint}</div>`;
+      }
+      return `
+        <div class="fmz-gb-lvl-grid">
+          ${entries
+            .map((name) => {
+              const item = dataMap[name];
+              const hasTarget = item.targetLevel != null && Number(item.targetLevel) > Number(item.level);
+              const remSec = Number(item.finishAt || 0) > now ? Math.max(0, Math.ceil((Number(item.finishAt) - now) / 1000)) : 0;
+              const progHtml = hasTarget
+                ? `<div class="fmz-gb-lvl-prog" ${Number(item.finishAt || 0) > now ? `data-cd="${item.finishAt}"` : ""}>⏳ → Niv. ${esc(item.targetLevel)}${remSec > 0 ? ` (${formatDuration(remSec)})` : item.remainingText ? ` (${esc(item.remainingText)})` : ""}</div>`
+                : "";
+              return `
+                <div class="fmz-gb-lvl-card">
+                  <div class="fmz-gb-lvl-name">${esc(name)}</div>
+                  <div class="fmz-gb-lvl-val">Niveau ${esc(item.level)}</div>
+                  ${progHtml}
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      `;
+    };
+
     const buildingsTabHtml = `
-      <div class="fmz-gb-summary">
-        🏗️ <b>Bâtiments de ${esc(selected.name)}</b> · Import automatique depuis <a class="fmz-gb-link" href="/construction.php">construction.php</a>.
+      <div class="fmz-gb-sec in">
+        <div class="fmz-gb-sec-title"><span>🏗️ Bâtiments</span><span>${Object.keys(prof.buildings || {}).length}</span></div>
+        <div class="fmz-gb-sec-body">
+          ${renderLevelCards(
+            BUILDING_NAMES,
+            prof.buildings,
+            `Aucun bâtiment enregistré. ${isMe ? 'Ouvre <a class="fmz-gb-link" href="/construction.php">Construction</a> pour importer.' : "En attente de synchronisation."}`
+          )}
+        </div>
       </div>
-      ${renderLevelGridHtml(
-        profile.buildings,
-        "Aucun bâtiment importé pour ce joueur",
-        "/construction.php",
-        now
-      )}
     `;
 
     const labTabHtml = `
-      <div class="fmz-gb-summary">
-        🔬 <b>Laboratoire de ${esc(selected.name)}</b> · Import automatique depuis <a class="fmz-gb-link" href="/laboratoire.php">laboratoire.php</a> · VA : <b>${vaVal != null ? `niv. ${esc(vaVal)}` : "?"}</b>.
+      <div class="fmz-gb-sec out">
+        <div class="fmz-gb-sec-title"><span>🔬 Laboratoire</span><span>${Object.keys(prof.lab || {}).length}</span></div>
+        <div class="fmz-gb-sec-body">
+          ${renderLevelCards(
+            LAB_NAMES,
+            prof.lab,
+            `Aucune recherche enregistrée. ${isMe ? 'Ouvre <a class="fmz-gb-link" href="/laboratoire.php">Laboratoire</a> pour importer.' : "En attente de synchronisation."}`
+          )}
+        </div>
       </div>
-      ${renderLevelGridHtml(
-        profile.lab,
-        "Aucune recherche importée pour ce joueur",
-        "/laboratoire.php",
-        now
-      )}
     `;
 
-    const activeTabContent =
+    const selectorOptions = Array.from(
+      new Set(
+        DEFAULT_PLAYERS.map((p) => playerDisplayName(p.name))
+          .concat(
+            Object.entries(tdcMap)
+              .filter(([k, v]) => k && !k.startsWith("_") && knownKeys.has(normalizePseudo((v && v.pseudo) || k)) && v && v.pseudo)
+              .map(([, v]) => playerDisplayName(v.pseudo))
+          )
+          .concat([displayName])
+      )
+    ).sort((a, b) => a.localeCompare(b, "fr"));
+
+    const tabBodyHtml =
       selectedPlayerTab === "buildings"
         ? buildingsTabHtml
-        : (selectedPlayerTab === "lab" ? labTabHtml : overviewTabHtml);
+        : selectedPlayerTab === "lab"
+          ? labTabHtml
+          : overviewTabHtml;
 
     return `
       <div class="fmz-gb-head">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <b>👤 Page joueur · ${esc(selected.name)} ${presenceHtml(selected.name)}</b>
-        </div>
+        <b>👤 Fiche joueur · ${esc(displayName)}</b>
         <div class="fmz-gb-head-actions">
           <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
-          <button id="fmz-gb-pl-close" class="fmz-gb-btn" type="button" title="Fermer">✕</button>
+          <button id="fmz-gb-pl-close" class="fmz-gb-btn" type="button" title="Fermer la fiche joueur">✕</button>
         </div>
       </div>
 
       <div class="fmz-gb-status-bar">
         ${renderSyncStatusHtml()}
-        <span>TDC : <b>${currentTdc ? `${formatNumber(currentTdc)} cm²` : "?"}</b> · VA : <b>${vaVal != null ? `niv. ${esc(vaVal)}` : "?"}</b></span>
+        <select id="fmz-gb-player-select" class="fmz-gb-inp" style="width:auto;margin-top:0;padding:3px 7px;font-size:11px">
+          ${selectorOptions
+            .map(
+              (pName) =>
+                `<option value="${esc(normalizePseudo(pName))}" ${normalizePseudo(pName) === key ? "selected" : ""}>${esc(pName)}</option>`
+            )
+            .join("")}
+        </select>
       </div>
 
       <div class="fmz-gb-tabs">
-        <button class="fmz-gb-tab ${selectedPlayerTab === "overview" ? "active" : ""}" data-pl-tab="overview" type="button">📊 Aperçu</button>
-        <button class="fmz-gb-tab ${selectedPlayerTab === "buildings" ? "active" : ""}" data-pl-tab="buildings" type="button">🏗️ Bâtiments (${Object.keys(profile.buildings || {}).length})</button>
-        <button class="fmz-gb-tab ${selectedPlayerTab === "lab" ? "active" : ""}" data-pl-tab="lab" type="button">🔬 Laboratoire (${Object.keys(profile.lab || {}).length})</button>
+        <button class="fmz-gb-tab ${selectedPlayerTab === "overview" ? "active" : ""}" data-player-tab="overview" type="button">Aperçu</button>
+        <button class="fmz-gb-tab ${selectedPlayerTab === "buildings" ? "active" : ""}" data-player-tab="buildings" type="button">Bâtiments</button>
+        <button class="fmz-gb-tab ${selectedPlayerTab === "lab" ? "active" : ""}" data-player-tab="lab" type="button">Laboratoire</button>
       </div>
 
-      ${activeTabContent}
+      ${tabBodyHtml}
     `;
   }
 
   function renderGlobalBubble(forceRender = false) {
-    injectGlobalBubbleStyles();
     if (!ensureContainersAttached()) return;
-
-    const now = Date.now();
-    const devUser = getDevUser();
-    const locked = isSessionLocked();
-    const incomingAttacks = getIncomingAttacksForCurrentUser();
-    const outgoingAttacks = getOutgoingAttacksForCurrentUser(now);
-    const allAllianceAttacks = getAllAllianceAttacks(now);
-    const convoys = getConvoySummaryForUser(devUser, now);
-    const allHunts = getAllActiveHunts(now);
-    const finishedHunts = readJsonArray(STORAGE_KEYS.huntHistory).slice(0, 8);
-    const openRequestsCount = convoyRequests.filter((r) => r.status !== "done").length;
-    const isDomeOpen = isGlobalBubbleOpen();
-    const isConvoyOpen = isConvoyBubbleOpen();
-    const isAllianceOpen = isAllianceBubbleOpen();
-    const isStatsOpen = isStatsBubbleOpen();
-    const isPlayersOpen = isPlayersBubbleOpen();
-    const collapsedMap = getCollapsedSections();
+    injectGlobalBubbleStyles();
 
     const leftDock = document.getElementById("fmz-gb-left-dock");
     const root = document.getElementById("fmz-gb-root");
-    if (!leftDock || !root) return;
+    const now = Date.now();
+    const devUser = getDevUser();
+    const collapsedMap = getCollapsedSections();
 
-    const updateBtnClass = `fmz-gb-fab update${updateAvailableInfo.available ? " needs-update" : ""}`;
-    const updateBtnLabel = updateAvailableInfo.available
-      ? `⬆️ MàJ (${esc(updateAvailableInfo.remoteVersion)})`
-      : "⬆️ MàJ script";
-    const updateBtnTitle = updateAvailableInfo.available
-      ? `Nouvelle version ${updateAvailableInfo.remoteVersion} disponible (actuelle : ${SCRIPT_VERSION})`
-      : `Script à jour (${SCRIPT_VERSION})`;
+    const myAttacks = getOutgoingAttacksForCurrentUser(now);
+    const myHunts = getAllActiveHunts(now).filter((h) => samePseudo(h.player, devUser));
+    const myConvoys = getConvoySummaryForUser(devUser, now);
+    const myConvoyTotal = myConvoys.incoming.length + myConvoys.outgoing.length;
 
-    const leftDockHtml = `
-      <a id="fmz-gb-discord-fab" class="fmz-gb-fab" href="${esc(SHORTCUT_LINKS.discordUrl)}" target="_blank" rel="noopener noreferrer" title="Ouvrir Discord">
-        <span>💬 Discord</span>
-      </a>
-      <a id="fmz-gb-site-fab" class="fmz-gb-fab" href="${esc(SHORTCUT_LINKS.siteUrl)}" target="_blank" rel="noopener noreferrer" title="Ouvrir le site applizzz">
-        <span>🌐 Site</span>
-      </a>
-      <a id="fmz-gb-update-fab" class="${updateBtnClass}" href="${esc(SHORTCUT_LINKS.scriptUpdateUrl)}" target="_blank" rel="noopener noreferrer" title="${esc(updateBtnTitle)}">
-        <span>${updateBtnLabel}</span>
-      </a>
-      <button id="fmz-gb-stats-fab" class="fmz-gb-fab stats ${isStatsOpen ? "active" : ""}" type="button" title="Tableau de bord de l'alliance">
-        <span>📊 Tableau de bord</span>
-      </button>
-    `;
+    const allAllianceAttacks = getAllAllianceAttacks(now);
+    const incomingToMe = getIncomingAttacksForCurrentUser();
+    const hasUrgentIncoming = incomingToMe.some((a) => (Number(a.arrivalAt || 0) - now) <= 30 * 60 * 1000);
+    const openConvoyRequestsCount = convoyRequests.filter((r) => r.status !== "done").length;
+
+    const domeOpen = isGlobalBubbleOpen();
+    const convoyOpen = isConvoyBubbleOpen();
+    const allianceOpen = isAllianceBubbleOpen();
+    const statsOpen = isStatsBubbleOpen();
+    const playersOpen = isPlayersBubbleOpen();
 
     const leftDockSig = [
-      updateBtnClass,
-      updateBtnLabel,
-      updateBtnTitle,
-      isStatsOpen ? 1 : 0
-    ].join("##");
-
-    const activeCardMode = isStatsOpen
-      ? "stats"
-      : isPlayersOpen
-        ? (selectedPlayerKey ? `player:${selectedPlayerKey}:${selectedPlayerTab}` : `bh:${buildingHubTab}`)
-        : isAllianceOpen
-          ? "alliance"
-          : isConvoyOpen
-            ? "convoy"
-            : isDomeOpen
-              ? "dome"
-              : "none";
-
-    const rootSig = [
       devUser,
-      locked ? 1 : 0,
-      accountDrawerOpen ? 1 : 0,
+      statsOpen ? "1" : "0",
+      playersOpen ? "1" : "0",
+      selectedPlayerKey,
+      selectedPlayerTab,
       syncStatus.state,
-      syncStatus.label,
-      activeCardMode,
-      allianceAttackFilter,
-      allianceAttackSort,
-      JSON.stringify(collapsedMap),
-      lastCommerceMessage,
-      IS_ATTACK_PAGE || IS_COMMERCE ? 1 : 0,
-      allHunts.map((h) => `${h.sig}:${h.area}`).join(";"),
-      incomingAttacks.map((a) => `${a.sig}:${a.ants}`).join(";"),
-      outgoingAttacks.map((a) => `${a.sig}:${a.ants}`).join(";"),
-      allAllianceAttacks.map((a) => `${a.sig}:${a.ants}`).join(";"),
-      convoys.incoming.map((c) => `${c.id}:${c.wood}:${c.apples}`).join(";"),
-      convoys.outgoing.map((c) => `${c.id}:${c.wood}:${c.apples}`).join(";"),
-      convoyRequests.map((r) => `${r.id}:${r.status}:${JSON.stringify(r.deliveries || [])}`).join(";"),
-      finishedHunts.map((h) => `${h.sig || h.id}:${h.area}`).join(";"),
-      isStatsOpen || isPlayersOpen ? JSON.stringify(readAllianceTdcMap()) : ""
-    ].join("##");
+      syncStatus.label
+    ].join("|");
 
     if (forceRender || leftDockSig !== lastLeftDockSig) {
-      leftDock.innerHTML = leftDockHtml;
       lastLeftDockSig = leftDockSig;
 
-      const statsFab = leftDock.querySelector("#fmz-gb-stats-fab");
-      if (statsFab) {
-        statsFab.onclick = () => {
-          const next = !isStatsBubbleOpen();
-          setStatsBubbleOpen(next);
-          if (next) {
-            setPlayersBubbleOpen(false);
-            setGlobalBubbleOpen(false);
-            setConvoyBubbleOpen(false);
-            setAllianceBubbleOpen(false);
-          }
-          renderGlobalBubble(true);
-        };
-      }
-    }
-
-    if (!forceRender && rootSig === lastRootSig && root.innerHTML.trim() !== "") {
-      return;
-    }
-
-    root.classList.toggle("has-armee-badge", IS_ATTACK_PAGE || IS_COMMERCE);
-
-    const totalEvents =
-      incomingAttacks.length +
-      outgoingAttacks.length +
-      convoys.incoming.length +
-      allHunts.length +
-      convoys.outgoing.length;
-
-    const domeBadge = incomingAttacks.length > 0
-      ? `🛡️ ${incomingAttacks.length}`
-      : `🌐 ${totalEvents}`;
-
-    prevPillCounts.alliance = allAllianceAttacks.length;
-    prevPillCounts.convoy = openRequestsCount;
-    prevPillCounts.dome = domeBadge;
-
-    let innerCardHtml = "";
-    let cardExtraClass = "";
-
-    if (isStatsOpen) {
-      innerCardHtml = buildStatsBubbleHtml(devUser, now, collapsedMap);
-    } else if (isPlayersOpen) {
-      innerCardHtml = buildPlayersBubbleHtml(devUser, now, collapsedMap);
-      if (selectedPlayerKey) cardExtraClass = "fmz-player-page";
-    } else if (isAllianceOpen) {
-      innerCardHtml = buildAllianceBubbleHtml(devUser, now, collapsedMap);
-    } else if (isConvoyOpen) {
-      innerCardHtml = buildConvoyBubbleHtml(devUser, now, collapsedMap);
-    } else if (isDomeOpen) {
-      const huntsHtml = !allHunts.length
-        ? `<div class="fmz-gb-empty">Aucune chasse en cours dans l'alliance.</div>`
-        : allHunts
-            .map((h) => {
-              const leftSec = Math.max(0, Math.ceil((h.arrivalAt - now) / 1000));
-              const tdcInfo = getHuntTdcSummary(h);
-              const areaLabel = h.area ? ` · +${formatNumber(h.area)} cm²` : "";
-              const tdcSub = tdcInfo.hasTdc
-                ? `<div class="fmz-gb-tdc-line">${formatTdcChangeBadge("TDC", tdcInfo.beforeTdc, tdcInfo.afterTdc, tdcInfo.gainedTdc)}</div>`
-                : `<div class="fmz-gb-tdc">TDC actuel / après : <a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.membersUrl)}">Lire page Membres</a></div>`;
-              return `
-                <div class="fmz-gb-row">
-                  <div class="fmz-gb-row-top">
-                    <span><b>${esc(playerDisplayName(h.player || "Joueur"))}</b>${areaLabel}</span>
-                    <span class="fmz-gb-cd" data-cd="${h.arrivalAt}">${formatDuration(leftSec)}</span>
-                  </div>
-                  ${tdcSub}
-                </div>
-              `;
-            })
-            .join("");
-
-      const finishedHuntsHtml = !finishedHunts.length
-        ? `<div class="fmz-gb-empty">Aucune chasse terminée enregistrée.</div>`
-        : finishedHunts
-            .map((h) => {
-              const startTs = Number(h.firstSeenAt || h.detectedAt || 0);
-              const endTs = Number(h.finishedAt || h.arrivalAt || 0);
-              const durTxt = startTs > 0 && endTs > startTs
-                ? ` · ⏱️ ${formatDuration(Math.round((endTs - startTs) / 1000))}`
-                : "";
-              const areaTxt = h.area ? `+${formatNumber(h.area)} cm²` : "Chasse";
-              return `
-                <div class="fmz-gb-row">
-                  <div class="fmz-gb-row-top">
-                    <span><b>${esc(playerDisplayName(h.player || devUser))}</b> · <b>${areaTxt}</b></span>
-                    <span class="fmz-gb-cd">Terminée${durTxt}</span>
-                  </div>
-                </div>
-              `;
-            })
-            .join("");
-
-      const attacksHtml = !incomingAttacks.length
-        ? `<div class="fmz-gb-empty">Aucune attaque en cours sur moi.</div>`
-        : incomingAttacks
-            .map((a) => {
-              const leftSec = Math.max(0, Math.ceil((Number(a.arrivalAt || 0) - now) / 1000));
-              const isCritical = leftSec <= 15 * 60;
-              const isWarn = leftSec <= 30 * 60;
-              const urgencyClass = isCritical ? "critical" : isWarn ? "warn" : "";
-              const tdcInfo = getAttackTdcSummary(a);
-              const atkTdc = getAttackerTdcSummary(a);
-              const sentAnts = getAttackSentAnts(a);
-              const willFail = tdcInfo.willFail;
-              const atkClean = playerDisplayName(a.attacker || "Inconnu");
-              const defClean = playerDisplayName(a.target || devUser);
-              const badges = [];
-              if (tdcInfo.hasTdc) {
-                const defAfter = !willFail && tdcInfo.taken > 0 ? tdcInfo.afterTdc : tdcInfo.beforeTdc;
-                const defDelta = !willFail && tdcInfo.taken > 0 ? -tdcInfo.taken : 0;
-                badges.push(formatTdcChangeBadge(defClean, tdcInfo.beforeTdc, defAfter, defDelta));
-              }
-              if (atkTdc.hasTdc) {
-                const atkAfter = !willFail && atkTdc.taken > 0 ? atkTdc.afterTdc : atkTdc.beforeTdc;
-                const atkDelta = !willFail && atkTdc.taken > 0 ? atkTdc.taken : 0;
-                badges.push(formatTdcChangeBadge(atkClean, atkTdc.beforeTdc, atkAfter, atkDelta));
-              }
-              const antsPart = sentAnts > 0
-                ? `🐜 ${formatNumber(sentAnts)}`
-                : `🐜 effectif inconnu`;
-              const tdcSub = badges.length
-                ? `<div class="fmz-gb-tdc-line">${badges.join("")}</div><div class="fmz-gb-sub">${antsPart}</div>`
-                : `<div class="fmz-gb-tdc">TDC : <a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.membersUrl)}">Lire page Membres</a> · ${antsPart}</div>`;
-              const ruleLine = willFail
-                ? `<div class="fmz-gb-fail">⚠️ Hors plage 50%–300% (0 cm² pris) : ${esc(tdcInfo.failReason)}</div>`
-                : (tdcInfo.hasTdc ? `<div class="fmz-gb-rule">🎯 Prise max : <b>${formatNumber(tdcInfo.taken)} cm²</b> (20% cible / effectif)</div>` : "");
-              return `
-                <div class="fmz-gb-row ${isWarn ? "soon" : ""} targeted-me ${willFail ? "will-fail" : ""}">
-                  <div class="fmz-gb-row-top">
-                    <b>${willFail ? "⚠️" : isCritical ? "🚨" : "🐎"} ${esc(atkClean)}</b>
-                    <span class="fmz-gb-cd ${urgencyClass}" data-cd="${a.arrivalAt}">${formatDuration(leftSec)}</span>
-                  </div>
-                  ${tdcSub}
-                  ${ruleLine}
-                </div>
-              `;
-            })
-            .join("");
-
-      const myOutgoingHtml = !outgoingAttacks.length
-        ? `<div class="fmz-gb-empty">Aucune attaque lancée en cours.</div>`
-        : outgoingAttacks
-            .map((a) => {
-              const leftSec = Math.max(0, Math.ceil((Number(a.arrivalAt || 0) - now) / 1000));
-              const isCritical = leftSec <= 15 * 60;
-              const isWarn = leftSec <= 30 * 60;
-              const urgencyClass = isCritical ? "critical" : isWarn ? "warn" : "";
-              const tdcInfo = getAttackTdcSummary(a);
-              const atkTdc = getAttackerTdcSummary(a);
-              const sentAnts = getAttackSentAnts(a);
-              const willFail = tdcInfo.willFail;
-              const atkClean = playerDisplayName(a.attacker || devUser);
-              const defClean = playerDisplayName(a.target || "?");
-              const badges = [];
-              if (atkTdc.hasTdc) {
-                const atkAfter = !willFail && atkTdc.taken > 0 ? atkTdc.afterTdc : atkTdc.beforeTdc;
-                const atkDelta = !willFail && atkTdc.taken > 0 ? atkTdc.taken : 0;
-                badges.push(formatTdcChangeBadge(atkClean, atkTdc.beforeTdc, atkAfter, atkDelta));
-              }
-              if (tdcInfo.hasTdc) {
-                const defAfter = !willFail && tdcInfo.taken > 0 ? tdcInfo.afterTdc : tdcInfo.beforeTdc;
-                const defDelta = !willFail && tdcInfo.taken > 0 ? -tdcInfo.taken : 0;
-                badges.push(formatTdcChangeBadge(defClean, tdcInfo.beforeTdc, defAfter, defDelta));
-              }
-              return `
-                <div class="fmz-gb-row ${isWarn ? "soon" : ""} ${willFail ? "will-fail" : ""}">
-                  <div class="fmz-gb-row-top">
-                    <span>${willFail ? "⚠️" : isCritical ? "🚨" : "⚔️"} <b>${esc(atkClean)}</b> → <b>${esc(defClean)}</b></span>
-                    <span class="fmz-gb-cd ${urgencyClass}" data-cd="${a.arrivalAt}">${formatDuration(leftSec)}</span>
-                  </div>
-                  <div class="fmz-gb-sub">${sentAnts > 0 ? `🐜 ${formatNumber(sentAnts)}` : "🐜 effectif ?"}${a.targetKind ? ` · ${esc(a.targetKind)}` : ""}</div>
-                  ${badges.length ? `<div class="fmz-gb-tdc-line">${badges.join("")}</div>` : ""}
-                  ${willFail ? `<div class="fmz-gb-fail">⚠️ ${esc(tdcInfo.failReason)}</div>` : ""}
-                </div>
-              `;
-            })
-            .join("");
-
-      const incomingConvoysHtml = !convoys.incoming.length
-        ? `<div class="fmz-gb-empty">Aucun convoi en route vers moi.</div>`
-        : convoys.incoming
-            .map((c) => {
-              const leftSec = Math.max(0, Math.ceil((c.arrivalAt - now) / 1000));
-              return `
-                <div class="fmz-gb-row">
-                  <div class="fmz-gb-row-top">
-                    <span>De <b>${esc(c.fromName)}</b> · 🪵 ${formatNumber(c.wood)} · 🍎 ${formatNumber(c.apples)}</span>
-                    <span class="fmz-gb-cd" data-cd="${c.arrivalAt}">${formatDuration(leftSec)}</span>
-                  </div>
-                </div>
-              `;
-            })
-            .join("");
-
-      const outgoingConvoysHtml = !convoys.outgoing.length
-        ? `<div class="fmz-gb-empty">Aucun convoi lancé en cours.</div>`
-        : convoys.outgoing
-            .map((c) => {
-              const leftSec = Math.max(0, Math.ceil((c.arrivalAt - now) / 1000));
-              return `
-                <div class="fmz-gb-row">
-                  <div class="fmz-gb-row-top">
-                    <span>Vers <b>${esc(c.toName)}</b> · 🪵 ${formatNumber(c.wood)} · 🍎 ${formatNumber(c.apples)}</span>
-                    <span class="fmz-gb-cd" data-cd="${c.arrivalAt}">${formatDuration(leftSec)}</span>
-                  </div>
-                </div>
-              `;
-            })
-            .join("");
-
-      const accountHtml = !locked && accountDrawerOpen
-        ? `
-          <div class="fmz-gb-account-box">
-            <div class="fmz-gb-sub">Pseudo / Session Worker :</div>
-            <div class="fmz-gb-account-row">
-              <input id="fmz-gb-pseudo-input" class="fmz-gb-account-input" type="text" value="${esc(devUser)}" autocomplete="off">
-              <button id="fmz-gb-pseudo-save" class="fmz-gb-btn" type="button">OK</button>
-              <button id="fmz-gb-logout-btn" class="fmz-gb-btn" type="button" title="Réinitialiser mot de passe et token">Reset</button>
-            </div>
-          </div>
-        `
+      const playerCardHtml = playersOpen
+        ? `<div id="fmz-gb-card" class="fmz-gb-card fmz-player-page fmz-hud-enter">${renderPlayersPageHtml(devUser, now)}</div>`
         : "";
 
-      const accBtnHtml = !locked
-        ? `<button id="fmz-gb-acc" class="fmz-gb-btn" type="button" title="Compte & session">⚙️</button>`
-        : "";
+      const statsCardHtml =
+        statsOpen && !playersOpen
+          ? `<div id="fmz-gb-card" class="fmz-gb-card fmz-hud-enter">${buildStatsBubbleHtml(devUser, now, collapsedMap)}</div>`
+          : "";
 
-      const membersLink = `<a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.membersUrl)}">📋 Membres (TDC)</a>`;
-
-      innerCardHtml = `
-        <div class="fmz-gb-head">
-          <b>🐜 Dôme · ${esc(devUser)}</b>
-          <div class="fmz-gb-head-actions">
-            <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
-            ${accBtnHtml}
-            <button id="fmz-gb-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
-          </div>
+      leftDock.innerHTML = `
+        ${playerCardHtml}
+        ${statsCardHtml}
+        <div class="fmz-gb-dock">
+          <button id="fmz-gb-st-fab" class="fmz-gb-fab stats ${statsOpen ? "active" : ""}" type="button" title="Tableau de bord ${OWN_ALLIANCE_TAG}">
+            <span>📊 ${OWN_ALLIANCE_TAG}</span>
+          </button>
+          <button id="fmz-gb-pl-fab" class="fmz-gb-fab players ${playersOpen ? "active" : ""}" type="button" title="Fiche joueur (${esc(devUser)})">
+            <span>👤 Joueur</span>
+          </button>
         </div>
-
-        <div class="fmz-gb-status-bar">
-          ${renderSyncStatusHtml()}
-          ${membersLink}
-        </div>
-
-        ${accountHtml}
-
-        ${renderSectionBlock(
-          "hunts",
-          "⚔️ Chasses en cours (tous)",
-          allHunts.length,
-          huntsHtml,
-          "hunt",
-          !!collapsedMap.hunts
-        )}
-
-        ${renderSectionBlock(
-          "attacks",
-          "🛡️ Attaques en cours sur moi",
-          incomingAttacks.length,
-          attacksHtml,
-          `danger ${incomingAttacks.some((a) => (Number(a.arrivalAt || 0) - now) <= 30 * 60 * 1000) ? "urgent" : ""}`,
-          !!collapsedMap.attacks
-        )}
-
-        ${renderSectionBlock(
-          "my_attacks",
-          "⚔️ Mes attaques",
-          outgoingAttacks.length,
-          myOutgoingHtml,
-          "out",
-          !!collapsedMap.my_attacks
-        )}
-
-        ${renderSectionBlock(
-          "convoy_in",
-          "📥 Convois qui arrivent sur moi",
-          convoys.incoming.length,
-          incomingConvoysHtml,
-          "in",
-          !!collapsedMap.convoy_in
-        )}
-
-        ${renderSectionBlock(
-          "convoy_out",
-          "📤 Convois que j'ai lancés",
-          convoys.outgoing.length,
-          outgoingConvoysHtml,
-          "out",
-          !!collapsedMap.convoy_out
-        )}
-
-        ${renderSectionBlock(
-          "hunt_hist",
-          "📜 Chasses terminées",
-          finishedHunts.length,
-          finishedHuntsHtml,
-          "",
-          collapsedMap.hunt_hist !== undefined ? !!collapsedMap.hunt_hist : true
-        )}
       `;
     }
 
-    const dockHtml = `
-      <div class="fmz-gb-dock">
-        <button id="fmz-gb-players-fab" class="fmz-gb-fab players ${isPlayersOpen ? "active" : ""}" type="button" title="Bâtiments et Laboratoire">
-          <span>🏗️ Bâtiment</span>
-        </button>
-        <button id="fmz-gb-alliance-fab" class="fmz-gb-fab alliance ${isAllianceOpen ? "active" : ""} ${allAllianceAttacks.length > 0 ? "alert" : ""}" type="button" title="Toutes les attaques de l'alliance">
-          <span>🛡️ Alliance</span>
-          <span class="fmz-gb-pill">${allAllianceAttacks.length}</span>
-        </button>
-        <button id="fmz-gb-convoy-fab" class="fmz-gb-fab convoy ${isConvoyOpen ? "active" : ""}" type="button" title="Demandes et convois">
-          <span>🚚 Convois</span>
-          <span class="fmz-gb-pill">${openRequestsCount}</span>
-        </button>
-        <button id="fmz-gb-fab" class="fmz-gb-fab ${incomingAttacks.length > 0 ? "alert" : ""}" type="button" title="Résumé Dôme de la Paix">
-          <span>Dôme</span>
-          <span class="fmz-gb-pill">${esc(domeBadge)}</span>
-        </button>
-      </div>
-    `;
+    const domeCount = myAttacks.length + myHunts.length + myConvoyTotal;
 
-    let dockEl = root.querySelector(".fmz-gb-dock");
-    if (!dockEl) {
-      root.insertAdjacentHTML("afterbegin", dockHtml);
-      dockEl = root.querySelector(".fmz-gb-dock");
-    } else {
-      dockEl.outerHTML = dockHtml;
-      dockEl = root.querySelector(".fmz-gb-dock");
+    let cardHtml = "";
+    if (!playersOpen) {
+      if (domeOpen) {
+        const accountBoxHtml =
+          accountDrawerOpen && !isSessionLocked()
+            ? `
+              <div class="fmz-gb-account-box">
+                <div class="fmz-gb-sub" style="margin-top:0;color:#cbd5e1">Pseudo actif : <b>${esc(devUser)}</b></div>
+                <div class="fmz-gb-account-row">
+                  <input id="fmz-gb-pseudo-input" class="fmz-gb-account-input" type="text" value="${esc(devUser)}" placeholder="Ton pseudo">
+                  <button id="fmz-gb-pseudo-save" class="fmz-gb-btn primary" type="button">OK</button>
+                </div>
+              </div>
+            `
+            : "";
+
+        const attacksHtml = !myAttacks.length
+          ? `<div class="fmz-gb-empty">Aucune attaque envoyée en cours.</div>`
+          : myAttacks
+              .map((a) => {
+                const leftSec = Math.max(0, Math.ceil((Number(a.arrivalAt || 0) - now) / 1000));
+                const ev = getAttackEvaluation(a);
+                const defClean = playerDisplayName(a.target || "?");
+                const atkClean = playerDisplayName(a.attacker || devUser);
+                const tdcBadge = ev.target.before
+                  ? formatTdcChangeBadge(defClean, ev.target.before, ev.target.after, ev.willFail ? 0 : -ev.taken)
+                  : "";
+                const atkBadge = ev.attacker.before
+                  ? formatTdcChangeBadge(atkClean, ev.attacker.before, ev.attacker.after, ev.willFail ? 0 : ev.taken)
+                  : "";
+                return `
+                  <div class="fmz-gb-row">
+                    <div class="fmz-gb-row-top">
+                      <span>⚔️ → <b>${esc(defClean)}</b></span>
+                      <span class="fmz-gb-cd" data-cd="${a.arrivalAt}">${formatDuration(leftSec)}</span>
+                    </div>
+                    ${tdcBadge || atkBadge ? `<div class="fmz-gb-tdc-line">${atkBadge}${tdcBadge}</div>` : ""}
+                    ${ev.willFail ? `<div class="fmz-gb-fail">⚠️ ${esc(ev.failReason)}</div>` : ""}
+                  </div>
+                `;
+              })
+              .join("");
+
+        const huntsHtml = !myHunts.length
+          ? `<div class="fmz-gb-empty">Aucune chasse en cours.</div>`
+          : myHunts
+              .map((h) => {
+                const leftSec = Math.max(0, Math.ceil((Number(h.arrivalAt || 0) - now) / 1000));
+                const tdcSum = getHuntTdcSummary(h);
+                const tdcLine = tdcSum.hasTdc
+                  ? `<div class="fmz-gb-tdc-line">${formatTdcChangeBadge("TDC", tdcSum.beforeTdc, tdcSum.afterTdc, tdcSum.gainedTdc)}</div>`
+                  : "";
+                return `
+                  <div class="fmz-gb-row">
+                    <div class="fmz-gb-row-top">
+                      <span>🏹 +${formatNumber(h.area || 0)} cm²</span>
+                      <span class="fmz-gb-cd" data-cd="${h.arrivalAt}">${formatDuration(leftSec)}</span>
+                    </div>
+                    ${tdcLine}
+                  </div>
+                `;
+              })
+              .join("");
+
+        const convoysHtml = !myConvoyTotal
+          ? `<div class="fmz-gb-empty">Aucun convoi en cours.</div>`
+          : myConvoys.incoming
+              .concat(myConvoys.outgoing)
+              .map((c) => {
+                const leftSec = Math.max(0, Math.ceil((Number(c.arrivalAt || 0) - now) / 1000));
+                return `
+                  <div class="fmz-gb-row">
+                    <div class="fmz-gb-row-top">
+                      <span>🚚 <b>${esc(c.fromName)}</b> → <b>${esc(c.toName)}</b></span>
+                      <span class="fmz-gb-cd" data-cd="${c.arrivalAt}">${formatDuration(leftSec)}</span>
+                    </div>
+                    <div class="fmz-gb-sub">🪵 ${formatNumber(c.wood)} · 🍎 ${formatNumber(c.apples)}</div>
+                  </div>
+                `;
+              })
+              .join("");
+
+        cardHtml = `
+          <div id="fmz-gb-card" class="fmz-gb-card fmz-hud-enter">
+            <div class="fmz-gb-head">
+              <b>🏛️ Dôme · ${esc(devUser)}</b>
+              <div class="fmz-gb-head-actions">
+                ${
+                  !isSessionLocked()
+                    ? `<button id="fmz-gb-account-btn" class="fmz-gb-btn" type="button" title="Changer de pseudo">👤</button>`
+                    : ""
+                }
+                <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
+                <button id="fmz-gb-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
+              </div>
+            </div>
+            <div class="fmz-gb-status-bar">
+              ${renderSyncStatusHtml()}
+              <a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.siteUrl)}" target="_blank" rel="noopener noreferrer">🌐 Site</a>
+            </div>
+            ${accountBoxHtml}
+            ${renderSectionBlock("dome_hunts", "🏹 Mes chasses", myHunts.length, huntsHtml, "hunt", !!collapsedMap.dome_hunts)}
+            ${renderSectionBlock("dome_attacks", "⚔️ Mes attaques", myAttacks.length, attacksHtml, "danger", !!collapsedMap.dome_attacks)}
+            ${renderSectionBlock("dome_convoys", "🚚 Mes convois", myConvoyTotal, convoysHtml, "in", !!collapsedMap.dome_convoys)}
+          </div>
+        `;
+      } else if (allianceOpen) {
+        cardHtml = `<div id="fmz-gb-card" class="fmz-gb-card fmz-hud-enter">${buildAllianceBubbleHtml(devUser, now, collapsedMap)}</div>`;
+      } else if (convoyOpen) {
+        cardHtml = `<div id="fmz-gb-card" class="fmz-gb-card fmz-hud-enter">${buildConvoyBubbleHtml(devUser, now, collapsedMap)}</div>`;
+      }
     }
 
-    let cardEl = root.querySelector("#fmz-gb-card");
-    if (!innerCardHtml) {
-      if (cardEl) cardEl.remove();
-      Array.from(root.children).forEach((ch) => {
-        if (ch !== dockEl) ch.remove();
-      });
-    } else if (!cardEl) {
-      const card = document.createElement("div");
-      card.id = "fmz-gb-card";
-      card.className = `fmz-gb-card fmz-hud-enter ${cardExtraClass}`.trim();
-      card.innerHTML = innerCardHtml;
-      root.insertBefore(card, dockEl);
-      cardEl = card;
-    } else {
-      const savedScrollTop = cardEl.scrollTop;
-      cardEl.className = `fmz-gb-card ${cardExtraClass}`.trim();
-      cardEl.innerHTML = innerCardHtml;
-      cardEl.scrollTop = savedScrollTop;
+    const activeInputs = Array.from(document.querySelectorAll("#fmz-gb-card input, #fmz-gb-card textarea, #fmz-gb-card select"));
+    const isTypingInCard = activeInputs.some((el) => document.activeElement === el);
+
+    const rootSig = [
+      devUser,
+      domeOpen ? "1" : "0",
+      convoyOpen ? "1" : "0",
+      allianceOpen ? "1" : "0",
+      playersOpen ? "1" : "0",
+      accountDrawerOpen ? "1" : "0",
+      allianceAttackFilter,
+      allianceAttackSort,
+      domeCount,
+      allAllianceAttacks.length,
+      openConvoyRequestsCount,
+      hasUrgentIncoming ? "1" : "0",
+      syncStatus.state,
+      syncStatus.label,
+      updateAvailableInfo.available ? "1" : "0",
+      updateAvailableInfo.remoteVersion,
+      lastCommerceMessage
+    ].join("|");
+
+    if (!isTypingInCard && (forceRender || rootSig !== lastRootSig)) {
+      lastRootSig = rootSig;
+      const updateClass = updateAvailableInfo.available ? "fmz-gb-fab update needs-update" : "fmz-gb-fab update";
+      const updateTitle = updateAvailableInfo.available
+        ? `Mise à jour disponible : v${updateAvailableInfo.remoteVersion} (cliquer pour installer)`
+        : `Script à jour (v${SCRIPT_VERSION}) · cliquer pour vérifier`;
+      const updateLabel = updateAvailableInfo.available
+        ? `⬆️ MAJ v${esc(updateAvailableInfo.remoteVersion)}`
+        : `⬆️ v${esc(SCRIPT_VERSION)}`;
+
+      root.innerHTML = `
+        ${cardHtml}
+        <div class="fmz-gb-dock">
+          <a class="${updateClass}" href="${esc(SHORTCUT_LINKS.scriptUpdateUrl)}" target="_blank" rel="noopener noreferrer" title="${esc(updateTitle)}">
+            <span>${updateLabel}</span>
+          </a>
+          <button id="fmz-gb-al-fab" class="fmz-gb-fab alliance ${allianceOpen ? "active" : ""} ${hasUrgentIncoming ? "alert" : ""}" type="button" title="Attaques alliance">
+            <span>🛡️ Attaques</span>
+            <span class="fmz-gb-pill">${allAllianceAttacks.length}</span>
+          </button>
+          <button id="fmz-gb-cv-fab" class="fmz-gb-fab convoy ${convoyOpen ? "active" : ""}" type="button" title="Convois">
+            <span>🚚 Convois</span>
+            <span class="fmz-gb-pill">${openConvoyRequestsCount}</span>
+          </button>
+          <button id="fmz-gb-fab" class="fmz-gb-fab ${domeOpen ? "active" : ""}" type="button" title="Dôme">
+            <span>🏛️ Dôme</span>
+            <span class="fmz-gb-pill">${domeCount}</span>
+          </button>
+        </div>
+      `;
+
+      const alFab = document.getElementById("fmz-gb-al-fab");
+      const cvFab = document.getElementById("fmz-gb-cv-fab");
+      const dmFab = document.getElementById("fmz-gb-fab");
+      if (prevPillCounts.alliance !== null && allAllianceAttacks.length > prevPillCounts.alliance && alFab) {
+        alFab.classList.remove("fmz-pill-pop");
+        void alFab.offsetWidth;
+        alFab.classList.add("fmz-pill-pop");
+      }
+      if (prevPillCounts.convoy !== null && openConvoyRequestsCount > prevPillCounts.convoy && cvFab) {
+        cvFab.classList.remove("fmz-pill-pop");
+        void cvFab.offsetWidth;
+        cvFab.classList.add("fmz-pill-pop");
+      }
+      if (prevPillCounts.dome !== null && domeCount > prevPillCounts.dome && dmFab) {
+        dmFab.classList.remove("fmz-pill-pop");
+        void dmFab.offsetWidth;
+        dmFab.classList.add("fmz-pill-pop");
+      }
+      prevPillCounts.alliance = allAllianceAttacks.length;
+      prevPillCounts.convoy = openConvoyRequestsCount;
+      prevPillCounts.dome = domeCount;
     }
 
-    lastRootSig = rootSig;
-
-    const fabBtn = root.querySelector("#fmz-gb-fab");
-    if (fabBtn) {
-      fabBtn.onclick = () => {
-        const next = !isGlobalBubbleOpen();
-        setGlobalBubbleOpen(next);
-        if (next) {
-          setConvoyBubbleOpen(false);
-          setAllianceBubbleOpen(false);
-          setStatsBubbleOpen(false);
-          setPlayersBubbleOpen(false);
-        }
-        renderGlobalBubble(true);
-      };
-    }
-
-    const convoyFab = root.querySelector("#fmz-gb-convoy-fab");
-    if (convoyFab) {
-      convoyFab.onclick = () => {
-        const next = !isConvoyBubbleOpen();
-        setConvoyBubbleOpen(next);
-        if (next) {
-          setGlobalBubbleOpen(false);
-          setAllianceBubbleOpen(false);
-          setStatsBubbleOpen(false);
-          setPlayersBubbleOpen(false);
-        }
-        renderGlobalBubble(true);
-      };
-    }
-
-    const allianceFab = root.querySelector("#fmz-gb-alliance-fab");
-    if (allianceFab) {
-      allianceFab.onclick = () => {
-        const next = !isAllianceBubbleOpen();
-        setAllianceBubbleOpen(next);
-        if (next) {
-          setGlobalBubbleOpen(false);
-          setConvoyBubbleOpen(false);
-          setStatsBubbleOpen(false);
-          setPlayersBubbleOpen(false);
-        }
-        renderGlobalBubble(true);
-      };
-    }
-
-    const playersFab = root.querySelector("#fmz-gb-players-fab");
-    if (playersFab) {
-      playersFab.onclick = () => {
-        const next = !isPlayersBubbleOpen();
-        if (next) {
-          selectedPlayerKey = "";
-          selectedPlayerTab = "overview";
-          buildingHubTab = "buildings";
-        }
-        setPlayersBubbleOpen(next);
-        if (next) {
-          setGlobalBubbleOpen(false);
-          setConvoyBubbleOpen(false);
-          setAllianceBubbleOpen(false);
-          setStatsBubbleOpen(false);
-        }
-        renderGlobalBubble(true);
-      };
-    }
-
-    const closeBtn = root.querySelector("#fmz-gb-close");
-    if (closeBtn) {
-      closeBtn.onclick = () => {
-        setGlobalBubbleOpen(false);
-        renderGlobalBubble(true);
-      };
-    }
-
-    const cvCloseBtn = root.querySelector("#fmz-gb-cv-close");
-    if (cvCloseBtn) {
-      cvCloseBtn.onclick = () => {
-        setConvoyBubbleOpen(false);
-        renderGlobalBubble(true);
-      };
-    }
-
-    const alCloseBtn = root.querySelector("#fmz-gb-al-close");
-    if (alCloseBtn) {
-      alCloseBtn.onclick = () => {
-        setAllianceBubbleOpen(false);
-        renderGlobalBubble(true);
-      };
-    }
-
-    const stCloseBtn = root.querySelector("#fmz-gb-st-close");
-    if (stCloseBtn) {
-      stCloseBtn.onclick = () => {
-        setStatsBubbleOpen(false);
-        renderGlobalBubble(true);
-      };
-    }
-
-    const plListCloseBtn = root.querySelector("#fmz-gb-pl-list-close");
-    if (plListCloseBtn) {
-      plListCloseBtn.onclick = () => {
-        selectedPlayerKey = "";
-        setPlayersBubbleOpen(false);
-        renderGlobalBubble(true);
-      };
-    }
-
-    const plCloseBtn = root.querySelector("#fmz-gb-pl-close");
-    if (plCloseBtn) {
-      plCloseBtn.onclick = () => {
-        selectedPlayerKey = "";
-        setPlayersBubbleOpen(false);
-        renderGlobalBubble(true);
-      };
-    }
-
-    root.querySelectorAll("[data-bh-tab]").forEach((btn) => {
-      btn.onclick = () => {
-        buildingHubTab = btn.dataset.bhTab || "buildings";
-        renderGlobalBubble(true);
-      };
+    document.querySelectorAll("[data-cd]").forEach((el) => {
+      const targetMs = Number(el.getAttribute("data-cd") || 0);
+      const sec = Math.max(0, Math.ceil((targetMs - now) / 1000));
+      const prefix = el.textContent && el.textContent.startsWith("⏳") ? "⏳ " : "";
+      el.textContent = prefix + formatDuration(sec);
     });
+  }
 
-    root.querySelectorAll("[data-pl-tab]").forEach((btn) => {
-      btn.onclick = () => {
-        selectedPlayerTab = btn.dataset.plTab || "overview";
-        renderGlobalBubble(true);
-      };
-    });
+  function handleGlobalBubbleClick(e) {
+    const target = e.target;
+    if (!target || !target.closest) return;
 
-    root.querySelectorAll("[data-dashboard-player]").forEach((btn) => {
-      btn.onclick = () => {
-        selectedPlayerKey = btn.dataset.dashboardPlayer || "";
-        selectedPlayerTab = "overview";
-        setStatsBubbleOpen(false);
-        setGlobalBubbleOpen(false);
-        setConvoyBubbleOpen(false);
-        setAllianceBubbleOpen(false);
-        setPlayersBubbleOpen(true);
-        renderGlobalBubble(true);
-      };
-    });
-
-    root.querySelectorAll("[data-al-filter]").forEach((btn) => {
-      btn.onclick = () => {
-        allianceAttackFilter = btn.dataset.alFilter || "all";
-        renderGlobalBubble(true);
-      };
-    });
-
-    const refreshBtn = root.querySelector("#fmz-gb-refresh");
-    if (refreshBtn) {
-      refreshBtn.onclick = async () => {
-        runPageScans(true);
-        await pullFromWorker(true);
-        checkScriptUpdate(true);
-        renderGlobalBubble(true);
-      };
-    }
-
-    const accBtn = root.querySelector("#fmz-gb-acc");
-    if (accBtn) {
-      accBtn.onclick = () => {
-        if (isSessionLocked()) return;
-        accountDrawerOpen = !accountDrawerOpen;
-        renderGlobalBubble(true);
-      };
-    }
-
-    const saveBtn = root.querySelector("#fmz-gb-pseudo-save");
-    const pseudoInp = root.querySelector("#fmz-gb-pseudo-input");
-    if (saveBtn && pseudoInp) {
-      saveBtn.onclick = () => {
-        if (isSessionLocked()) return;
-        setDevUser(pseudoInp.value);
-        accountDrawerOpen = false;
-        renderGlobalBubble(true);
-        pullFromWorker(true).then(() => renderGlobalBubble(true));
-      };
-    }
-
-    const logoutBtn = root.querySelector("#fmz-gb-logout-btn");
-    if (logoutBtn) {
-      logoutBtn.onclick = () => {
-        if (isSessionLocked()) return;
-        resetAccountSession();
-        accountDrawerOpen = false;
-        renderGlobalBubble(true);
-      };
-    }
-
-    root.querySelectorAll("[data-toggle-sec]").forEach((hdr) => {
-      hdr.onclick = () => {
-        const secKey = hdr.dataset.toggleSec;
-        if (!secKey) return;
-        const nowCollapsed = toggleSectionCollapsed(secKey);
-        const secBox = hdr.closest(".fmz-gb-sec");
-        const arrow = hdr.querySelector(".fmz-gb-sec-arrow");
-        if (secBox) secBox.classList.toggle("collapsed", nowCollapsed);
+    const secHeader = target.closest("[data-toggle-sec]");
+    if (secHeader && secHeader.closest("#fmz-gb-card")) {
+      const secKey = secHeader.getAttribute("data-toggle-sec");
+      const nowCollapsed = toggleSectionCollapsed(secKey);
+      const secEl = secHeader.closest(".fmz-gb-sec");
+      if (secEl) {
+        secEl.classList.toggle("collapsed", nowCollapsed);
+        const arrow = secHeader.querySelector(".fmz-gb-sec-arrow");
         if (arrow) arrow.textContent = nowCollapsed ? "▸" : "▾";
-        lastRootSig = "";
-      };
-    });
+      }
+      return;
+    }
 
-    if (isConvoyOpen) {
-      bindConvoyBubbleEvents(root);
+    const filterBtn = target.closest("[data-al-filter]");
+    if (filterBtn && filterBtn.closest("#fmz-gb-card")) {
+      allianceAttackFilter = filterBtn.getAttribute("data-al-filter") || "all";
+      renderGlobalBubble(true);
+      return;
+    }
+
+    const dashPlayerBtn = target.closest("[data-dashboard-player]");
+    if (dashPlayerBtn && dashPlayerBtn.closest("#fmz-gb-card")) {
+      selectedPlayerKey = dashPlayerBtn.getAttribute("data-dashboard-player") || normalizePseudo(getDevUser());
+      selectedPlayerTab = "overview";
+      setPlayersBubbleOpen(true);
+      renderGlobalBubble(true);
+      return;
+    }
+
+    const playerTabBtn = target.closest("[data-player-tab]");
+    if (playerTabBtn && playerTabBtn.closest("#fmz-gb-card")) {
+      selectedPlayerTab = playerTabBtn.getAttribute("data-player-tab") || "overview";
+      renderGlobalBubble(true);
+      return;
+    }
+
+    const bldgHubTabBtn = target.closest("[data-bldg-hub-tab]");
+    if (bldgHubTabBtn && bldgHubTabBtn.closest("#fmz-gb-card")) {
+      buildingHubTab = bldgHubTabBtn.getAttribute("data-bldg-hub-tab") || "buildings";
+      renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.closest("#fmz-gb-st-fab")) {
+      const next = !isStatsBubbleOpen();
+      setStatsBubbleOpen(next);
+      if (next) {
+        setPlayersBubbleOpen(false);
+        setGlobalBubbleOpen(false);
+        setConvoyBubbleOpen(false);
+        setAllianceBubbleOpen(false);
+      }
+      renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.closest("#fmz-gb-st-close")) {
+      setStatsBubbleOpen(false);
+      renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.closest("#fmz-gb-pl-fab")) {
+      const next = !isPlayersBubbleOpen();
+      setPlayersBubbleOpen(next);
+      if (next) {
+        if (!selectedPlayerKey) selectedPlayerKey = normalizePseudo(getDevUser());
+        setStatsBubbleOpen(false);
+        setGlobalBubbleOpen(false);
+        setConvoyBubbleOpen(false);
+        setAllianceBubbleOpen(false);
+      }
+      renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.closest("#fmz-gb-pl-close")) {
+      setPlayersBubbleOpen(false);
+      renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.closest("#fmz-gb-fab")) {
+      const next = !isGlobalBubbleOpen();
+      setGlobalBubbleOpen(next);
+      if (next) {
+        setPlayersBubbleOpen(false);
+        setStatsBubbleOpen(false);
+        setConvoyBubbleOpen(false);
+        setAllianceBubbleOpen(false);
+      }
+      renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.closest("#fmz-gb-close")) {
+      setGlobalBubbleOpen(false);
+      accountDrawerOpen = false;
+      renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.closest("#fmz-gb-al-fab")) {
+      const next = !isAllianceBubbleOpen();
+      setAllianceBubbleOpen(next);
+      if (next) {
+        setPlayersBubbleOpen(false);
+        setStatsBubbleOpen(false);
+        setGlobalBubbleOpen(false);
+        setConvoyBubbleOpen(false);
+      }
+      renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.closest("#fmz-gb-al-close")) {
+      setAllianceBubbleOpen(false);
+      renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.closest("#fmz-gb-cv-fab")) {
+      const next = !isConvoyBubbleOpen();
+      setConvoyBubbleOpen(next);
+      if (next) {
+        setPlayersBubbleOpen(false);
+        setStatsBubbleOpen(false);
+        setGlobalBubbleOpen(false);
+        setAllianceBubbleOpen(false);
+      }
+      renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.closest("#fmz-gb-cv-close")) {
+      setConvoyBubbleOpen(false);
+      renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.closest("#fmz-gb-refresh")) {
+      if (IS_HUNT_PAGE) reconcileHunts();
+      if (IS_ATTACK_PAGE) reconcileArmeeAttacks();
+      if (IS_COMMERCE) reconcileCommerceConvoys();
+      if (IS_CONSTRUCTION) scrapeConstructionPage(true);
+      if (IS_LABORATOIRE) scrapeLaboratoirePage(true);
+      scrapeAllianceMembersTdc(true);
+      checkScriptUpdate(true);
+      pullFromWorker(true).finally(() => renderGlobalBubble(true));
+      return;
+    }
+
+    if (target.closest("#fmz-gb-account-btn")) {
+      if (isSessionLocked()) {
+        accountDrawerOpen = false;
+        renderGlobalBubble(true);
+        return;
+      }
+      accountDrawerOpen = !accountDrawerOpen;
+      renderGlobalBubble(true);
+      const inp = document.getElementById("fmz-gb-pseudo-input");
+      if (inp) inp.focus();
+      return;
+    }
+
+    if (target.closest("#fmz-gb-pseudo-save")) {
+      if (isSessionLocked()) {
+        accountDrawerOpen = false;
+        renderGlobalBubble(true);
+        return;
+      }
+      const inp = document.getElementById("fmz-gb-pseudo-input");
+      if (inp && inp.value.trim()) {
+        setDevUser(inp.value.trim());
+        accountDrawerOpen = false;
+        pullFromWorker(true).finally(() => renderGlobalBubble(true));
+      }
+      return;
+    }
+
+    if (target.closest("#fmz-cv-create")) {
+      const woodEl = document.getElementById("fmz-cv-wood");
+      const applesEl = document.getElementById("fmz-cv-apples");
+      const noteEl = document.getElementById("fmz-cv-note");
+      const res = createConvoyRequest({
+        wood: woodEl ? woodEl.value : 0,
+        apples: applesEl ? applesEl.value : 0,
+        note: noteEl ? noteEl.value : ""
+      });
+      lastCommerceMessage = res.message;
+      if (res.ok) {
+        if (woodEl) woodEl.value = "";
+        if (applesEl) applesEl.value = "";
+        if (noteEl) noteEl.value = "";
+      }
+      renderGlobalBubble(true);
+      return;
+    }
+
+    const cvActBtn = target.closest("[data-cv-act]");
+    if (cvActBtn) {
+      const reqId = cvActBtn.getAttribute("data-cv-id");
+      const act = cvActBtn.getAttribute("data-cv-act");
+      const r = convoyRequests.find((item) => item.id === reqId);
+      if (!r) return;
+      const rem = reqRemaining(r);
+      const card = target.closest("[data-cv-card]");
+      const woodInp = card ? card.querySelector('[data-cv-df="wood"]') : null;
+      const applesInp = card ? card.querySelector('[data-cv-df="apples"]') : null;
+
+      if (act === "half" || act === "max") {
+        const ratio = act === "half" ? 0.5 : 1;
+        const nextWood = Math.floor(rem.wood * ratio);
+        const nextApples = Math.floor(rem.apples * ratio);
+        convoyDrafts[reqId] = { wood: nextWood, apples: nextApples };
+        if (woodInp) woodInp.value = String(nextWood);
+        if (applesInp) applesInp.value = String(nextApples);
+        return;
+      }
+
+      if (act === "send") {
+        const rawWood = woodInp ? woodInp.value : (convoyDrafts[reqId] && convoyDrafts[reqId].wood !== undefined ? convoyDrafts[reqId].wood : rem.wood);
+        const rawApples = applesInp ? applesInp.value : (convoyDrafts[reqId] && convoyDrafts[reqId].apples !== undefined ? convoyDrafts[reqId].apples : rem.apples);
+        const res = prepareConvoyDelivery({
+          requestId: reqId,
+          rawWood,
+          rawApples,
+          redirectToCommerce: true
+        });
+        lastCommerceMessage = res.message;
+        renderGlobalBubble(true);
+      }
     }
   }
 
-  function tickCountdownBadges() {
-    const now = Date.now();
-    document.querySelectorAll("[data-cd]").forEach((el) => {
-      const target = Number(el.dataset.cd || 0);
-      if (!target) return;
-      const leftSec = Math.max(0, Math.ceil((target - now) / 1000));
-      el.textContent = formatDuration(leftSec);
-      el.classList.toggle("critical", leftSec > 0 && leftSec <= 15 * 60);
-      el.classList.toggle("warn", leftSec > 0 && leftSec <= 30 * 60);
-    });
+  function handleGlobalBubbleChange(e) {
+    const target = e.target;
+    if (!target || !target.closest) return;
+
+    if (target.id === "fmz-gb-player-select") {
+      selectedPlayerKey = target.value || normalizePseudo(getDevUser());
+      renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.matches("[data-cv-df]")) {
+      const reqId = target.getAttribute("data-cv-did");
+      const field = target.getAttribute("data-cv-df");
+      const maxVal = Number(target.getAttribute("data-cv-max") || 0);
+      const rawNum = Math.max(0, Math.floor(Number(target.value || 0)));
+      const clamped = Number.isFinite(rawNum) ? Math.min(maxVal, rawNum) : 0;
+      if (String(clamped) !== String(target.value)) {
+        target.value = String(clamped);
+      }
+      convoyDrafts[reqId] = {
+        ...(convoyDrafts[reqId] || {}),
+        [field]: clamped
+      };
+    }
+  }
+
+  function handleGlobalBubbleKeydown(e) {
+    if (e.key === "Enter" && e.target && e.target.id === "fmz-gb-pseudo-input") {
+      e.preventDefault();
+      const saveBtn = document.getElementById("fmz-gb-pseudo-save");
+      if (saveBtn) saveBtn.click();
+    }
+  }
+
+  function bindGlobalBubbleEvents() {
+    if (document.body.dataset.fmzGbEventsBound === "1") return;
+    document.body.dataset.fmzGbEventsBound = "1";
+    document.addEventListener("click", handleGlobalBubbleClick);
+    document.addEventListener("input", handleGlobalBubbleChange);
+    document.addEventListener("change", handleGlobalBubbleChange);
+    document.addEventListener("keydown", handleGlobalBubbleKeydown);
+  }
+
+  function runPageTick() {
+    if (!document.body) return;
+    removeLegacyRessourcesPanel();
+    cleanAllianceTdcMap();
+    if (!selectedPlayerKey) selectedPlayerKey = normalizePseudo(getDevUser());
+    bindGlobalBubbleEvents();
+
+    if (IS_HUNT_PAGE) reconcileHunts();
     if (IS_ACQUERIR_TERRAIN) {
       updateAcquerirTerrainPreview();
-    }
-  }
-
-  function runPageScans(forceScan = false) {
-    removeLegacyRessourcesPanel();
-    if (IS_HUNT_PAGE) {
-      reconcileHunts();
-    }
-    if (IS_ACQUERIR_TERRAIN) {
       setupAcquerirTerrainGuard();
     }
-    if (IS_ATTACK_PAGE) {
-      reconcileArmeeAttacks();
-    }
-    if (IS_ENNEMIE) {
-      setupAllianceAttackLimitBubble();
-    }
+    if (IS_ATTACK_PAGE) reconcileArmeeAttacks();
+    if (IS_ENNEMIE) setupAllianceAttackLimitBubble();
     if (IS_COMMERCE) {
       consumePendingCommerceFillIfNeeded();
       reconcileCommerceConvoys();
     }
-    if (IS_CONSTRUCTION) {
-      scrapeConstructionPage(forceScan);
-    }
-    if (IS_LABORATOIRE) {
-      scrapeLaboratoirePage(forceScan);
-    }
-    scrapeAllianceMembersTdc(forceScan);
+    if (IS_CONSTRUCTION) scrapeConstructionPage();
+    if (IS_LABORATOIRE) scrapeLaboratoirePage();
+    scrapeAllianceMembersTdc();
     renderGlobalBubble();
   }
 
-  function init() {
-    cleanAllianceTdcMap();
-    ensureContainersAttached();
-    runPageScans(true);
-    setInterval(tickCountdownBadges, 1000);
+  function boot() {
+    if (window.__FMZ_GLOBAL_BUBBLE_BOOTED__) return;
+    window.__FMZ_GLOBAL_BUBBLE_BOOTED__ = true;
 
-    let rescanTimer = null;
-    const scheduleDomRescan = () => {
-      if (rescanTimer) clearTimeout(rescanTimer);
-      rescanTimer = setTimeout(() => {
-        runPageScans(false);
-      }, 350);
+    const start = () => {
+      runPageTick();
+      checkScriptUpdate(false);
+      pullFromWorker(true).finally(() => renderGlobalBubble());
+
+      setInterval(runPageTick, 1000);
+      setInterval(() => {
+        pullFromWorker(false).then((changed) => {
+          if (changed) renderGlobalBubble(true);
+        });
+      }, 15000);
+      setInterval(() => {
+        checkScriptUpdate(false);
+      }, 15 * 60 * 1000);
+
+      if (document.body && typeof MutationObserver === "function") {
+        let obsTimer = null;
+        const obs = new MutationObserver(() => {
+          if (obsTimer) return;
+          obsTimer = setTimeout(() => {
+            obsTimer = null;
+            runPageTick();
+          }, 250);
+        });
+        obs.observe(document.body, { childList: true, subtree: true });
+      }
     };
 
-    if (document.body) {
-      const observer = new MutationObserver((mutations) => {
-        for (const m of mutations) {
-          const targetEl = m.target && m.target.nodeType === 1 ? m.target : m.target && m.target.parentElement;
-          if (
-            targetEl &&
-            targetEl.closest &&
-            targetEl.closest("#fmz-gb-root, #fmz-gb-left-dock, #fmz-armee-badge-wrap, #fmz-celebration-layer, #fmz-alliance-attack-limit")
-          ) {
-            continue;
-          }
-          scheduleDomRescan();
-          break;
-        }
-      });
-      observer.observe(document.body, { childList: true, subtree: true });
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", start, { once: true });
+    } else {
+      start();
     }
-
-    setTimeout(() => {
-      pullFromWorker(true).then(() => renderGlobalBubble(true));
-      checkScriptUpdate(false);
-    }, 800);
-
-    setInterval(() => {
-      checkFinishedConvoysCelebration(Date.now());
-      pullFromWorker(false).then((updated) => {
-        if (updated) renderGlobalBubble(true);
-      });
-    }, 15000);
-
-    setInterval(() => {
-      checkScriptUpdate(false);
-    }, 15 * 60 * 1000);
   }
 
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", init);
-  } else {
-    init();
-  }
+  boot();
 })();
