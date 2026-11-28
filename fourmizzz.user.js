@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.5.80-worker
+// @version      0.5.82-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.5.80-worker";
+  const SCRIPT_VERSION = "0.5.82-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -1105,11 +1105,9 @@
         paint("warn", "🎯 VA / coordonnées manquantes<br><span style=\"font-weight:500\">Ouvre le Laboratoire et la page Membres</span>");
         return;
       }
-      if (ants <= 0) {
-        paint("idle", "🎯 Renseigne ton armée pour voir si l'attaque arrive");
-        return;
-      }
-      const result = evaluateSafeAttackTake(target, getDevUser(), ants, arrivalAt);
+
+      // Maximum d'une seule attaque : évalué sans plafond d'armée, donc affiché avant même de saisir les fourmis.
+      const result = evaluateSafeAttackTake(target, getDevUser(), 1e12, arrivalAt);
       if (result.outOfRange) {
         paint(
           "bad",
@@ -1122,20 +1120,25 @@
         paint("warn", `🎯 Calcul indisponible<br><span style="font-weight:500">${esc(result.reason)}</span>`, result.reason);
         return;
       }
-      if (!(result.maxTake > 0)) {
+      const max = result.maxTake;
+      if (!(max > 0)) {
         paint("bad", "✖ Rien à prendre<br><span style=\"font-weight:500\">Prise maximale nulle</span>", result.reason);
         return;
       }
-      const extra = ants > result.maxTake
-        ? `Envoie ${formatNumber(result.maxTake)} fourmis max (${formatNumber(ants - result.maxTake)} en trop)`
-        : result.constrained
-          ? "Limité pour préserver les autres attaques"
-          : "Autres attaques préservées";
-      paint(
-        "ok",
-        `✔ L'attaque arrivera · TDC max : <span style="color:#6ee7b7">${formatNumber(result.maxTake)} cm²</span><br><span style="font-weight:500">${extra}</span>`,
-        result.reason
-      );
+
+      const head = `✔ Arrivera · Flood max = <span style="color:#6ee7b7">${formatNumber(max)} cm²</span> en 1 attaque`;
+      const note = result.constrained ? "Limité pour préserver les autres attaques" : "Autres attaques préservées";
+      if (ants <= 0) {
+        paint("ok", `${head}<br><span style="font-weight:500">${note} · renseigne ton armée pour vérifier</span>`, result.reason);
+      } else if (ants > max) {
+        paint(
+          "ok",
+          `${head}<br><span style="display:inline-block;margin-top:4px;padding:2px 8px;border-radius:6px;background:#7f1d1d;border:1px solid #f87171;color:#fecaca">🚨 Quantité max dépassée : ${formatNumber(ants - max)} fourmis en trop</span>`,
+          result.reason
+        );
+      } else {
+        paint("ok", `${head}<br><span style="font-weight:500">Armée ${formatNumber(ants)} ≤ max · ${note}</span>`, result.reason);
+      }
     };
 
     if (!bubble.dataset.fmzBound) {
@@ -2102,6 +2105,48 @@
     return merged;
   }
 
+  // ---- Présence : joueurs actifs avec le script (donnée fournie par le Worker) ----
+  let presenceByKey = {};
+  let presenceFetchedAt = 0;
+  let presenceWriteMs = 10 * 60 * 1000;
+
+  async function pullPresence(baseUrl, token) {
+    if (Date.now() - presenceFetchedAt < 60000) return;
+    presenceFetchedAt = Date.now();
+    const res = await httpJsonRequest("GET", `${baseUrl}/api/presence`, undefined, token);
+    if (!res.ok || !res.data || res.data.ok !== true) return;
+    const map = {};
+    Object.values(res.data.players || {}).forEach((v) => {
+      if (v && v.name) map[normalizePseudo(v.name)] = Number(v.at) || 0;
+    });
+    presenceByKey = map;
+    if (Number(res.data.writeMs) > 0) presenceWriteMs = Number(res.data.writeMs);
+    try {
+      renderGlobalBubble(false);
+    } catch (e) {}
+  }
+
+  function presenceInfo(name) {
+    const key = normalizePseudo(name);
+    if (!key) return null;
+    if (key === normalizePseudo(getDevUser())) return { online: true, text: "en ligne" };
+    const at = presenceByKey[key];
+    if (!at) return null;
+    const ago = Math.max(0, Date.now() - at);
+    if (ago < presenceWriteMs + 2 * 60 * 1000) return { online: true, text: "en ligne" };
+    const min = Math.round(ago / 60000);
+    if (min < 60) return { online: false, text: `il y a ${Math.max(5, Math.round(min / 5) * 5)} min` };
+    const h = Math.floor(min / 60);
+    if (h < 24) return { online: false, text: `il y a ${h} h` };
+    return { online: false, text: `il y a ${Math.floor(h / 24)} j` };
+  }
+
+  function presenceHtml(name) {
+    const p = presenceInfo(name);
+    if (!p) return "";
+    return `<span class="fmz-gb-presence${p.online ? " on" : ""}" title="Vu actif avec le script (précision ~10 min)">${p.online ? "● " : ""}${esc(p.text)}</span>`;
+  }
+
   async function pullFromWorker(force = false) {
     if (!WORKER_CONFIG.enabled) {
       setSyncState("local", "Local seul");
@@ -2154,6 +2199,8 @@
     if (typeof data.updatedAt === "number") {
       lastSyncUpdatedAt = data.updatedAt;
     }
+
+    pullPresence(baseUrl, token).catch(() => {});
 
     if (data.unchanged) return false;
 
@@ -4002,6 +4049,8 @@
       .fmz-gb-safe-dot.ok{background:#22c55e;border-color:#86efac;box-shadow:0 0 8px rgba(34,197,94,.65)}
       .fmz-gb-safe-dot.no{background:#ef4444;border-color:#fca5a5;box-shadow:0 0 8px rgba(239,68,68,.55)}
       .fmz-gb-safe-dot.na{background:#64748b;border-color:#cbd5e1}
+      .fmz-gb-presence{flex:none;font-size:11px;font-weight:500;color:#94a3b8;white-space:nowrap}
+      .fmz-gb-presence.on{color:#34d399}
       .fmz-gb-summary{
         background:rgba(9,15,28,.88);border:1px solid rgba(56,189,248,.24);border-radius:10px;
         padding:8px 9px;margin-bottom:7px;font-size:11px;line-height:1.55;color:#cbd5e1;
@@ -4135,34 +4184,6 @@
       }))
       .sort((a, b) => b.tdc - a.tdc);
 
-    const totalTdcFromMap = playersFromMap.reduce((sum, p) => sum + p.tdc, 0);
-    const avgTdcFromMap = playersFromMap.length ? Math.round(totalTdcFromMap / playersFromMap.length) : 0;
-
-    const totalTdc = stats && (stats.totalTdc ?? stats.tdcTotal ?? stats.total_tdc) !== undefined
-      ? parseLeadingFrNumber(stats.totalTdc ?? stats.tdcTotal ?? stats.total_tdc) || totalTdcFromMap
-      : totalTdcFromMap;
-    const avgTdc = stats && (stats.avgTdc ?? stats.tdcAvg ?? stats.averageTdc) !== undefined
-      ? parseLeadingFrNumber(stats.avgTdc ?? stats.tdcAvg ?? stats.averageTdc) || avgTdcFromMap
-      : avgTdcFromMap;
-    const memberCount = stats && (stats.memberCount ?? stats.playersCount ?? stats.count) !== undefined
-      ? parseLeadingFrNumber(stats.memberCount ?? stats.playersCount ?? stats.count) || playersFromMap.length
-      : playersFromMap.length;
-
-    const overviewRows = [];
-    if (memberCount > 0) {
-      overviewRows.push(`<div class="fmz-gb-row"><div class="fmz-gb-row-top"><span>👥 Membres ${OWN_ALLIANCE_TAG}</span><b>${formatNumber(memberCount)}</b></div></div>`);
-    }
-    if (totalTdc > 0) {
-      overviewRows.push(`<div class="fmz-gb-row"><div class="fmz-gb-row-top"><span>📐 TDC total alliance</span><b>${formatNumber(totalTdc)} cm²</b></div></div>`);
-    }
-    if (avgTdc > 0) {
-      overviewRows.push(`<div class="fmz-gb-row"><div class="fmz-gb-row-top"><span>📊 TDC moyen</span><b>${formatNumber(avgTdc)} cm²</b></div></div>`);
-    }
-
-    const overviewHtml = overviewRows.length
-      ? overviewRows.join("")
-      : `<div class="fmz-gb-empty">Aucune statistique ${OWN_ALLIANCE_TAG} disponible (ouvre la page Membres de l'alliance).</div>`;
-
     const rawRanking =
       (stats && Array.isArray(stats.topPlayers) && stats.topPlayers) ||
       (stats && Array.isArray(stats.ranking) && stats.ranking) ||
@@ -4184,7 +4205,7 @@
               <div class="fmz-gb-row">
                 <button class="fmz-gb-rank-btn" data-dashboard-player="${esc(pKey)}" type="button" title="Ouvrir la fiche de ${esc(item.name)}">
                   <span class="fmz-gb-rank-left">
-                    <b class="fmz-gb-rank-name">${idx + 1}. ${esc(item.name)}</b>
+                    <b class="fmz-gb-rank-name">${idx + 1}. ${esc(item.name)}</b>${presenceHtml(item.name)}
                   </span>
                   <span class="fmz-gb-rank-right">
                     <span class="fmz-gb-cd">${formatNumber(item.tdc)} cm²</span>
@@ -4195,6 +4216,13 @@
             `;
           })
           .join("");
+
+    const legendRow = (cls, text) =>
+      `<div class="fmz-gb-row" style="display:flex;gap:10px;align-items:center"><span class="fmz-gb-safe-dot ${cls}" style="flex:none"></span><span>${text}</span></div>`;
+    const legendHtml =
+      legendRow("ok", "<b>Bulle verte</b> : tu peux l'attaquer. Il est dans la plage 50–300 % de ton TDC, maintenant et à ton arrivée.") +
+      legendRow("no", "<b>Bulle rouge</b> : hors de portée maintenant, ou risque d'échec à ton arrivée (TDC trop petit ou trop grand).") +
+      legendRow("na", "<b>Bulle grise</b> : ton compte, ou vérification impossible (TDC, VA ou coordonnées manquants).");
 
     const flashClass = Date.now() < cardFlashUntil ? "fmz-import-flash" : "";
 
@@ -4208,19 +4236,12 @@
           </div>
         </div>
 
+        ${renderSectionBlock("st_legend", "Légende", "", legendHtml, "", collapsedMap.st_legend !== undefined ? !!collapsedMap.st_legend : true)}
+
         <div class="fmz-gb-status-bar">
           ${renderSyncStatusHtml()}
           <a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.membersUrl)}">📋 Membres ${OWN_ALLIANCE_TAG}</a>
         </div>
-
-        ${renderSectionBlock(
-          "st_overview",
-          `📈 Synthèse ${OWN_ALLIANCE_TAG}`,
-          overviewRows.length,
-          overviewHtml,
-          "in",
-          !!collapsedMap.st_overview
-        )}
 
         ${renderSectionBlock(
           "st_ranking",
@@ -4957,7 +4978,7 @@
       <div id="fmz-gb-card" class="fmz-player-page">
         <div class="fmz-gb-head">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <b>👤 Page joueur · ${esc(selected.name)}</b>
+            <b>👤 Page joueur · ${esc(selected.name)} ${presenceHtml(selected.name)}</b>
           </div>
           <div class="fmz-gb-head-actions">
             <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
@@ -5044,6 +5065,9 @@
       .join(",");
 
     const profilesSig = JSON.stringify(readPlayerProfilesMap());
+    const presenceSig = Object.keys(presenceByKey)
+      .map((k) => { const pi = presenceInfo(k); return k + ":" + (pi ? pi.text : ""); })
+      .join("|");
 
     const rootSig = [
       devUser,
@@ -5074,6 +5098,7 @@
       finishedHunts.map((h) => `${h.sig || h.id}:${h.area}`).join(";"),
       simSig,
       profilesSig,
+      presenceSig,
       isStatsOpen ? JSON.stringify(readAllianceTdcMap()) : ""
     ].join("##");
 
