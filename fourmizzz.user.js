@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.06-worker
+// @version      0.6.07-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.06-worker";
+  const SCRIPT_VERSION = "0.6.07-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -103,6 +103,8 @@
   let lastLeftDockSig = "";
   let lastRootSig = "";
   let lastMembersTableSig = "";
+  let lastMembersDataSig = "";
+  let lastMembersImportAt = 0;
   let lastConstructionSig = "";
   let lastLaboSig = "";
 
@@ -2280,9 +2282,21 @@
   function scrapeAllianceMembersTdc(forceScan = false) {
     if (!document.body || !isMembersPageView()) return 0;
 
+    const isMembersTable = (tbl) => {
+      const rows = Array.from(tbl.rows || []);
+      if (rows.length < 2) return false;
+      const head = Array.from(rows[0].cells || []).map((c) =>
+        (c.innerText || "").replace(/\s+/g, " ").trim().toLowerCase()
+      );
+      const hasPseudo = head.some((h) => h.includes("pseudo") || h.includes("joueur") || h.includes("membre"));
+      const hasTerrain = head.some((h) => h.includes("terrain") || h.includes("tdc") || h.includes("cm²") || h.includes("cm2") || h.includes("superficie"));
+      return hasPseudo && hasTerrain;
+    };
+    // Seuls les tableaux de membres comptent (les autres tableaux de la page peuvent changer en continu)
     const tables = Array.from(document.querySelectorAll("table")).filter(
-      (tbl) => !(tbl.closest && (tbl.closest("#fmz-gb-root") || tbl.closest("#fmz-gb-left-dock")))
+      (tbl) => !(tbl.closest && (tbl.closest("#fmz-gb-root") || tbl.closest("#fmz-gb-left-dock"))) && isMembersTable(tbl)
     );
+    if (!tables.length) return 0;
     const currentSig = tables.map((t) => (t.innerText || "").trim()).join("||");
     if (!forceScan && currentSig && currentSig === lastMembersTableSig) {
       return 0;
@@ -2339,6 +2353,19 @@
       }
     }
 
+    // Empreinte des données réellement lues (pseudo + TDC), indépendante de la mise en page
+    const dataSig = Object.entries(map)
+      .filter(([k, v]) => k && !k.startsWith("_") && v && v.source === "alliance_page" && v.updatedAt === now)
+      .map(([k, v]) => `${k}:${v.tdc}`)
+      .sort()
+      .join("|");
+    const dataUnchanged = !!dataSig && dataSig === lastMembersDataSig;
+    if (dataUnchanged && !forceScan && now - lastMembersImportAt < 120000) {
+      return 0;
+    }
+    lastMembersDataSig = dataSig;
+    lastMembersImportAt = now;
+
     if (count > 0) {
       map._lastScanAt = now;
       writeAllianceTdcMap(map);
@@ -2364,7 +2391,7 @@
       if (statsPayload) {
         syncWithWorker({ kind: "stats", alliance: OWN_ALLIANCE_TAG, stats: statsPayload }, "lddlp_stats");
       }
-      showImportedToast(`Membres importés (${count})`);
+      if (!dataUnchanged || forceScan) showImportedToast(`Membres importés (${count})`);
     }
     return count;
   }
@@ -4222,11 +4249,6 @@
 
     const legendRow = (cls, text) =>
       `<div class="fmz-gb-row" style="display:flex;gap:10px;align-items:center"><span class="fmz-gb-safe-dot ${cls}" style="flex:none"></span><span>${text}</span></div>`;
-    const legendHtml =
-      legendRow("ok", "<b>Bulle verte</b> : tu peux l'attaquer sans risque. Son TDC est entre 50 % et 300 % du tien <b>maintenant</b> ET il le sera encore <b>à l'heure d'arrivée</b> de ton attaque (trajet calculé avec ta VA et les coordonnées, en tenant compte des attaques et chasses déjà en cours dans l'alliance).") +
-      legendRow("no", "<b>Bulle rouge</b> : à éviter. Soit il est déjà hors plage maintenant (moins de 50 % ou plus de 300 % de ton TDC), soit il sera hors plage à ton arrivée (chasse, vol ou attaque qui change son TDC ou le tien).") +
-      legendRow("na", "<b>Bulle grise</b> : impossible de conclure, ou ton propre compte. Il manque ton TDC, le sien, ta VA (ouvre le Laboratoire) ou des coordonnées. Si la cible est déjà hors plage maintenant, la bulle est rouge même sans VA.") +
-      `<div class="fmz-gb-row" style="font-size:11px;color:#94a3b8">⚔️ n = mouvements en cours (attaques + chasses) · 🚚 n = livraisons de convoi en cours. Les calculs reposent sur les derniers TDC importés : rouvre la page Membres pour les actualiser.</div>`;
 
     return `
       <div class="fmz-gb-head">
@@ -4242,7 +4264,6 @@
         ${legendRow("no", "<b>Bulle rouge</b> = attaque échouée <span style=\"color:#94a3b8\">(hors 50–300 % maintenant ou à l'arrivée)</span>")}
       </div>
 
-      ${renderSectionBlock("st_legend", "Légende", "", legendHtml, "", collapsedMap.st_legend !== undefined ? !!collapsedMap.st_legend : true)}
 
       <div class="fmz-gb-status-bar">
         ${renderSyncStatusHtml()}
