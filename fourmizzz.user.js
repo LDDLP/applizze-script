@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.01-worker
+// @version      0.6.02-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.01-worker";
+  const SCRIPT_VERSION = "0.6.02-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -573,7 +573,8 @@
       if (remoteUpdated && localUpdated && remoteUpdated < localUpdated) continue;
 
       const patch = {};
-      const rawVa = p.attackSpeed ?? p.va ?? (p.lab && p.lab["Vitesse d'attaque"] && p.lab["Vitesse d'attaque"].level);
+      const labLevelVa = p.lab && p.lab["Vitesse d'attaque"] && p.lab["Vitesse d'attaque"].level;
+      const rawVa = (labLevelVa !== undefined && labLevelVa !== null && labLevelVa !== "") ? labLevelVa : (p.attackSpeed ?? p.va);
       if (rawVa !== undefined && rawVa !== null && rawVa !== "") {
         const vaNum = Number(rawVa);
         if (Number.isFinite(vaNum) && vaNum >= 0) patch.attackSpeed = vaNum;
@@ -1303,12 +1304,12 @@
     const norm = normalizePseudo(pseudo);
     if (!norm) return null;
     const prof = getPlayerProfile(pseudo);
-    if (prof.attackSpeed != null && Number.isFinite(Number(prof.attackSpeed))) {
-      return Number(prof.attackSpeed);
-    }
     const labVa = prof.lab && (prof.lab["Vitesse d'attaque"] || prof.lab["Vitesse d’attaque"]);
-    if (labVa && labVa.level != null && Number.isFinite(Number(labVa.level))) {
+    if (labVa && labVa.level != null && Number.isFinite(Number(labVa.level)) && Number(labVa.level) >= 0) {
       return Number(labVa.level);
+    }
+    if (prof.attackSpeed != null && Number.isFinite(Number(prof.attackSpeed)) && Number(prof.attackSpeed) >= 0) {
+      return Number(prof.attackSpeed);
     }
     const fb = DEFAULT_PLAYERS.find((p) => normalizePseudo(p.name) === norm);
     return fb && typeof fb.va === "number" && fb.va > 0 ? fb.va : null;
@@ -2371,7 +2372,7 @@
   function parseLevelEntryFromLine(lineText) {
     const clean = String(lineText || "").replace(/\s+/g, " ").trim();
     if (!clean) return null;
-    const m = clean.match(/^(.+?)\s+niveau\s+(\d+)(?:\s*->\s*(\d+))?/i);
+    const m = clean.match(/^(.+?)\s+niveau\s+(\d+)(?:\s*(?:->|→|➔|➜)\s*(\d+))?/i);
     if (!m) return null;
     const rawName = m[1].replace(/\s+/g, " ").trim();
     const level = parseInt(m[2], 10);
@@ -2574,10 +2575,11 @@
 
     let stored = readCleanTimedArray(STORAGE_KEYS.hunts, now);
 
+    const canPruneHunts = IS_RESSOURCES || currentScan.length > 0;
     stored = stored.filter((h) => {
       if (normalizePseudo(h.player) !== normPlayer) return true;
       if (!h.active || h.arrivalAt <= now) return false;
-      return seenSigs.has(h.sig);
+      return canPruneHunts ? seenSigs.has(h.sig) : true;
     });
 
     const bySig = new Map(stored.map((h) => [h.sig, h]));
@@ -3000,10 +3002,13 @@
 
     let stored = readCleanTimedArray(STORAGE_KEYS.attacks, now);
 
+    // Sur ennemie.php (page de lancement), la liste des attaques en cours n'est pas affichée :
+    // on ne supprime donc jamais d'attaque connue depuis cette page.
+    const canPruneAttacks = IS_ARMEE || currentScan.length > 0;
     stored = stored.filter((a) => {
       if (normalizePseudo(a.attacker) !== normAttacker) return true;
       if (!a.active || a.arrivalAt <= now) return false;
-      return seenSigs.has(a.sig);
+      return canPruneAttacks ? seenSigs.has(a.sig) : true;
     });
 
     const bySig = new Map(stored.map((a) => [a.sig, a]));
@@ -3761,6 +3766,9 @@
         font-size:12px;color:#e2e8f0;font-variant-numeric:tabular-nums;
       }
       #fmz-gb-root.has-armee-badge #fmz-gb-card{margin-bottom:44px}
+      @media (max-width:640px){
+        #fmz-gb-left-dock{bottom:58px}
+      }
       #fmz-gb-root *, #fmz-gb-left-dock *{box-sizing:border-box}
       .fmz-gb-dock{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end}
       .fmz-gb-fab{
@@ -4048,6 +4056,17 @@
     ensureImportToastContainer();
 
     return true;
+  }
+
+  function buildUpdateLinkHtml() {
+    const updateClass = updateAvailableInfo.available ? "fmz-gb-fab update needs-update" : "fmz-gb-fab update";
+    const updateTitle = updateAvailableInfo.available
+      ? `Mise à jour disponible : v${updateAvailableInfo.remoteVersion} (cliquer pour installer)`
+      : `Script à jour (v${SCRIPT_VERSION}) · cliquer pour vérifier`;
+    const updateLabel = updateAvailableInfo.available
+      ? `⬆️ MAJ v${esc(updateAvailableInfo.remoteVersion)}`
+      : `⬆️ v${esc(SCRIPT_VERSION)}`;
+    return `<a class="${updateClass}" href="${esc(SHORTCUT_LINKS.scriptUpdateUrl)}" target="_blank" rel="noopener noreferrer" title="${esc(updateTitle)}"><span>${updateLabel}</span></a>`;
   }
 
   function renderSectionBlock(key, title, count, bodyHtml, extraClass = "", collapsed = false) {
@@ -4701,7 +4720,9 @@
       getOngoingDirectConvoys(now).length,
       convoyRequests.length,
       syncStatus.state,
-      syncStatus.label
+      syncStatus.label,
+      updateAvailableInfo.available ? "1" : "0",
+      updateAvailableInfo.remoteVersion
     ].join("|");
 
     if (forceRender || leftDockSig !== lastLeftDockSig) {
@@ -4719,6 +4740,7 @@
       leftDock.innerHTML = `
         ${playerCardHtml}
         ${statsCardHtml}
+        ${buildUpdateLinkHtml()}
         <div class="fmz-gb-dock">
           <button id="fmz-gb-st-fab" class="fmz-gb-fab stats ${statsOpen ? "active" : ""}" type="button" title="Tableau de bord ${OWN_ALLIANCE_TAG}">
             <span>📊 ${OWN_ALLIANCE_TAG}</span>
@@ -4870,20 +4892,9 @@
 
     if (!isTypingInCard && (forceRender || rootSig !== lastRootSig)) {
       lastRootSig = rootSig;
-      const updateClass = updateAvailableInfo.available ? "fmz-gb-fab update needs-update" : "fmz-gb-fab update";
-      const updateTitle = updateAvailableInfo.available
-        ? `Mise à jour disponible : v${updateAvailableInfo.remoteVersion} (cliquer pour installer)`
-        : `Script à jour (v${SCRIPT_VERSION}) · cliquer pour vérifier`;
-      const updateLabel = updateAvailableInfo.available
-        ? `⬆️ MAJ v${esc(updateAvailableInfo.remoteVersion)}`
-        : `⬆️ v${esc(SCRIPT_VERSION)}`;
-
       root.innerHTML = `
         ${cardHtml}
         <div class="fmz-gb-dock">
-          <a class="${updateClass}" href="${esc(SHORTCUT_LINKS.scriptUpdateUrl)}" target="_blank" rel="noopener noreferrer" title="${esc(updateTitle)}">
-            <span>${updateLabel}</span>
-          </a>
           <button id="fmz-gb-al-fab" class="fmz-gb-fab alliance ${allianceOpen ? "active" : ""} ${hasUrgentIncoming ? "alert" : ""}" type="button" title="Attaques alliance">
             <span>🛡️ Attaques</span>
             <span class="fmz-gb-pill">${allAllianceAttacks.length}</span>
