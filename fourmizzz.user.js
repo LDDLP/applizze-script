@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.5.82-worker
+// @version      0.5.83-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.5.82-worker";
+  const SCRIPT_VERSION = "0.5.83-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -1037,7 +1037,6 @@
     });
     if (rowsFound > 0) return total;
 
-    // Repli : anciens critères (formulaire du bouton « Attaquer »)
     const attackButton = Array.from(document.querySelectorAll("button, input[type='submit'], input[type='button']"))
       .find((el) => /attaquer/i.test(String(el.value || el.textContent || "")));
     const scope = (attackButton && (attackButton.closest("form") || (attackButton.parentElement && attackButton.parentElement.parentElement))) || document;
@@ -1106,7 +1105,6 @@
         return;
       }
 
-      // Maximum d'une seule attaque : évalué sans plafond d'armée, donc affiché avant même de saisir les fourmis.
       const result = evaluateSafeAttackTake(target, getDevUser(), 1e12, arrivalAt);
       if (result.outOfRange) {
         paint(
@@ -1408,7 +1406,6 @@
       reason
     };
   }
-
   function resetAccountSession(newPseudo = "") {
     setStoredToken("");
     setStoredPassword("");
@@ -2105,7 +2102,6 @@
     return merged;
   }
 
-  // ---- Présence : joueurs actifs avec le script (donnée fournie par le Worker) ----
   let presenceByKey = {};
   let presenceFetchedAt = 0;
   let presenceWriteMs = 10 * 60 * 1000;
@@ -2427,11 +2423,7 @@
 
     const count = Object.keys(buildings).length;
     if (count > 0) {
-      const prevProf = getPlayerProfile(getDevUser());
-      const prevSig = JSON.stringify(prevProf.buildings || {});
       updatePlayerProfile(getDevUser(), { buildings }, true);
-      const nextProf = getPlayerProfile(getDevUser());
-      // Import silencieux : aucune notification ni animation verte.
     }
     return count;
   }
@@ -2472,15 +2464,11 @@
 
     const count = Object.keys(lab).length;
     if (count > 0 || detectedVa != null) {
-      const prevProf = getPlayerProfile(getDevUser());
-      const prevSig = JSON.stringify(prevProf.lab || {});
       const patch = { lab };
       if (detectedVa != null) {
         patch.attackSpeed = detectedVa;
       }
       updatePlayerProfile(getDevUser(), patch, true);
-      const nextProf = getPlayerProfile(getDevUser());
-      // Import silencieux : aucune notification ni animation verte.
     }
     return count;
   }
@@ -3659,86 +3647,55 @@
           background:rgba(153,27,27,.95);
           border-color:#f87171;
           color:#ffffff;
-          box-shadow:0 0 12px rgba(239,68,68,.85);
         }
         50% {
-          background:rgba(239,68,68,.98);
+          background:rgba(220,38,38,.98);
           border-color:#fecaca;
           color:#ffffff;
-          box-shadow:0 0 22px rgba(248,113,113,1);
         }
       }
       @keyframes fmzHudEnter {
-        from { opacity:0; transform:translateY(8px) scale(.985); }
-        to { opacity:1; transform:translateY(0) scale(1); }
-      }
-      @keyframes fmzRadarPulse {
-        0% {
-          box-shadow:0 6px 20px rgba(127,29,29,.45), 0 0 0 0 rgba(248,113,113,.62);
-        }
-        70% {
-          box-shadow:0 6px 20px rgba(127,29,29,.55), 0 0 0 10px rgba(248,113,113,0);
-        }
-        100% {
-          box-shadow:0 6px 20px rgba(127,29,29,.45), 0 0 0 0 rgba(248,113,113,0);
-        }
-      }
-      @keyframes fmzCriticalTick {
-        0%, 100% { transform:scale(1); box-shadow:0 0 0 0 rgba(248,113,113,.45); }
-        50% { transform:scale(1.05); box-shadow:0 0 10px rgba(248,113,113,.75); }
+        from { opacity:0; }
+        to { opacity:1; }
       }
       @keyframes fmzSyncBreathe {
-        0%, 100% { opacity:1; transform:scale(1); }
-        50% { opacity:.42; transform:scale(.78); }
-      }
-      @keyframes fmzPillPop {
-        0% { transform:scale(1); }
-        45% { transform:scale(1.22); }
-        100% { transform:scale(1); }
-      }
-      @keyframes fmzCardFlash {
-        0% { border-color:rgba(52,211,153,.95); box-shadow:0 16px 36px rgba(0,0,0,.78), 0 0 26px rgba(52,211,153,.42); }
-        100% { border-color:rgba(56,189,248,.35); box-shadow:0 16px 36px rgba(0,0,0,.78), 0 0 24px rgba(14,165,233,.12); }
+        0%, 100% { opacity:1; }
+        50% { opacity:.45; }
       }
       @keyframes fmzToastIn {
-        0% { opacity:0; transform:translateY(10px) scale(.95); }
-        100% { opacity:1; transform:translateY(0) scale(1); }
-      }
-      @keyframes fmzCheckPop {
-        0% { transform:scale(.5) rotate(-15deg); }
-        65% { transform:scale(1.25) rotate(6deg); }
-        100% { transform:scale(1) rotate(0deg); }
+        0% { opacity:0; }
+        100% { opacity:1; }
       }
       @keyframes fmzBurstFloat {
-        0% { opacity:0; transform:translate(0, 6px) scale(.6); }
-        18% { opacity:1; transform:translate(calc(var(--dx) * .25), -10px) scale(1.1); }
-        100% { opacity:0; transform:translate(var(--dx), var(--dy)) scale(.85); }
+        0% { opacity:0; transform:translate3d(0, 6px, 0); }
+        18% { opacity:1; transform:translate3d(calc(var(--dx) * .25), -10px, 0); }
+        100% { opacity:0; transform:translate3d(var(--dx), var(--dy), 0); }
       }
       @keyframes fmzBurstBanner {
-        0% { opacity:0; transform:translateY(8px) scale(.95); }
-        18% { opacity:1; transform:translateY(0) scale(1); }
-        82% { opacity:1; transform:translateY(-8px) scale(1); }
-        100% { opacity:0; transform:translateY(-16px) scale(.97); }
+        0% { opacity:0; transform:translate3d(0, 6px, 0); }
+        18% { opacity:1; transform:translate3d(0, 0, 0); }
+        82% { opacity:1; transform:translate3d(0, -6px, 0); }
+        100% { opacity:0; transform:translate3d(0, -12px, 0); }
       }
       #fmz-celebration-layer{
         position:fixed;inset:0;pointer-events:none;z-index:10030;overflow:hidden;
       }
       .fmz-burst-particle{
         position:fixed;font-size:16px;line-height:1;
-        filter:drop-shadow(0 3px 8px rgba(0,0,0,.65));
-        animation:fmzBurstFloat 1.35s cubic-bezier(.16,.84,.44,1) forwards;
+        will-change:transform,opacity;
+        animation:fmzBurstFloat 1.35s ease-out forwards;
       }
       .fmz-burst-label{
         position:fixed;padding:5px 11px;border-radius:999px;font-size:11px;font-weight:800;
-        backdrop-filter:blur(8px);white-space:nowrap;
-        box-shadow:0 8px 22px rgba(0,0,0,.6);
+        white-space:nowrap;will-change:transform,opacity;
+        box-shadow:0 6px 16px rgba(0,0,0,.55);
         animation:fmzBurstBanner 1.8s ease forwards;
       }
       .fmz-burst-label.hunt{
-        background:rgba(120,53,15,.92);border:1px solid rgba(251,191,36,.75);color:#fef3c7;
+        background:rgba(120,53,15,.94);border:1px solid rgba(251,191,36,.75);color:#fef3c7;
       }
       .fmz-burst-label.convoy{
-        background:rgba(6,78,59,.92);border:1px solid rgba(52,211,153,.75);color:#d1fae5;
+        background:rgba(6,78,59,.94);border:1px solid rgba(52,211,153,.75);color:#d1fae5;
       }
       #fmz-armee-badge-wrap{
         position:fixed;right:12px;bottom:58px;z-index:10001;
@@ -3749,21 +3706,19 @@
         display:inline-flex;align-items:center;gap:6px;
         background:rgba(6,78,59,.94);border:1px solid rgba(52,211,153,.7);color:#ecfdf5;
         padding:6px 12px;border-radius:999px;font-size:12px;font-weight:700;
-        box-shadow:0 8px 22px rgba(0,0,0,.55),0 0 16px rgba(16,185,129,.28);
-        backdrop-filter:blur(10px);
-        opacity:0;transform:translateY(8px) scale(.96);
-        transition:opacity .22s ease,transform .22s cubic-bezier(.22,1,.36,1);
+        box-shadow:0 6px 16px rgba(0,0,0,.5);
+        opacity:0;
+        transition:opacity .2s ease;
         white-space:nowrap;
       }
       #fmz-armee-bubble.show{
-        opacity:1;transform:translateY(0) scale(1);
-        animation:fmzToastIn .22s cubic-bezier(.22,1,.36,1);
+        opacity:1;
+        animation:fmzToastIn .2s ease;
       }
       .fmz-toast-check{
         display:inline-flex;align-items:center;justify-content:center;
         width:16px;height:16px;border-radius:999px;
         background:rgba(52,211,153,.24);color:#6ee7b7;font-size:11px;font-weight:900;
-        animation:fmzCheckPop .32s ease-out;
       }
       #fmz-gb-left-dock{
         position:fixed;left:12px;bottom:14px;z-index:10000;
@@ -3782,72 +3737,59 @@
       .fmz-gb-dock{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end}
       .fmz-gb-fab{
         display:inline-flex;align-items:center;gap:6px;text-decoration:none;
-        background:linear-gradient(135deg,rgba(15,23,42,.92),rgba(17,24,39,.92));
-        color:#e2e8f0;border:1px solid rgba(56,189,248,.32);
-        box-shadow:0 6px 18px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.07);
-        backdrop-filter:blur(10px);
+        background:rgba(15,23,42,.95);
+        color:#e2e8f0;border:1px solid rgba(56,189,248,.35);
+        box-shadow:0 4px 12px rgba(0,0,0,.45);
         border-radius:999px;padding:7px 11px;cursor:pointer;
         font-weight:700;font-size:12px;user-select:none;
-        transition:transform .14s cubic-bezier(.22,1,.36,1),border-color .14s ease,box-shadow .14s ease,background .14s ease;
+        transition:background-color .14s ease,border-color .14s ease,color .14s ease;
       }
       .fmz-gb-fab:hover{
-        background:linear-gradient(135deg,rgba(30,41,59,.96),rgba(15,23,42,.96));
+        background:rgba(30,41,59,.98);
         border-color:rgba(34,211,238,.7);
-        box-shadow:0 8px 22px rgba(0,0,0,.65),0 0 14px rgba(34,211,238,.22);
-        color:#ffffff;transform:translateY(-1px);
-      }
-      .fmz-gb-fab:active{
-        transform:scale(.96);
+        color:#ffffff;
       }
       .fmz-gb-fab.alert{
-        background:linear-gradient(135deg,rgba(127,29,29,.94),rgba(69,10,10,.94));
+        background:rgba(127,29,29,.95);
         border-color:rgba(248,113,113,.75);color:#fff;
-        box-shadow:0 6px 20px rgba(127,29,29,.45),0 0 14px rgba(239,68,68,.3);
-      }
-      .fmz-gb-fab.radar{
-        animation:fmzRadarPulse 2s infinite ease-out;
       }
       .fmz-gb-fab.convoy.active, .fmz-gb-fab.alliance.active, .fmz-gb-fab.stats.active, .fmz-gb-fab.players.active{
-        background:linear-gradient(135deg,rgba(8,145,178,.42),rgba(30,58,138,.82));
+        background:rgba(14,116,144,.85);
         border-color:#22d3ee;color:#ecfeff;
-        box-shadow:0 0 16px rgba(34,211,238,.35);
       }
       .fmz-gb-fab.update{
-        background:linear-gradient(135deg,rgba(6,95,70,.85),rgba(15,23,42,.92));
+        background:rgba(6,95,70,.92);
         border-color:rgba(52,211,153,.55);color:#d1fae5;
       }
       .fmz-gb-fab.update:hover{border-color:#34d399;color:#fff}
       .fmz-gb-fab.update.needs-update{
-        animation:fmzUpdateBlink 1s infinite ease-in-out;
+        animation:fmzUpdateBlink 1.2s infinite ease-in-out;
       }
       .fmz-gb-pill{
         display:inline-block;
-        background:rgba(2,6,23,.8);border:1px solid rgba(56,189,248,.35);border-radius:999px;
+        background:rgba(2,6,23,.85);border:1px solid rgba(56,189,248,.35);border-radius:999px;
         padding:1px 7px;font-size:11px;color:#67e8f9;font-weight:700;
-        transition:transform .2s ease,background .2s ease;
-      }
-      .fmz-gb-pill.pop{
-        animation:fmzPillPop .34s cubic-bezier(.22,1,.36,1);
       }
       .fmz-gb-fab.alert .fmz-gb-pill{
-        background:rgba(69,10,10,.88);border-color:rgba(252,165,165,.6);color:#fecaca;
+        background:rgba(69,10,10,.9);border-color:rgba(252,165,165,.6);color:#fecaca;
       }
       #fmz-gb-card, .fmz-gb-card{
         width:min(372px, calc(100vw - 24px));
         max-height:calc(100vh - 125px);
         overflow-y:auto;
-        background:linear-gradient(180deg,rgba(11,18,32,.95),rgba(15,23,42,.95)) !important;
+        background:rgba(13,20,36,.97) !important;
         color:#e2e8f0 !important;
         opacity:1 !important;
         border:1px solid rgba(56,189,248,.35);
         border-radius:14px;
         padding:11px;
-        box-shadow:0 16px 36px rgba(0,0,0,.78),0 0 24px rgba(14,165,233,.12),inset 0 1px 0 rgba(255,255,255,.08);
-        backdrop-filter:blur(12px);
-        animation:fmzHudEnter .2s cubic-bezier(.22,1,.36,1);
+        box-shadow:0 12px 28px rgba(0,0,0,.68);
+      }
+      #fmz-gb-card.fmz-hud-enter{
+        animation:fmzHudEnter .16s ease-out;
       }
       #fmz-gb-card.fmz-import-flash{
-        animation:fmzCardFlash .85s ease-out;
+        border-color:rgba(52,211,153,.9);
       }
       #fmz-gb-card.fmz-player-page{
         position:fixed;
@@ -3860,7 +3802,6 @@
         overflow-y:auto;
         overscroll-behavior:contain;
         -webkit-overflow-scrolling:touch;
-        animation:fmzHudEnter .2s cubic-bezier(.22,1,.36,1);
         margin:0 !important;
         z-index:10020;
         border-radius:16px;
@@ -3874,39 +3815,33 @@
       .fmz-gb-head b{font-size:13px;color:#f8fafc;letter-spacing:.02em}
       .fmz-gb-head-actions{display:flex;gap:5px;align-items:center}
       .fmz-gb-btn{
-        background:rgba(30,41,59,.9) !important;color:#f1f5f9 !important;
+        background:rgba(30,41,59,.95) !important;color:#f1f5f9 !important;
         border:1px solid rgba(148,163,184,.35);
         border-radius:7px;padding:4px 8px;min-height:26px;cursor:pointer;
         font-size:11px;font-weight:700;
-        transition:transform .12s cubic-bezier(.22,1,.36,1),background .12s ease,border-color .12s ease,box-shadow .12s ease;
+        transition:background-color .12s ease,border-color .12s ease,color .12s ease;
       }
-      .fmz-gb-btn:hover{background:rgba(51,65,85,.95) !important;border-color:#38bdf8}
-      .fmz-gb-btn:active{transform:scale(.95)}
-      .fmz-gb-btn.clicked{
-        transform:scale(.96);
-        box-shadow:0 0 0 2px rgba(56,189,248,.45);
-      }
+      .fmz-gb-btn:hover{background:rgba(51,65,85,.98) !important;border-color:#38bdf8}
       .fmz-gb-btn.primary{
-        background:linear-gradient(135deg,#059669,#047857) !important;
+        background:#047857 !important;
         border-color:#34d399;color:#ecfdf5 !important;
       }
       .fmz-gb-btn.accent{
-        background:linear-gradient(135deg,#0284c7,#1d4ed8) !important;
+        background:#0369a1 !important;
         border-color:#38bdf8;color:#f0f9ff !important;
       }
       .fmz-gb-filters{
         display:flex;gap:5px;margin-bottom:6px;
       }
       .fmz-gb-filter-btn{
-        flex:1;background:rgba(9,15,28,.85) !important;color:#94a3b8 !important;
+        flex:1;background:rgba(9,15,28,.9) !important;color:#94a3b8 !important;
         border:1px solid rgba(56,189,248,.18);border-radius:7px;padding:5px 6px;min-height:26px;
         cursor:pointer;font-size:11px;font-weight:700;text-align:center;
-        transition:all .14s ease;
+        transition:background-color .14s ease,border-color .14s ease,color .14s ease;
       }
-      .fmz-gb-filter-btn:active{transform:scale(.97)}
       .fmz-gb-filter-btn.active{
-        background:rgba(8,145,178,.28) !important;color:#67e8f9 !important;
-        border-color:#22d3ee;box-shadow:0 0 10px rgba(34,211,238,.18);
+        background:rgba(8,145,178,.32) !important;color:#67e8f9 !important;
+        border-color:#22d3ee;
       }
       .fmz-gb-status-bar{
         display:flex;justify-content:space-between;align-items:center;gap:6px;
@@ -3917,22 +3852,20 @@
       }
       .fmz-gb-sync-badge::before{
         content:"";width:7px;height:7px;border-radius:999px;
-        background:#64748b;box-shadow:0 0 6px rgba(100,116,139,.6);
-        transition:background .25s ease,box-shadow .25s ease;
+        background:#64748b;
       }
-      .fmz-gb-sync-badge.ok::before{background:#34d399;box-shadow:0 0 8px rgba(52,211,153,.85)}
+      .fmz-gb-sync-badge.ok::before{background:#34d399}
       .fmz-gb-sync-badge.syncing::before{
-        background:#22d3ee;box-shadow:0 0 8px rgba(34,211,238,.9);
-        animation:fmzSyncBreathe 1s infinite ease-in-out;
+        background:#22d3ee;
+        animation:fmzSyncBreathe 1.1s infinite ease-in-out;
       }
-      .fmz-gb-sync-badge.backoff::before{background:#fbbf24;box-shadow:0 0 8px rgba(251,191,36,.8)}
-      .fmz-gb-sync-badge.error::before{background:#f87171;box-shadow:0 0 8px rgba(248,113,113,.85)}
+      .fmz-gb-sync-badge.backoff::before{background:#fbbf24}
+      .fmz-gb-sync-badge.error::before{background:#f87171}
       .fmz-gb-link{color:#38bdf8;text-decoration:none;font-weight:700}
       .fmz-gb-link:hover{color:#7dd3fc;text-decoration:underline}
       .fmz-gb-account-box{
-        background:rgba(9,15,28,.88);border:1px solid rgba(56,189,248,.35);border-radius:10px;
+        background:rgba(9,15,28,.9);border:1px solid rgba(56,189,248,.35);border-radius:10px;
         padding:8px;margin-bottom:8px;
-        animation:fmzHudEnter .18s ease-out;
       }
       .fmz-gb-account-row{display:flex;gap:6px;margin-top:6px}
       .fmz-gb-account-input{
@@ -3940,10 +3873,8 @@
         border-radius:7px;padding:5px 8px;font-size:12px;
       }
       .fmz-gb-sec{
-        background:rgba(9,15,28,.84);border:1px solid rgba(56,189,248,.18);border-radius:10px;
+        background:rgba(9,15,28,.88);border:1px solid rgba(56,189,248,.18);border-radius:10px;
         padding:8px 9px;margin-bottom:7px;
-        box-shadow:inset 0 1px 0 rgba(255,255,255,.04);
-        transition:border-color .2s ease,background .2s ease;
       }
       .fmz-gb-sec:last-child{margin-bottom:0}
       .fmz-gb-sec.danger{border-left:3px solid #f87171}
@@ -3958,30 +3889,17 @@
       }
       .fmz-gb-sec-arrow{
         display:inline-block;margin-right:4px;
-        transition:transform .2s cubic-bezier(.22,1,.36,1);
-        transform:rotate(90deg);
-      }
-      .fmz-gb-sec.collapsed .fmz-gb-sec-arrow{
-        transform:rotate(0deg);
       }
       .fmz-gb-sec-body{
-        display:grid;
-        grid-template-rows:1fr;
-        opacity:1;
+        display:block;
         margin-top:6px;
-        transition:grid-template-rows .22s cubic-bezier(.22,1,.36,1),opacity .18s ease,margin-top .22s ease;
-      }
-      .fmz-gb-sec-inner{
-        overflow:hidden;
       }
       .fmz-gb-sec.collapsed .fmz-gb-sec-body{
-        grid-template-rows:0fr;
-        opacity:0;
+        display:none;
         margin-top:0;
       }
       .fmz-gb-row{
         padding:6px 4px;border-top:1px solid rgba(148,163,184,.12);line-height:1.35;
-        transition:background .18s ease,transform .18s ease;
       }
       .fmz-gb-row.soon{background:rgba(239,68,68,.14);padding:6px 7px;border-radius:8px}
       .fmz-gb-row.targeted-me{border-left:2px solid #f87171;padding-left:7px}
@@ -3992,18 +3910,15 @@
         display:flex;justify-content:space-between;align-items:center;gap:8px;width:100%;
         background:transparent !important;border:none !important;color:#f1f5f9 !important;
         padding:2px 0;cursor:pointer;text-align:left;font-size:12px;
-        transition:transform .12s ease;
       }
-      .fmz-gb-rank-btn:active{transform:scale(.99)}
       .fmz-gb-rank-btn:hover .fmz-gb-rank-name{color:#67e8f9;text-decoration:underline}
       .fmz-gb-rank-left{display:inline-flex;align-items:center;gap:7px;min-width:0}
       .fmz-gb-rank-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
       .fmz-gb-rank-right{display:inline-flex;align-items:center;gap:7px;flex-shrink:0}
       .fmz-gb-cd{white-space:nowrap;font-weight:700;font-size:11px;color:#67e8f9}
       .fmz-gb-cd.critical{
-        color:#fecaca;background:rgba(153,27,27,.85);padding:1px 6px;border-radius:5px;
+        color:#fecaca;background:rgba(153,27,27,.88);padding:1px 6px;border-radius:5px;
         border:1px solid rgba(248,113,113,.5);
-        animation:fmzCriticalTick 1.3s infinite ease-in-out;
       }
       .fmz-gb-cd.warn{color:#fde68a}
       .fmz-gb-sub{color:#94a3b8;font-size:11px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -4023,7 +3938,6 @@
         display:block;height:100%;
         background:linear-gradient(90deg,#22d3ee,#34d399);
         border-radius:999px;
-        transition:width .42s cubic-bezier(.22,1,.36,1);
       }
       .fmz-gb-empty{color:#94a3b8;font-size:11px}
       .fmz-gb-grid2{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:5px}
@@ -4032,39 +3946,36 @@
         width:100%;background:#0f172a;color:#f8fafc;border:1px solid rgba(56,189,248,.32);
         border-radius:7px;padding:5px 8px;font-size:12px;margin-top:2px;
         font-variant-numeric:tabular-nums;
-        transition:border-color .15s ease,box-shadow .15s ease;
       }
-      .fmz-gb-inp:focus{outline:none;border-color:#22d3ee;box-shadow:0 0 0 2px rgba(34,211,238,.18)}
+      .fmz-gb-inp:focus{outline:none;border-color:#22d3ee}
       .fmz-gb-actions{display:flex;gap:6px;margin-top:7px}
       .fmz-gb-actions button{flex:1}
       .fmz-gb-msg{
         margin-top:6px;font-size:11px;color:#6ee7b7;
-        transition:opacity .2s ease,transform .2s ease;
       }
       .fmz-gb-msg.warn{color:#fca5a5}
       .fmz-gb-safe-dot{
         display:inline-block;flex:0 0 11px;width:11px;height:11px;border-radius:50%;
         border:1px solid rgba(148,163,184,.45);background:#64748b;
       }
-      .fmz-gb-safe-dot.ok{background:#22c55e;border-color:#86efac;box-shadow:0 0 8px rgba(34,197,94,.65)}
-      .fmz-gb-safe-dot.no{background:#ef4444;border-color:#fca5a5;box-shadow:0 0 8px rgba(239,68,68,.55)}
+      .fmz-gb-safe-dot.ok{background:#22c55e;border-color:#86efac}
+      .fmz-gb-safe-dot.no{background:#ef4444;border-color:#fca5a5}
       .fmz-gb-safe-dot.na{background:#64748b;border-color:#cbd5e1}
       .fmz-gb-presence{flex:none;font-size:11px;font-weight:500;color:#94a3b8;white-space:nowrap}
       .fmz-gb-presence.on{color:#34d399}
       .fmz-gb-summary{
-        background:rgba(9,15,28,.88);border:1px solid rgba(56,189,248,.24);border-radius:10px;
+        background:rgba(9,15,28,.9);border:1px solid rgba(56,189,248,.24);border-radius:10px;
         padding:8px 9px;margin-bottom:7px;font-size:11px;line-height:1.55;color:#cbd5e1;
       }
       .fmz-gb-tabs{
         display:flex;gap:6px;margin-bottom:10px;
       }
       .fmz-gb-tab{
-        flex:1;background:rgba(9,15,28,.88) !important;color:#94a3b8 !important;
+        flex:1;background:rgba(9,15,28,.9) !important;color:#94a3b8 !important;
         border:1px solid rgba(56,189,248,.2);border-radius:8px;padding:7px 8px;
         cursor:pointer;font-size:11px;font-weight:700;text-align:center;
-        transition:all .14s ease;
+        transition:background-color .14s ease,border-color .14s ease,color .14s ease;
       }
-      .fmz-gb-tab:active{transform:scale(.97)}
       .fmz-gb-tab.active{
         background:rgba(8,145,178,.32) !important;color:#ecfeff !important;
         border-color:#22d3ee;
@@ -4073,11 +3984,9 @@
         display:grid;grid-template-columns:repeat(auto-fill,minmax(145px,1fr));gap:6px;
       }
       .fmz-gb-lvl-card{
-        background:rgba(9,15,28,.88);border:1px solid rgba(56,189,248,.18);
+        background:rgba(9,15,28,.9);border:1px solid rgba(56,189,248,.18);
         border-radius:8px;padding:7px 8px;font-size:11px;
-        transition:border-color .15s ease,transform .15s ease;
       }
-      .fmz-gb-lvl-card:hover{border-color:rgba(34,211,238,.45)}
       .fmz-gb-lvl-name{color:#e2e8f0;font-weight:700}
       .fmz-gb-lvl-val{color:#67e8f9;font-weight:800;margin-top:2px}
       .fmz-gb-lvl-prog{color:#fbbf24;font-size:10px;margin-top:2px;font-weight:700}
@@ -4119,7 +4028,7 @@
     return `
       <div class="fmz-gb-sec ${extraClass} ${collapsed ? "collapsed" : ""}" data-sec="${esc(key)}">
         <div class="fmz-gb-sec-title" data-toggle-sec="${esc(key)}">
-          <span><span class="fmz-gb-sec-arrow">▸</span>${title}</span>
+          <span><span class="fmz-gb-sec-arrow">${collapsed ? "▸" : "▾"}</span>${title}</span>
           <span>${count}</span>
         </div>
         <div class="fmz-gb-sec-body"><div class="fmz-gb-sec-inner">${bodyHtml}</div></div>
@@ -4227,31 +4136,29 @@
     const flashClass = Date.now() < cardFlashUntil ? "fmz-import-flash" : "";
 
     return `
-      <div id="fmz-gb-card" class="${flashClass}">
-        <div class="fmz-gb-head">
-          <b>📊 Tableau de bord ${OWN_ALLIANCE_TAG} · ${esc(devUser)}</b>
-          <div class="fmz-gb-head-actions">
-            <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
-            <button id="fmz-gb-st-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
-          </div>
+      <div class="fmz-gb-head">
+        <b>📊 Tableau de bord ${OWN_ALLIANCE_TAG} · ${esc(devUser)}</b>
+        <div class="fmz-gb-head-actions">
+          <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
+          <button id="fmz-gb-st-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
         </div>
-
-        ${renderSectionBlock("st_legend", "Légende", "", legendHtml, "", collapsedMap.st_legend !== undefined ? !!collapsedMap.st_legend : true)}
-
-        <div class="fmz-gb-status-bar">
-          ${renderSyncStatusHtml()}
-          <a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.membersUrl)}">📋 Membres ${OWN_ALLIANCE_TAG}</a>
-        </div>
-
-        ${renderSectionBlock(
-          "st_ranking",
-          `🏆 Classement TDC ${OWN_ALLIANCE_TAG}`,
-          rankingList.length,
-          rankingHtml,
-          "out",
-          !!collapsedMap.st_ranking
-        )}
       </div>
+
+      ${renderSectionBlock("st_legend", "Légende", "", legendHtml, "", collapsedMap.st_legend !== undefined ? !!collapsedMap.st_legend : true)}
+
+      <div class="fmz-gb-status-bar">
+        ${renderSyncStatusHtml()}
+        <a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.membersUrl)}">📋 Membres ${OWN_ALLIANCE_TAG}</a>
+      </div>
+
+      ${renderSectionBlock(
+        "st_ranking",
+        `🏆 Classement TDC ${OWN_ALLIANCE_TAG}`,
+        rankingList.length,
+        rankingHtml,
+        "out",
+        !!collapsedMap.st_ranking
+      )}
     `;
   }
 
@@ -4337,38 +4244,34 @@
           })
           .join("");
 
-    const flashClass = Date.now() < cardFlashUntil ? "fmz-import-flash" : "";
-
     return `
-      <div id="fmz-gb-card" class="${flashClass}">
-        <div class="fmz-gb-head">
-          <b>🛡️ Alliance · Attaques</b>
-          <div class="fmz-gb-head-actions">
-            <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
-            <button id="fmz-gb-al-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
-          </div>
+      <div class="fmz-gb-head">
+        <b>🛡️ Alliance · Attaques</b>
+        <div class="fmz-gb-head-actions">
+          <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
+          <button id="fmz-gb-al-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
         </div>
-
-        <div class="fmz-gb-status-bar">
-          ${renderSyncStatusHtml()}
-          <a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.membersUrl)}">📋 Membres (TDC)</a>
-        </div>
-
-        ${summaryLine}
-
-        <div class="fmz-gb-filters">
-          <button class="fmz-gb-filter-btn ${allianceAttackFilter !== "incoming" ? "active" : ""}" data-al-filter="all" type="button">Tout (${rawAttacks.length})</button>
-        </div>
-
-        ${renderSectionBlock(
-          "al_attacks",
-          "⚔️ Attaques en cours",
-          filteredAttacks.length,
-          attacksListHtml,
-          `danger ${hasUrgent ? "urgent" : ""}`,
-          !!collapsedMap.al_attacks
-        )}
       </div>
+
+      <div class="fmz-gb-status-bar">
+        ${renderSyncStatusHtml()}
+        <a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.membersUrl)}">📋 Membres (TDC)</a>
+      </div>
+
+      ${summaryLine}
+
+      <div class="fmz-gb-filters">
+        <button class="fmz-gb-filter-btn ${allianceAttackFilter !== "incoming" ? "active" : ""}" data-al-filter="all" type="button">Tout (${rawAttacks.length})</button>
+      </div>
+
+      ${renderSectionBlock(
+        "al_attacks",
+        "⚔️ Attaques en cours",
+        filteredAttacks.length,
+        attacksListHtml,
+        `danger ${hasUrgent ? "urgent" : ""}`,
+        !!collapsedMap.al_attacks
+      )}
     `;
   }
 
@@ -4515,59 +4418,55 @@
           })
           .join("");
 
-    const flashClass = Date.now() < cardFlashUntil ? "fmz-import-flash" : "";
-
     return `
-      <div id="fmz-gb-card" class="${flashClass}">
-        <div class="fmz-gb-head">
-          <b>🚚 Convois · ${esc(devUser)}</b>
-          <div class="fmz-gb-head-actions">
-            <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
-            <button id="fmz-gb-cv-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
-          </div>
+      <div class="fmz-gb-head">
+        <b>🚚 Convois · ${esc(devUser)}</b>
+        <div class="fmz-gb-head-actions">
+          <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
+          <button id="fmz-gb-cv-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
         </div>
-
-        <div class="fmz-gb-status-bar">
-          ${renderSyncStatusHtml()}
-          <a class="fmz-gb-link" href="/commerce.php">Page Commerce</a>
-        </div>
-
-        ${renderSectionBlock(
-          "cv_open",
-          "📋 Demandes à traiter",
-          openCount,
-          toTreatHtml,
-          "out",
-          !!collapsedMap.cv_open
-        )}
-
-        ${renderSectionBlock(
-          "cv_ongoing",
-          "🚚 Convois en cours",
-          ongoingTotal,
-          ongoingHtml,
-          "in",
-          !!collapsedMap.cv_ongoing
-        )}
-
-        ${renderSectionBlock(
-          "cv_new",
-          "📬 Nouvelle demande",
-          "",
-          newReqBodyHtml,
-          "hunt",
-          !!collapsedMap.cv_new
-        )}
-
-        ${renderSectionBlock(
-          "cv_hist",
-          "📜 Historique",
-          logs.length,
-          historyHtml,
-          "",
-          collapsedMap.cv_hist !== undefined ? !!collapsedMap.cv_hist : true
-        )}
       </div>
+
+      <div class="fmz-gb-status-bar">
+        ${renderSyncStatusHtml()}
+        <a class="fmz-gb-link" href="/commerce.php">Page Commerce</a>
+      </div>
+
+      ${renderSectionBlock(
+        "cv_open",
+        "📋 Demandes à traiter",
+        openCount,
+        toTreatHtml,
+        "out",
+        !!collapsedMap.cv_open
+      )}
+
+      ${renderSectionBlock(
+        "cv_ongoing",
+        "🚚 Convois en cours",
+        ongoingTotal,
+        ongoingHtml,
+        "in",
+        !!collapsedMap.cv_ongoing
+      )}
+
+      ${renderSectionBlock(
+        "cv_new",
+        "📬 Nouvelle demande",
+        "",
+        newReqBodyHtml,
+        "hunt",
+        !!collapsedMap.cv_new
+      )}
+
+      ${renderSectionBlock(
+        "cv_hist",
+        "📜 Historique",
+        logs.length,
+        historyHtml,
+        "",
+        collapsedMap.cv_hist !== undefined ? !!collapsedMap.cv_hist : true
+      )}
     `;
   }
 
@@ -4740,7 +4639,6 @@
     const vaVal = getPlayerAttackSpeed(devUser);
     const bCount = Object.keys(profile.buildings || {}).length;
     const lCount = Object.keys(profile.lab || {}).length;
-    const flashClass = Date.now() < cardFlashUntil ? "fmz-import-flash" : "";
 
     const contentHtml =
       buildingHubTab === "lab"
@@ -4758,27 +4656,25 @@
         `;
 
     return `
-      <div id="fmz-gb-card" class="${flashClass}">
-        <div class="fmz-gb-head">
-          <b>🏗️ Bâtiment · ${esc(devUser)}</b>
-          <div class="fmz-gb-head-actions">
-            <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
-            <button id="fmz-gb-pl-list-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
-          </div>
+      <div class="fmz-gb-head">
+        <b>🏗️ Bâtiment · ${esc(devUser)}</b>
+        <div class="fmz-gb-head-actions">
+          <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
+          <button id="fmz-gb-pl-list-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
         </div>
-
-        <div class="fmz-gb-status-bar">
-          ${renderSyncStatusHtml()}
-          <a class="fmz-gb-link" href="${buildingHubTab === "lab" ? "/laboratoire.php" : "/construction.php"}">${buildingHubTab === "lab" ? "Page Laboratoire" : "Page Bâtiments"}</a>
-        </div>
-
-        <div class="fmz-gb-tabs">
-          <button class="fmz-gb-tab ${buildingHubTab !== "lab" ? "active" : ""}" data-bh-tab="buildings" type="button">🏗️ Bâtiments (${bCount})</button>
-          <button class="fmz-gb-tab ${buildingHubTab === "lab" ? "active" : ""}" data-bh-tab="lab" type="button">🔬 Laboratoire (${lCount})</button>
-        </div>
-
-        ${contentHtml}
       </div>
+
+      <div class="fmz-gb-status-bar">
+        ${renderSyncStatusHtml()}
+        <a class="fmz-gb-link" href="${buildingHubTab === "lab" ? "/laboratoire.php" : "/construction.php"}">${buildingHubTab === "lab" ? "Page Laboratoire" : "Page Bâtiments"}</a>
+      </div>
+
+      <div class="fmz-gb-tabs">
+        <button class="fmz-gb-tab ${buildingHubTab !== "lab" ? "active" : ""}" data-bh-tab="buildings" type="button">🏗️ Bâtiments (${bCount})</button>
+        <button class="fmz-gb-tab ${buildingHubTab === "lab" ? "active" : ""}" data-bh-tab="lab" type="button">🔬 Laboratoire (${lCount})</button>
+      </div>
+
+      ${contentHtml}
     `;
   }
 
@@ -4975,30 +4871,28 @@
         : (selectedPlayerTab === "lab" ? labTabHtml : overviewTabHtml);
 
     return `
-      <div id="fmz-gb-card" class="fmz-player-page">
-        <div class="fmz-gb-head">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <b>👤 Page joueur · ${esc(selected.name)} ${presenceHtml(selected.name)}</b>
-          </div>
-          <div class="fmz-gb-head-actions">
-            <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
-            <button id="fmz-gb-pl-close" class="fmz-gb-btn" type="button" title="Fermer">✕</button>
-          </div>
+      <div class="fmz-gb-head">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <b>👤 Page joueur · ${esc(selected.name)} ${presenceHtml(selected.name)}</b>
         </div>
-
-        <div class="fmz-gb-status-bar">
-          ${renderSyncStatusHtml()}
-          <span>TDC : <b>${currentTdc ? `${formatNumber(currentTdc)} cm²` : "?"}</b> · VA : <b>${vaVal != null ? `niv. ${esc(vaVal)}` : "?"}</b></span>
+        <div class="fmz-gb-head-actions">
+          <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
+          <button id="fmz-gb-pl-close" class="fmz-gb-btn" type="button" title="Fermer">✕</button>
         </div>
-
-        <div class="fmz-gb-tabs">
-          <button class="fmz-gb-tab ${selectedPlayerTab === "overview" ? "active" : ""}" data-pl-tab="overview" type="button">📊 Aperçu</button>
-          <button class="fmz-gb-tab ${selectedPlayerTab === "buildings" ? "active" : ""}" data-pl-tab="buildings" type="button">🏗️ Bâtiments (${Object.keys(profile.buildings || {}).length})</button>
-          <button class="fmz-gb-tab ${selectedPlayerTab === "lab" ? "active" : ""}" data-pl-tab="lab" type="button">🔬 Laboratoire (${Object.keys(profile.lab || {}).length})</button>
-        </div>
-
-        ${activeTabContent}
       </div>
+
+      <div class="fmz-gb-status-bar">
+        ${renderSyncStatusHtml()}
+        <span>TDC : <b>${currentTdc ? `${formatNumber(currentTdc)} cm²` : "?"}</b> · VA : <b>${vaVal != null ? `niv. ${esc(vaVal)}` : "?"}</b></span>
+      </div>
+
+      <div class="fmz-gb-tabs">
+        <button class="fmz-gb-tab ${selectedPlayerTab === "overview" ? "active" : ""}" data-pl-tab="overview" type="button">📊 Aperçu</button>
+        <button class="fmz-gb-tab ${selectedPlayerTab === "buildings" ? "active" : ""}" data-pl-tab="buildings" type="button">🏗️ Bâtiments (${Object.keys(profile.buildings || {}).length})</button>
+        <button class="fmz-gb-tab ${selectedPlayerTab === "lab" ? "active" : ""}" data-pl-tab="lab" type="button">🔬 Laboratoire (${Object.keys(profile.lab || {}).length})</button>
+      </div>
+
+      ${activeTabContent}
     `;
   }
 
@@ -5057,17 +4951,17 @@
       isStatsOpen ? 1 : 0
     ].join("##");
 
-    const sim = getTdcChains();
-    const simSig = Array.from(sim.attacks.entries())
-      .map(([k, v]) => `${k}:${v.willFail ? 1 : 0}:${v.taken || 0}:${v.ratioPct || 0}`)
-      .join(",") + "|" + Array.from(sim.hunts.entries())
-      .map(([k, v]) => `${k}:${v.before || 0}->${v.after || 0}`)
-      .join(",");
-
-    const profilesSig = JSON.stringify(readPlayerProfilesMap());
-    const presenceSig = Object.keys(presenceByKey)
-      .map((k) => { const pi = presenceInfo(k); return k + ":" + (pi ? pi.text : ""); })
-      .join("|");
+    const activeCardMode = isStatsOpen
+      ? "stats"
+      : isPlayersOpen
+        ? (selectedPlayerKey ? `player:${selectedPlayerKey}:${selectedPlayerTab}` : `bh:${buildingHubTab}`)
+        : isAllianceOpen
+          ? "alliance"
+          : isConvoyOpen
+            ? "convoy"
+            : isDomeOpen
+              ? "dome"
+              : "none";
 
     const rootSig = [
       devUser,
@@ -5075,31 +4969,21 @@
       accountDrawerOpen ? 1 : 0,
       syncStatus.state,
       syncStatus.label,
-      isDomeOpen ? 1 : 0,
-      isConvoyOpen ? 1 : 0,
-      isAllianceOpen ? 1 : 0,
-      isStatsOpen ? 1 : 0,
-      isPlayersOpen ? 1 : 0,
+      activeCardMode,
       allianceAttackFilter,
       allianceAttackSort,
-      selectedPlayerKey,
-      selectedPlayerTab,
-      buildingHubTab,
       JSON.stringify(collapsedMap),
       lastCommerceMessage,
       IS_ATTACK_PAGE || IS_COMMERCE ? 1 : 0,
-      allHunts.map((h) => `${h.sig}:${h.area}:${Math.floor((h.arrivalAt - now) / 15000)}`).join(";"),
-      incomingAttacks.map((a) => `${a.sig}:${Math.floor((a.arrivalAt - now) / 15000)}`).join(";"),
-      outgoingAttacks.map((a) => `${a.sig}:${Math.floor((a.arrivalAt - now) / 15000)}`).join(";"),
-      allAllianceAttacks.map((a) => `${a.sig}:${a.ants}:${Math.floor((a.arrivalAt - now) / 15000)}`).join(";"),
+      allHunts.map((h) => `${h.sig}:${h.area}`).join(";"),
+      incomingAttacks.map((a) => `${a.sig}:${a.ants}`).join(";"),
+      outgoingAttacks.map((a) => `${a.sig}:${a.ants}`).join(";"),
+      allAllianceAttacks.map((a) => `${a.sig}:${a.ants}`).join(";"),
       convoys.incoming.map((c) => `${c.id}:${c.wood}:${c.apples}`).join(";"),
       convoys.outgoing.map((c) => `${c.id}:${c.wood}:${c.apples}`).join(";"),
       convoyRequests.map((r) => `${r.id}:${r.status}:${JSON.stringify(r.deliveries || [])}`).join(";"),
       finishedHunts.map((h) => `${h.sig || h.id}:${h.area}`).join(";"),
-      simSig,
-      profilesSig,
-      presenceSig,
-      isStatsOpen ? JSON.stringify(readAllianceTdcMap()) : ""
+      isStatsOpen || isPlayersOpen ? JSON.stringify(readAllianceTdcMap()) : ""
     ].join("##");
 
     if (forceRender || leftDockSig !== lastLeftDockSig) {
@@ -5128,8 +5012,6 @@
 
     root.classList.toggle("has-armee-badge", IS_ATTACK_PAGE || IS_COMMERCE);
 
-    const hasImminentAttack = incomingAttacks.some((a) => (Number(a.arrivalAt || 0) - now) <= 30 * 60 * 1000);
-    const hasAllianceImminent = allAllianceAttacks.some((a) => (Number(a.arrivalAt || 0) - now) <= 30 * 60 * 1000);
     const totalEvents =
       incomingAttacks.length +
       outgoingAttacks.length +
@@ -5141,23 +5023,22 @@
       ? `🛡️ ${incomingAttacks.length}`
       : `🌐 ${totalEvents}`;
 
-    const alliancePop = prevPillCounts.alliance !== null && prevPillCounts.alliance !== allAllianceAttacks.length;
-    const convoyPop = prevPillCounts.convoy !== null && prevPillCounts.convoy !== openRequestsCount;
-    const domePop = prevPillCounts.dome !== null && prevPillCounts.dome !== domeBadge;
     prevPillCounts.alliance = allAllianceAttacks.length;
     prevPillCounts.convoy = openRequestsCount;
     prevPillCounts.dome = domeBadge;
 
-    let cardHtml = "";
+    let innerCardHtml = "";
+    let cardExtraClass = "";
 
     if (isStatsOpen) {
-      cardHtml = buildStatsBubbleHtml(devUser, now, collapsedMap);
+      innerCardHtml = buildStatsBubbleHtml(devUser, now, collapsedMap);
     } else if (isPlayersOpen) {
-      cardHtml = buildPlayersBubbleHtml(devUser, now, collapsedMap);
+      innerCardHtml = buildPlayersBubbleHtml(devUser, now, collapsedMap);
+      if (selectedPlayerKey) cardExtraClass = "fmz-player-page";
     } else if (isAllianceOpen) {
-      cardHtml = buildAllianceBubbleHtml(devUser, now, collapsedMap);
+      innerCardHtml = buildAllianceBubbleHtml(devUser, now, collapsedMap);
     } else if (isConvoyOpen) {
-      cardHtml = buildConvoyBubbleHtml(devUser, now, collapsedMap);
+      innerCardHtml = buildConvoyBubbleHtml(devUser, now, collapsedMap);
     } else if (isDomeOpen) {
       const huntsHtml = !allHunts.length
         ? `<div class="fmz-gb-empty">Aucune chasse en cours dans l'alliance.</div>`
@@ -5338,238 +5219,195 @@
         : "";
 
       const membersLink = `<a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.membersUrl)}">📋 Membres (TDC)</a>`;
-      const flashClass = Date.now() < cardFlashUntil ? "fmz-import-flash" : "";
 
-      cardHtml = `
-        <div id="fmz-gb-card" class="${flashClass}">
-          <div class="fmz-gb-head">
-            <b>🐜 Dôme · ${esc(devUser)}</b>
-            <div class="fmz-gb-head-actions">
-              <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
-              ${accBtnHtml}
-              <button id="fmz-gb-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
-            </div>
+      innerCardHtml = `
+        <div class="fmz-gb-head">
+          <b>🐜 Dôme · ${esc(devUser)}</b>
+          <div class="fmz-gb-head-actions">
+            <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
+            ${accBtnHtml}
+            <button id="fmz-gb-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
           </div>
-
-          <div class="fmz-gb-status-bar">
-            ${renderSyncStatusHtml()}
-            ${membersLink}
-          </div>
-
-          ${accountHtml}
-
-          ${renderSectionBlock(
-            "hunts",
-            "⚔️ Chasses en cours (tous)",
-            allHunts.length,
-            huntsHtml,
-            "hunt",
-            !!collapsedMap.hunts
-          )}
-
-          ${renderSectionBlock(
-            "attacks",
-            "🛡️ Attaques en cours sur moi",
-            incomingAttacks.length,
-            attacksHtml,
-            `danger ${hasImminentAttack ? "urgent" : ""}`,
-            !!collapsedMap.attacks
-          )}
-
-          ${renderSectionBlock(
-            "my_attacks",
-            "⚔️ Mes attaques",
-            outgoingAttacks.length,
-            myOutgoingHtml,
-            "out",
-            !!collapsedMap.my_attacks
-          )}
-
-          ${renderSectionBlock(
-            "convoy_in",
-            "📥 Convois qui arrivent sur moi",
-            convoys.incoming.length,
-            incomingConvoysHtml,
-            "in",
-            !!collapsedMap.convoy_in
-          )}
-
-          ${renderSectionBlock(
-            "convoy_out",
-            "📤 Convois que j'ai lancés",
-            convoys.outgoing.length,
-            outgoingConvoysHtml,
-            "out",
-            !!collapsedMap.convoy_out
-          )}
-
-          ${renderSectionBlock(
-            "hunt_hist",
-            "📜 Chasses terminées",
-            finishedHunts.length,
-            finishedHuntsHtml,
-            "",
-            collapsedMap.hunt_hist !== undefined ? !!collapsedMap.hunt_hist : true
-          )}
         </div>
+
+        <div class="fmz-gb-status-bar">
+          ${renderSyncStatusHtml()}
+          ${membersLink}
+        </div>
+
+        ${accountHtml}
+
+        ${renderSectionBlock(
+          "hunts",
+          "⚔️ Chasses en cours (tous)",
+          allHunts.length,
+          huntsHtml,
+          "hunt",
+          !!collapsedMap.hunts
+        )}
+
+        ${renderSectionBlock(
+          "attacks",
+          "🛡️ Attaques en cours sur moi",
+          incomingAttacks.length,
+          attacksHtml,
+          `danger ${incomingAttacks.some((a) => (Number(a.arrivalAt || 0) - now) <= 30 * 60 * 1000) ? "urgent" : ""}`,
+          !!collapsedMap.attacks
+        )}
+
+        ${renderSectionBlock(
+          "my_attacks",
+          "⚔️ Mes attaques",
+          outgoingAttacks.length,
+          myOutgoingHtml,
+          "out",
+          !!collapsedMap.my_attacks
+        )}
+
+        ${renderSectionBlock(
+          "convoy_in",
+          "📥 Convois qui arrivent sur moi",
+          convoys.incoming.length,
+          incomingConvoysHtml,
+          "in",
+          !!collapsedMap.convoy_in
+        )}
+
+        ${renderSectionBlock(
+          "convoy_out",
+          "📤 Convois que j'ai lancés",
+          convoys.outgoing.length,
+          outgoingConvoysHtml,
+          "out",
+          !!collapsedMap.convoy_out
+        )}
+
+        ${renderSectionBlock(
+          "hunt_hist",
+          "📜 Chasses terminées",
+          finishedHunts.length,
+          finishedHuntsHtml,
+          "",
+          collapsedMap.hunt_hist !== undefined ? !!collapsedMap.hunt_hist : true
+        )}
       `;
     }
 
-    root.innerHTML = `
-      ${cardHtml}
+    const dockHtml = `
       <div class="fmz-gb-dock">
         <button id="fmz-gb-players-fab" class="fmz-gb-fab players ${isPlayersOpen ? "active" : ""}" type="button" title="Bâtiments et Laboratoire">
           <span>🏗️ Bâtiment</span>
         </button>
-        <button id="fmz-gb-alliance-fab" class="fmz-gb-fab alliance ${isAllianceOpen ? "active" : ""} ${allAllianceAttacks.length > 0 ? "alert" : ""} ${hasAllianceImminent ? "radar" : ""}" type="button" title="Toutes les attaques de l'alliance">
+        <button id="fmz-gb-alliance-fab" class="fmz-gb-fab alliance ${isAllianceOpen ? "active" : ""} ${allAllianceAttacks.length > 0 ? "alert" : ""}" type="button" title="Toutes les attaques de l'alliance">
           <span>🛡️ Alliance</span>
-          <span class="fmz-gb-pill ${alliancePop ? "pop" : ""}">${allAllianceAttacks.length}</span>
+          <span class="fmz-gb-pill">${allAllianceAttacks.length}</span>
         </button>
         <button id="fmz-gb-convoy-fab" class="fmz-gb-fab convoy ${isConvoyOpen ? "active" : ""}" type="button" title="Demandes et convois">
           <span>🚚 Convois</span>
-          <span class="fmz-gb-pill ${convoyPop ? "pop" : ""}">${openRequestsCount}</span>
+          <span class="fmz-gb-pill">${openRequestsCount}</span>
         </button>
-        <button id="fmz-gb-fab" class="fmz-gb-fab ${incomingAttacks.length > 0 ? "alert" : ""} ${hasImminentAttack ? "radar" : ""}" type="button" title="Résumé Dôme de la Paix">
+        <button id="fmz-gb-fab" class="fmz-gb-fab ${incomingAttacks.length > 0 ? "alert" : ""}" type="button" title="Résumé Dôme de la Paix">
           <span>Dôme</span>
-          <span class="fmz-gb-pill ${domePop ? "pop" : ""}">${domeBadge}</span>
+          <span class="fmz-gb-pill">${esc(domeBadge)}</span>
         </button>
       </div>
     `;
+
+    let dockEl = root.querySelector(".fmz-gb-dock");
+    if (!dockEl) {
+      root.insertAdjacentHTML("afterbegin", dockHtml);
+      dockEl = root.querySelector(".fmz-gb-dock");
+    } else {
+      dockEl.outerHTML = dockHtml;
+      dockEl = root.querySelector(".fmz-gb-dock");
+    }
+
+    let cardEl = root.querySelector("#fmz-gb-card");
+    if (!innerCardHtml) {
+      if (cardEl) cardEl.remove();
+      Array.from(root.children).forEach((ch) => {
+        if (ch !== dockEl) ch.remove();
+      });
+    } else if (!cardEl) {
+      const card = document.createElement("div");
+      card.id = "fmz-gb-card";
+      card.className = `fmz-gb-card fmz-hud-enter ${cardExtraClass}`.trim();
+      card.innerHTML = innerCardHtml;
+      root.insertBefore(card, dockEl);
+      cardEl = card;
+    } else {
+      const savedScrollTop = cardEl.scrollTop;
+      cardEl.className = `fmz-gb-card ${cardExtraClass}`.trim();
+      cardEl.innerHTML = innerCardHtml;
+      cardEl.scrollTop = savedScrollTop;
+    }
+
     lastRootSig = rootSig;
 
-    root.querySelectorAll(".fmz-gb-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        btn.classList.remove("clicked");
-        void btn.offsetWidth;
-        btn.classList.add("clicked");
-      });
-    });
-
-    root.querySelector("#fmz-gb-players-fab").onclick = () => {
-      const next = !isPlayersBubbleOpen();
-      setPlayersBubbleOpen(next);
-      if (next) {
-        selectedPlayerKey = "";
-        selectedPlayerTab = "overview";
-        setGlobalBubbleOpen(false);
-        setConvoyBubbleOpen(false);
-        setAllianceBubbleOpen(false);
-        setStatsBubbleOpen(false);
-      }
-      renderGlobalBubble(true);
-    };
-
-    root.querySelectorAll("[data-bh-tab]").forEach((btn) => {
-      btn.onclick = () => {
-        buildingHubTab = btn.getAttribute("data-bh-tab") === "lab" ? "lab" : "buildings";
-        renderGlobalBubble(true);
-      };
-    });
-
-    root.querySelectorAll("[data-dashboard-player]").forEach((btn) => {
-      btn.onclick = () => {
-        selectedPlayerKey = btn.getAttribute("data-dashboard-player") || "";
-        selectedPlayerTab = "overview";
-        setStatsBubbleOpen(false);
-        setPlayersBubbleOpen(true);
-        setGlobalBubbleOpen(false);
-        setConvoyBubbleOpen(false);
-        setAllianceBubbleOpen(false);
-        renderGlobalBubble(true);
-      };
-    });
-
-    root.querySelectorAll("[data-pl-tab]").forEach((btn) => {
-      btn.onclick = () => {
-        selectedPlayerTab = btn.getAttribute("data-pl-tab") || "overview";
-        renderGlobalBubble(true);
-      };
-    });
-
-    const plCloseBtn = root.querySelector("#fmz-gb-pl-close");
-    if (plCloseBtn) {
-      plCloseBtn.onclick = () => {
-        selectedPlayerKey = "";
-        selectedPlayerTab = "overview";
-        setPlayersBubbleOpen(false);
-        setStatsBubbleOpen(true);
+    const fabBtn = root.querySelector("#fmz-gb-fab");
+    if (fabBtn) {
+      fabBtn.onclick = () => {
+        const next = !isGlobalBubbleOpen();
+        setGlobalBubbleOpen(next);
+        if (next) {
+          setConvoyBubbleOpen(false);
+          setAllianceBubbleOpen(false);
+          setStatsBubbleOpen(false);
+          setPlayersBubbleOpen(false);
+        }
         renderGlobalBubble(true);
       };
     }
 
-    const plListCloseBtn = root.querySelector("#fmz-gb-pl-list-close");
-    if (plListCloseBtn) {
-      plListCloseBtn.onclick = () => {
-        setPlayersBubbleOpen(false);
+    const convoyFab = root.querySelector("#fmz-gb-convoy-fab");
+    if (convoyFab) {
+      convoyFab.onclick = () => {
+        const next = !isConvoyBubbleOpen();
+        setConvoyBubbleOpen(next);
+        if (next) {
+          setGlobalBubbleOpen(false);
+          setAllianceBubbleOpen(false);
+          setStatsBubbleOpen(false);
+          setPlayersBubbleOpen(false);
+        }
         renderGlobalBubble(true);
       };
     }
 
-    const stCloseBtn = root.querySelector("#fmz-gb-st-close");
-    if (stCloseBtn) {
-      stCloseBtn.onclick = () => {
-        setStatsBubbleOpen(false);
+    const allianceFab = root.querySelector("#fmz-gb-alliance-fab");
+    if (allianceFab) {
+      allianceFab.onclick = () => {
+        const next = !isAllianceBubbleOpen();
+        setAllianceBubbleOpen(next);
+        if (next) {
+          setGlobalBubbleOpen(false);
+          setConvoyBubbleOpen(false);
+          setStatsBubbleOpen(false);
+          setPlayersBubbleOpen(false);
+        }
         renderGlobalBubble(true);
       };
     }
 
-    root.querySelector("#fmz-gb-alliance-fab").onclick = () => {
-      const next = !isAllianceBubbleOpen();
-      setAllianceBubbleOpen(next);
-      if (next) {
-        setGlobalBubbleOpen(false);
-        setConvoyBubbleOpen(false);
-        setPlayersBubbleOpen(false);
-        setStatsBubbleOpen(false);
-      }
-      renderGlobalBubble(true);
-    };
-
-    const alCloseBtn = root.querySelector("#fmz-gb-al-close");
-    if (alCloseBtn) {
-      alCloseBtn.onclick = () => {
-        setAllianceBubbleOpen(false);
+    const playersFab = root.querySelector("#fmz-gb-players-fab");
+    if (playersFab) {
+      playersFab.onclick = () => {
+        const next = !isPlayersBubbleOpen();
+        if (next) {
+          selectedPlayerKey = "";
+          selectedPlayerTab = "overview";
+          buildingHubTab = "buildings";
+        }
+        setPlayersBubbleOpen(next);
+        if (next) {
+          setGlobalBubbleOpen(false);
+          setConvoyBubbleOpen(false);
+          setAllianceBubbleOpen(false);
+          setStatsBubbleOpen(false);
+        }
         renderGlobalBubble(true);
       };
     }
-
-    root.querySelectorAll("[data-al-filter]").forEach((btn) => {
-      btn.onclick = () => {
-        allianceAttackFilter = btn.getAttribute("data-al-filter") || "all";
-        renderGlobalBubble(true);
-      };
-    });
-
-    root.querySelectorAll("[data-al-sort]").forEach((btn) => {
-      btn.onclick = () => {
-        allianceAttackSort = btn.getAttribute("data-al-sort") || "time";
-        renderGlobalBubble(true);
-      };
-    });
-
-    root.querySelector("#fmz-gb-fab").onclick = () => {
-      const next = !isGlobalBubbleOpen();
-      setGlobalBubbleOpen(next);
-      if (next) {
-        setConvoyBubbleOpen(false);
-        setAllianceBubbleOpen(false);
-        setPlayersBubbleOpen(false);
-        setStatsBubbleOpen(false);
-      }
-      renderGlobalBubble(true);
-    };
-
-    root.querySelector("#fmz-gb-convoy-fab").onclick = () => {
-      const next = !isConvoyBubbleOpen();
-      setConvoyBubbleOpen(next);
-      if (next) {
-        setGlobalBubbleOpen(false);
-        setAllianceBubbleOpen(false);
-        setPlayersBubbleOpen(false);
-        setStatsBubbleOpen(false);
-      }
-      renderGlobalBubble(true);
-    };
 
     const closeBtn = root.querySelector("#fmz-gb-close");
     if (closeBtn) {
@@ -5587,12 +5425,80 @@
       };
     }
 
+    const alCloseBtn = root.querySelector("#fmz-gb-al-close");
+    if (alCloseBtn) {
+      alCloseBtn.onclick = () => {
+        setAllianceBubbleOpen(false);
+        renderGlobalBubble(true);
+      };
+    }
+
+    const stCloseBtn = root.querySelector("#fmz-gb-st-close");
+    if (stCloseBtn) {
+      stCloseBtn.onclick = () => {
+        setStatsBubbleOpen(false);
+        renderGlobalBubble(true);
+      };
+    }
+
+    const plListCloseBtn = root.querySelector("#fmz-gb-pl-list-close");
+    if (plListCloseBtn) {
+      plListCloseBtn.onclick = () => {
+        selectedPlayerKey = "";
+        setPlayersBubbleOpen(false);
+        renderGlobalBubble(true);
+      };
+    }
+
+    const plCloseBtn = root.querySelector("#fmz-gb-pl-close");
+    if (plCloseBtn) {
+      plCloseBtn.onclick = () => {
+        selectedPlayerKey = "";
+        setPlayersBubbleOpen(false);
+        renderGlobalBubble(true);
+      };
+    }
+
+    root.querySelectorAll("[data-bh-tab]").forEach((btn) => {
+      btn.onclick = () => {
+        buildingHubTab = btn.dataset.bhTab || "buildings";
+        renderGlobalBubble(true);
+      };
+    });
+
+    root.querySelectorAll("[data-pl-tab]").forEach((btn) => {
+      btn.onclick = () => {
+        selectedPlayerTab = btn.dataset.plTab || "overview";
+        renderGlobalBubble(true);
+      };
+    });
+
+    root.querySelectorAll("[data-dashboard-player]").forEach((btn) => {
+      btn.onclick = () => {
+        selectedPlayerKey = btn.dataset.dashboardPlayer || "";
+        selectedPlayerTab = "overview";
+        setStatsBubbleOpen(false);
+        setGlobalBubbleOpen(false);
+        setConvoyBubbleOpen(false);
+        setAllianceBubbleOpen(false);
+        setPlayersBubbleOpen(true);
+        renderGlobalBubble(true);
+      };
+    });
+
+    root.querySelectorAll("[data-al-filter]").forEach((btn) => {
+      btn.onclick = () => {
+        allianceAttackFilter = btn.dataset.alFilter || "all";
+        renderGlobalBubble(true);
+      };
+    });
+
     const refreshBtn = root.querySelector("#fmz-gb-refresh");
     if (refreshBtn) {
       refreshBtn.onclick = async () => {
-        renderGlobalBubble(true);
+        runPageScans(true);
         await pullFromWorker(true);
-        await checkScriptUpdate(true);
+        checkScriptUpdate(true);
         renderGlobalBubble(true);
       };
     }
@@ -5600,44 +5506,44 @@
     const accBtn = root.querySelector("#fmz-gb-acc");
     if (accBtn) {
       accBtn.onclick = () => {
+        if (isSessionLocked()) return;
         accountDrawerOpen = !accountDrawerOpen;
         renderGlobalBubble(true);
       };
     }
 
-    const savePseudoBtn = root.querySelector("#fmz-gb-pseudo-save");
-    if (savePseudoBtn) {
-      savePseudoBtn.onclick = async () => {
-        const inp = root.querySelector("#fmz-gb-pseudo-input");
-        if (inp && inp.value.trim()) {
-          setDevUser(inp.value.trim());
-          accountDrawerOpen = false;
-          renderGlobalBubble(true);
-          await pullFromWorker(true);
-          renderGlobalBubble(true);
-        }
+    const saveBtn = root.querySelector("#fmz-gb-pseudo-save");
+    const pseudoInp = root.querySelector("#fmz-gb-pseudo-input");
+    if (saveBtn && pseudoInp) {
+      saveBtn.onclick = () => {
+        if (isSessionLocked()) return;
+        setDevUser(pseudoInp.value);
+        accountDrawerOpen = false;
+        renderGlobalBubble(true);
+        pullFromWorker(true).then(() => renderGlobalBubble(true));
       };
     }
 
     const logoutBtn = root.querySelector("#fmz-gb-logout-btn");
     if (logoutBtn) {
       logoutBtn.onclick = () => {
-        const inp = root.querySelector("#fmz-gb-pseudo-input");
-        const nextName = inp && inp.value.trim() ? inp.value.trim() : "";
-        resetAccountSession(nextName);
+        if (isSessionLocked()) return;
+        resetAccountSession();
+        accountDrawerOpen = false;
         renderGlobalBubble(true);
       };
     }
 
     root.querySelectorAll("[data-toggle-sec]").forEach((hdr) => {
       hdr.onclick = () => {
-        const key = hdr.getAttribute("data-toggle-sec");
-        if (!key) return;
-        const isNowCollapsed = toggleSectionCollapsed(key);
-        const secEl = hdr.closest(".fmz-gb-sec");
-        if (secEl) {
-          secEl.classList.toggle("collapsed", isNowCollapsed);
-        }
+        const secKey = hdr.dataset.toggleSec;
+        if (!secKey) return;
+        const nowCollapsed = toggleSectionCollapsed(secKey);
+        const secBox = hdr.closest(".fmz-gb-sec");
+        const arrow = hdr.querySelector(".fmz-gb-sec-arrow");
+        if (secBox) secBox.classList.toggle("collapsed", nowCollapsed);
+        if (arrow) arrow.textContent = nowCollapsed ? "▸" : "▾";
+        lastRootSig = "";
       };
     });
 
@@ -5646,47 +5552,23 @@
     }
   }
 
-  function tickGlobalBubbleCountdowns() {
+  function tickCountdownBadges() {
     const now = Date.now();
-    const els = document.querySelectorAll("#fmz-gb-root [data-cd]");
-    if (!els.length) return;
-
-    let anyExpired = false;
-    els.forEach((el) => {
-      const targetTs = Number(el.getAttribute("data-cd") || 0);
-      const diffMs = targetTs - now;
-      if (diffMs <= 0) {
-        anyExpired = true;
-        el.textContent = "0h 0m 0s";
-      } else {
-        const sec = Math.ceil(diffMs / 1000);
-        el.textContent = formatDuration(sec);
-        el.classList.toggle("critical", sec <= 15 * 60);
-        el.classList.toggle("warn", sec > 15 * 60 && sec <= 30 * 60);
-      }
+    document.querySelectorAll("[data-cd]").forEach((el) => {
+      const target = Number(el.dataset.cd || 0);
+      if (!target) return;
+      const leftSec = Math.max(0, Math.ceil((target - now) / 1000));
+      el.textContent = formatDuration(leftSec);
+      el.classList.toggle("critical", leftSec > 0 && leftSec <= 15 * 60);
+      el.classList.toggle("warn", leftSec > 0 && leftSec <= 30 * 60);
     });
-
-    if (anyExpired) {
-      checkFinishedConvoysCelebration(now);
-      if (IS_HUNT_PAGE) reconcileHunts();
-      if (IS_ATTACK_PAGE) reconcileArmeeAttacks();
-      if (IS_COMMERCE) reconcileCommerceConvoys();
-      renderGlobalBubble(true);
+    if (IS_ACQUERIR_TERRAIN) {
+      updateAcquerirTerrainPreview();
     }
   }
 
-  let rescanTimer = null;
-
   function runPageScans(forceScan = false) {
-    ensureContainersAttached();
     removeLegacyRessourcesPanel();
-    scrapeAllianceMembersTdc(forceScan);
-    if (IS_CONSTRUCTION) {
-      scrapeConstructionPage(forceScan);
-    }
-    if (IS_LABORATOIRE) {
-      scrapeLaboratoirePage(forceScan);
-    }
     if (IS_HUNT_PAGE) {
       reconcileHunts();
     }
@@ -5703,73 +5585,63 @@
       consumePendingCommerceFillIfNeeded();
       reconcileCommerceConvoys();
     }
-    renderGlobalBubble(forceScan);
-  }
-
-  function scheduleDomRescan() {
-    if (rescanTimer) clearTimeout(rescanTimer);
-    rescanTimer = setTimeout(() => {
-      runPageScans(false);
-    }, 350);
+    if (IS_CONSTRUCTION) {
+      scrapeConstructionPage(forceScan);
+    }
+    if (IS_LABORATOIRE) {
+      scrapeLaboratoirePage(forceScan);
+    }
+    scrapeAllianceMembersTdc(forceScan);
+    renderGlobalBubble();
   }
 
   function init() {
     cleanAllianceTdcMap();
     ensureContainersAttached();
-    removeLegacyRessourcesPanel();
     runPageScans(true);
+    setInterval(tickCountdownBadges, 1000);
 
-    setTimeout(() => runPageScans(true), 600);
-    setTimeout(() => runPageScans(true), 1600);
-
-    setInterval(tickGlobalBubbleCountdowns, 1000);
-    setInterval(() => {
-      checkFinishedConvoysCelebration(Date.now());
-      if (isMembersPageView()) scrapeAllianceMembersTdc(false);
-      if (IS_CONSTRUCTION) scrapeConstructionPage(false);
-      if (IS_LABORATOIRE) scrapeLaboratoirePage(false);
-      if (IS_HUNT_PAGE) reconcileHunts();
-      if (IS_ATTACK_PAGE) reconcileArmeeAttacks();
-      if (IS_COMMERCE) reconcileCommerceConvoys();
-      renderGlobalBubble(false);
-    }, 15000);
+    let rescanTimer = null;
+    const scheduleDomRescan = () => {
+      if (rescanTimer) clearTimeout(rescanTimer);
+      rescanTimer = setTimeout(() => {
+        runPageScans(false);
+      }, 350);
+    };
 
     if (document.body) {
       const observer = new MutationObserver((mutations) => {
-        const isExternalChange = mutations.some((m) => {
-          const target = m.target;
-          return !(target && target.closest && (target.closest("#fmz-gb-root") || target.closest("#fmz-gb-left-dock") || target.closest("#fmz-armee-badge-wrap") || target.closest("#fmz-celebration-layer")));
-        });
-        if (isExternalChange) {
+        for (const m of mutations) {
+          const targetEl = m.target && m.target.nodeType === 1 ? m.target : m.target && m.target.parentElement;
+          if (
+            targetEl &&
+            targetEl.closest &&
+            targetEl.closest("#fmz-gb-root, #fmz-gb-left-dock, #fmz-armee-badge-wrap, #fmz-celebration-layer, #fmz-alliance-attack-limit")
+          ) {
+            continue;
+          }
           scheduleDomRescan();
+          break;
         }
       });
       observer.observe(document.body, { childList: true, subtree: true });
     }
 
     setTimeout(() => {
+      pullFromWorker(true).then(() => renderGlobalBubble(true));
       checkScriptUpdate(false);
-    }, 2500);
+    }, 800);
+
+    setInterval(() => {
+      checkFinishedConvoysCelebration(Date.now());
+      pullFromWorker(false).then((updated) => {
+        if (updated) renderGlobalBubble(true);
+      });
+    }, 15000);
+
     setInterval(() => {
       checkScriptUpdate(false);
     }, 15 * 60 * 1000);
-
-    pullFromWorker(true).then((changed) => {
-      if (changed) renderGlobalBubble(true);
-    });
-    setInterval(async () => {
-      if (document.hidden) return;
-      const changed = await pullFromWorker(false);
-      if (changed) renderGlobalBubble(true);
-    }, 60000);
-
-    document.addEventListener("visibilitychange", async () => {
-      if (!document.hidden) {
-        runPageScans(true);
-        const changed = await pullFromWorker(false);
-        if (changed) renderGlobalBubble(true);
-      }
-    });
   }
 
   if (document.readyState === "loading") {
