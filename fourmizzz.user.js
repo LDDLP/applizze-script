@@ -4194,9 +4194,10 @@
     const legendRow = (cls, text) =>
       `<div class="fmz-gb-row" style="display:flex;gap:10px;align-items:center"><span class="fmz-gb-safe-dot ${cls}" style="flex:none"></span><span>${text}</span></div>`;
     const legendHtml =
-      legendRow("ok", "<b>Bulle verte</b> : tu peux l'attaquer. Il est dans la plage 50–300 % de ton TDC, maintenant et à ton arrivée.") +
-      legendRow("no", "<b>Bulle rouge</b> : hors de portée maintenant, ou risque d'échec à ton arrivée (TDC trop petit ou trop grand).") +
-      legendRow("na", "<b>Bulle grise</b> : ton compte, ou vérification impossible (TDC, VA ou coordonnées manquants).");
+      legendRow("ok", "<b>Bulle verte</b> : tu peux l'attaquer sans risque. Son TDC est entre 50 % et 300 % du tien <b>maintenant</b> ET il le sera encore <b>à l'heure d'arrivée</b> de ton attaque (trajet calculé avec ta VA et les coordonnées, en tenant compte des attaques et chasses déjà en cours dans l'alliance).") +
+      legendRow("no", "<b>Bulle rouge</b> : à éviter. Soit il est déjà hors plage maintenant (moins de 50 % ou plus de 300 % de ton TDC), soit il sera hors plage à ton arrivée (chasse, vol ou attaque qui change son TDC ou le tien).") +
+      legendRow("na", "<b>Bulle grise</b> : impossible de conclure, ou ton propre compte. Il manque ton TDC, le sien, ta VA (ouvre le Laboratoire) ou des coordonnées. Si la cible est déjà hors plage maintenant, la bulle est rouge même sans VA.") +
+      `<div class="fmz-gb-row" style="font-size:11px;color:#94a3b8">⚔️ n = mouvements en cours (attaques + chasses) · 🚚 n = livraisons de convoi en cours. Les calculs reposent sur les derniers TDC importés : rouvre la page Membres pour les actualiser.</div>`;
 
     return `
       <div class="fmz-gb-head">
