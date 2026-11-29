@@ -2,7 +2,68 @@
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
 // @version      0.6.29-worker
-// @updateURL        workerPass: "fmz_local_worker_pass_v1",
+// @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
+// @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
+// @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
+// @match        *://s5.fourmizzz.fr/*
+// @run-at       document-end
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @connect      applizze-worker.devreuxbenoit571.workers.dev
+// @connect      raw.githubusercontent.com
+// ==/UserScript==
+
+(function () {
+  "use strict";
+
+  if (typeof window === "undefined" || !window.location) return;
+
+  const HOST = window.location.hostname.toLowerCase();
+  if (HOST !== "s5.fourmizzz.fr") return;
+
+  const SCRIPT_VERSION = "0.6.29-worker";
+
+  const PATH = window.location.pathname.toLowerCase();
+  const HREF = window.location.href.toLowerCase();
+  const SEARCH = window.location.search.toLowerCase();
+  const IS_RESSOURCES = PATH.includes("ressources.php");
+  const IS_ACQUERIR_TERRAIN = PATH.includes("acquerirterrain.php");
+  const IS_HUNT_PAGE = IS_RESSOURCES || IS_ACQUERIR_TERRAIN;
+  const IS_ARMEE = PATH.includes("armee.php");
+  const IS_ENNEMIE = PATH.includes("ennemie.php");
+  const IS_ATTACK_PAGE = IS_ARMEE || IS_ENNEMIE;
+  const IS_COMMERCE = PATH.includes("commerce.php");
+  const IS_CONSTRUCTION = PATH.includes("construction.php");
+  const IS_LABORATOIRE = PATH.includes("laboratoire.php");
+  const IS_REINE = PATH.includes("reine.php");
+
+  const OWN_ALLIANCE_TAG = "LDDLP";
+
+  const SHORTCUT_LINKS = {
+    discordUrl: "https://discord.com/app",
+    siteUrl: "https://applizzz.pages.dev/",
+    membersUrl: "https://s5.fourmizzz.fr/alliance.php?Membres",
+    scriptUpdateUrl: "https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js"
+  };
+
+  const STORAGE_KEYS = {
+    hunts: "fmz_local_hunts_v1",
+    huntHistory: "fmz_local_hunt_history_v1",
+    allianceHistory: "fmz_alliance_history_v1",
+    huntBenchmarks: "fmz_local_hunt_benchmarks_v1",
+    attacks: "fmz_local_attacks_v1",
+    movements: "fmz_local_movements_v1",
+    convoyRequests: "fmz_local_convoy_requests_v1",
+    convoyLog: "fmz_local_convoy_log_v1",
+    pendingCommerceFill: "fmz_pending_commerce_fill_v1",
+    pendingConvoyMatch: "fmz_pending_convoy_match_v1",
+    devUser: "fmz_local_dev_user_v1",
+    allianceTdc: "fmz_alliance_tdc_v1",
+    allianceStats: "fmz_alliance_stats_v1",
+    playerProfiles: "fmz_player_profiles_v1",
+    authToken: "fmz_local_auth_token_v1",
+    workerPass: "fmz_local_worker_pass_v1",
     bubbleOpen: "fmz_global_bubble_open_v1",
     convoyBubbleOpen: "fmz_convoy_bubble_open_v1",
     allianceBubbleOpen: "fmz_alliance_bubble_open_v1",
@@ -44,7 +105,73 @@
 
   const lastSentSig = {};
   const lastSentAt = {};
-  const   let allianceAttackFilter = "all";
+  const SENT_SIG_KEY = "fmz_sent_sig_v2";
+  const SENT_SIG_TTL_MS = 2 * 3600 * 1000;
+
+  // Les signatures survivent au rechargement de page (2 h max) : on ne renvoie pas au Worker
+  // des données identiques à chaque changement de page.
+  function loadSentSigs() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(SENT_SIG_KEY) || "{}") || {};
+      const now = Date.now();
+      Object.keys(raw).forEach((k) => {
+        const e = raw[k];
+        if (e && typeof e.s === "string" && now - Number(e.at) < SENT_SIG_TTL_MS) {
+          lastSentSig[k] = e.s;
+          lastSentAt[k] = Number(e.at);
+        }
+      });
+    } catch (e) {}
+  }
+
+  function saveSentSigs() {
+    try {
+      const out = {};
+      const now = Date.now();
+      Object.keys(lastSentSig).forEach((k) => {
+        if (now - (lastSentAt[k] || 0) < SENT_SIG_TTL_MS) out[k] = { s: lastSentSig[k], at: lastSentAt[k] };
+      });
+      localStorage.setItem(SENT_SIG_KEY, JSON.stringify(out));
+    } catch (e) {}
+  }
+
+  function clearSentSigs() {
+    Object.keys(lastSentSig).forEach((k) => delete lastSentSig[k]);
+    Object.keys(lastSentAt).forEach((k) => delete lastSentAt[k]);
+    try {
+      localStorage.removeItem(SENT_SIG_KEY);
+    } catch (e) {}
+  }
+
+  // Signature d'un envoi : on ignore les horodatages volatils (le Worker les ignore aussi pour décider d'écrire).
+  function payloadSig(payload) {
+    const kind = payload && payload.kind;
+    if (kind === "players" || kind === "stats") {
+      return JSON.stringify(payload, (k, v) => (k === "updatedAt" ? undefined : v));
+    }
+    return JSON.stringify(payload);
+  }
+
+  loadSentSigs();
+  let nextRetryAt = 0;
+  const RETRY_DELAY_MS = 60 * 1000;
+  let lastSyncUpdatedAt = 0;
+  const PULL_STATE_KEY = "fmz_last_pull_v1";
+  function loadPullState() {
+    try {
+      const v = JSON.parse(localStorage.getItem(PULL_STATE_KEY) || "null");
+      if (v && Number(v.at) > 0) return { at: Number(v.at), updatedAt: Number(v.updatedAt) || 0 };
+    } catch (e) {}
+    return { at: 0, updatedAt: 0 };
+  }
+  function savePullState() {
+    try { localStorage.setItem(PULL_STATE_KEY, JSON.stringify({ at: Date.now(), updatedAt: lastSyncUpdatedAt })); } catch (e) {}
+  }
+  function clearPullState() {
+    try { localStorage.removeItem(PULL_STATE_KEY); } catch (e) {}
+  }
+  let syncStatus = { state: "idle", label: "Prêt", at: 0 };
+  let allianceAttackFilter = "all";
   let allianceAttackSort = "time";
   let selectedPlayerKey = "";
   let selectedPlayerTab = "combats";
@@ -63,7 +190,39 @@
   let lastLaboSig = "";
   let lastReineSig = "";
 
-  const (localStorage.getItem(STORAGE_KEYS.allianceTdc) || "{}");
+  const prevPillCounts = { alliance: null, convoy: null, dome: null };
+  let cardFlashUntil = 0;
+
+  const DEFAULT_PLAYERS = [
+    { name: "Peps", x: 80, y: 52, va: 0 },
+    { name: "Blue59", x: 27, y: 41, va: 0 },
+    { name: "Legrotteuh", x: 30, y: 43, va: 0 },
+    { name: "Silas88", x: 2, y: 47, va: 0 },
+    { name: "GrenouilleQc101", x: 95, y: 40, va: 0 },
+    { name: "Hydci", x: 37, y: 41, va: 0 },
+    { name: "Scrimey", x: 0, y: 54, va: 0 },
+    { name: "Roiscorpion", x: 93, y: 39, va: 0 },
+    { name: "Mick", x: 2, y: 77, va: 0 },
+    { name: "Belphegor", x: 48, y: 56, va: 0 },
+    { name: "Eldindon", x: 98, y: 48, va: 0 },
+    { name: "Disco", x: 17, y: 80, va: 0 },
+    { name: "Halfou", x: 15, y: 79, va: 0 },
+    { name: "spartiate61", x: 95, y: 45, va: 0 },
+    { name: "DEADKAT", x: 35, y: 81, va: 0 },
+    { name: "Nyfarix", x: 77, y: 84, va: 0 },
+    { name: "Atiraya", x: 68, y: 82, va: 0 },
+    { name: "Ange", x: 25, y: 79, va: 0 },
+    { name: "Hantiz", x: 84, y: 78, va: 0 },
+    { name: "Arktik22", x: 68, y: 1, va: 0 },
+    { name: "gireg", x: 90, y: 40, va: 0 }
+  ];
+
+  const LDDLP_KEYS = new Set(DEFAULT_PLAYERS.map((p) => normalizePseudo(p.name)));
+
+  function getKnownAllianceKeys() {
+    const keys = new Set(LDDLP_KEYS);
+    try {
+      const tdcRaw = JSON.parse(localStorage.getItem(STORAGE_KEYS.allianceTdc) || "{}");
       if (tdcRaw && typeof tdcRaw === "object") {
         for (const [k, v] of Object.entries(tdcRaw)) {
           if (!k || k.startsWith("_")) continue;
@@ -2048,7 +2207,82 @@
     }
     resetAccountSession();
     authUi.mode = "login";
-    
+    authUi.error = "";
+    authUi.info = "Tu es déconnecté.";
+    authUi.pseudo = hasStoredDevUser() ? getDevUser() : "";
+    renderAuthPanel();
+    renderGlobalBubble(true);
+  }
+
+  function handleAuthPanelClick(e) {
+    const t = e.target;
+    if (!t || !t.closest) return;
+    if (t.id === "fmz-gb-auth") { closeAuthPanel(true); return; }
+    if (t.closest("#fmz-au-close")) { closeAuthPanel(true); return; }
+    if (t.closest("#fmz-au-tab-login")) { authCaptureInputs(); authUi.mode = "login"; authUi.error = ""; renderAuthPanel(); return; }
+    if (t.closest("#fmz-au-tab-register")) { authCaptureInputs(); authUi.mode = "register"; authUi.error = ""; renderAuthPanel(); return; }
+    if (t.closest("#fmz-au-submit")) { authSubmit(); return; }
+    if (t.closest("#fmz-au-logout")) { authLogout(); return; }
+  }
+
+  function resetAccountSession(newPseudo = "") {
+    setStoredToken("");
+    setStoredPassword("");
+    promptedThisLoad = false;
+    clearSentSigs();
+    lastSyncUpdatedAt = 0; clearPullState();
+    nextRetryAt = 0;
+    if (newPseudo && String(newPseudo).trim()) {
+      try {
+        localStorage.setItem(STORAGE_KEYS.devUser, String(newPseudo).trim());
+      } catch (e) {}
+    }
+    setSyncState("idle", "Déconnecté");
+  }
+
+  function getStoredPassword() {
+    try {
+      const ls = localStorage.getItem(STORAGE_KEYS.workerPass);
+      if (ls && ls.trim()) return ls.trim();
+    } catch (e) {}
+    try {
+      if (typeof GM_getValue === "function") {
+        const gm = GM_getValue(STORAGE_KEYS.workerPass, "");
+        if (typeof gm === "string" && gm.trim()) {
+          try {
+            localStorage.setItem(STORAGE_KEYS.workerPass, gm.trim());
+          } catch (e) {}
+          return gm.trim();
+        }
+      }
+    } catch (e) {}
+    return "";
+  }
+
+  function setStoredPassword(pw) {
+    const clean = String(pw || "").trim();
+    try {
+      if (clean) localStorage.setItem(STORAGE_KEYS.workerPass, clean);
+      else localStorage.removeItem(STORAGE_KEYS.workerPass);
+    } catch (e) {}
+    try {
+      if (typeof GM_setValue === "function") {
+        GM_setValue(STORAGE_KEYS.workerPass, clean);
+      }
+    } catch (e) {}
+    return clean;
+  }
+
+  function getStoredToken() {
+    if (cachedWorkerToken) return cachedWorkerToken;
+    try {
+      const val = (localStorage.getItem(STORAGE_KEYS.authToken) || "").trim();
+      if (val) cachedWorkerToken = val;
+      return val;
+    } catch (e) {
+      return "";
+    }
+  }
 
   function setStoredToken(token) {
     const clean = String(token || "").trim();
@@ -2211,7 +2445,63 @@
 
   function parseLeadingFrNumber(raw) {
     if (typeof raw === "number") {
-      return Number        const name = m[2].trim();
+      return Number.isFinite(raw) ? raw : null;
+    }
+    const s = String(raw || "").trim();
+    if (!s) return null;
+    const m = s.match(/\d{1,3}(?:[\s\u00a0]\d{3})+|\d+/);
+    if (!m) return null;
+    return parseFrInt(m[0]);
+  }
+
+  function computeArrivalTimestamp(remSec, nowMs, existingArrivalTimes = []) {
+    const rawArrival = nowMs + remSec * 1000;
+    let bestExisting = 0;
+    let bestDiff = Infinity;
+    for (const t of existingArrivalTimes) {
+      const ts = Number(t || 0);
+      if (ts <= nowMs) continue;
+      const diff = Math.abs(ts - rawArrival);
+      if (diff <= 180000 && diff < bestDiff) {
+        bestDiff = diff;
+        bestExisting = ts;
+      }
+    }
+    return bestExisting || rawArrival;
+  }
+
+  function parseRemainingSeconds(text) {
+    const match = String(text || "").match(
+      /\b(?:dans|durera\s*:?|termine\s+dans\s*:?|termin[ée]\s+dans\s*:?)\s+(.+?)(?=\s+-\s*(?:Retour|Annuler)\b|\s+Termin[ée]\s+[àa]\b|\s+Arrivée\b|\s+Troupes\s+en\s+attaques?\b|$)/i
+    );
+    if (!match) return null;
+    const src = match[1];
+    let days = 0, hours = 0, minutes = 0, seconds = 0, found = false;
+    const re = /(\d+)\s*(jours?|j|heures?|h|minutes?|mins?|m|secondes?|secs?|s)\b/gi;
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      const val = Number(m[1]);
+      const unit = m[2].toLowerCase();
+      if (unit === "j" || unit.startsWith("jour")) days = val;
+      else if (unit === "h" || unit.startsWith("heure")) hours = val;
+      else if (unit === "m" || unit === "min" || unit === "mins" || unit.startsWith("minute")) minutes = val;
+      else seconds = val;
+      found = true;
+    }
+    if (!found) return null;
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds;
+  }
+
+  function parseTroopsList(line) {
+    const after = String(line || "").split(/troupes\s+en\s+(?:chasses?|attaques?)\s*:/i)[1] || "";
+    return after
+      .split(",")
+      .map((part) => {
+        const clean = part.trim().replace(/\.$/, "");
+        const m = clean.match(/^([\d\s\u00a0.,]+)\s+(.+)$/);
+        if (!m) return null;
+        const quantity = parseFrInt(m[1]);
+        const name = m[2].trim();
         if (quantity === null || quantity < 0 || !name) return null;
         return { quantity, name };
       })
@@ -2226,7 +2516,74 @@
   function readJsonArray(key) {
     try {
       const raw = localStorage.getItem(key);
-      const       })
+      const parsed = JSON.parse(raw || "[]");
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function writeJsonArray(key, arr) {
+    try {
+      localStorage.setItem(key, JSON.stringify(arr));
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function readCleanTimedArray(key, now = Date.now(), graceMs = 5000) {
+    const rawArr = readJsonArray(key);
+    const cleaned = rawArr.filter((item) => item && Number(item.arrivalAt || 0) > now - graceMs);
+    if (cleaned.length !== rawArr.length) {
+      writeJsonArray(key, cleaned);
+    }
+    return cleaned;
+  }
+
+  function httpJsonRequest(method, url, bodyObj, token = "") {
+    const headers = {
+      "Content-Type": "application/json"
+    };
+    if (token) {
+      headers["Authorization"] = `Bearer ${token}`;
+    }
+    const bodyStr = bodyObj !== undefined ? JSON.stringify(bodyObj) : undefined;
+
+    if (typeof GM_xmlhttpRequest === "function") {
+      return new Promise((resolve) => {
+        GM_xmlhttpRequest({
+          method,
+          url,
+          headers,
+          data: bodyStr,
+          onload: (res) => {
+            let data = {};
+            try {
+              data = JSON.parse(res.responseText || "{}");
+            } catch (e) {}
+            const ok = res.status >= 200 && res.status < 300;
+            resolve(
+              ok
+                ? { ok: true, status: res.status, data }
+                : { ok: false, status: res.status, error: data.error || `HTTP ${res.status}`, data }
+            );
+          },
+          onerror: () => resolve({ ok: false, mode: "network-error", error: "Serveur injoignable" }),
+          ontimeout: () => resolve({ ok: false, mode: "network-error", error: "Le serveur ne répond pas (délai dépassé)" }),
+          onabort: () => resolve({ ok: false, mode: "network-error", error: "Requête interrompue" }),
+          timeout: 20000
+        });
+      });
+    }
+
+    return fetch(url, { method, headers, body: bodyStr })
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        return res.ok
+          ? { ok: true, status: res.status, data }
+          : { ok: false, status: res.status, error: data.error || `HTTP ${res.status}`, data };
+      })
       .catch((err) => ({ ok: false, mode: "network-error", error: err && err.message ? err.message : String(err) }));
   }
 
@@ -2234,7 +2591,85 @@
   // La première connexion et l'inscription passent par le panneau « 🔐 » (plus de window.prompt).
   async function loginToWorker(baseUrl) {
     const authCfg = (WORKER_CONFIG && WORKER_CONFIG.auth) || {};
-    const mode     const kind = (payload && payload.kind) || "state";
+    const mode = String(authCfg.mode || "member").toLowerCase();
+    const pseudo = String(authCfg.pseudo || (hasStoredDevUser() ? getDevUser() : "")).trim();
+    const configPassword = String(authCfg.password || "").trim();
+    const password = configPassword || getStoredPassword();
+
+    if (!pseudo || !password) {
+      return { ok: false, error: "Connexion requise", needsLogin: true };
+    }
+
+    const loginBody = mode === "admin"
+      ? { mode: "admin", pseudo: pseudo || "Administrateur", password }
+      : { mode: "member", pseudo, password };
+
+    const loginRes = await httpJsonRequest("POST", `${baseUrl}/api/auth/login`, loginBody);
+    if (loginRes.ok && loginRes.data && loginRes.data.token) {
+      setStoredToken(loginRes.data.token);
+      setStoredPassword(password);
+      return { ok: true, token: loginRes.data.token };
+    }
+
+    if (loginRes.status === 404) {
+      // Le KV de Cloudflare met parfois quelques secondes à se propager : on n'efface rien tout de suite,
+      // et on ne redemande l'inscription qu'après plusieurs refus consécutifs.
+      silentLogin404Count++;
+    } else if (loginRes.status === 401) {
+      silentLogin404Count = 0;
+    }
+    const definitiveRefusal = loginRes.status === 401 || (loginRes.status === 404 && silentLogin404Count >= 3);
+    if (definitiveRefusal && !configPassword) {
+      // Identifiants refusés (compte supprimé, mot de passe changé…) : on repart de zéro
+      silentLogin404Count = 0;
+      setStoredToken("");
+      setStoredPassword("");
+      openAuthPanel(
+        loginRes.status === 404 ? "register" : "login",
+        loginRes.status === 404
+          ? "Ton compte n'existe plus sur le serveur : inscris-toi à nouveau."
+          : "Mot de passe refusé : reconnecte-toi.",
+        pseudo
+      );
+    }
+
+    return { ok: false, error: loginRes.error || "Connexion au Worker refusée" };
+  }
+
+  async function ensureWorkerToken(baseUrl, forceRefresh = false) {
+    if (!forceRefresh) {
+      const existing = getStoredToken();
+      if (existing) return existing;
+    }
+    if (!loginPromise) {
+      loginPromise = loginToWorker(baseUrl).finally(() => {
+        loginPromise = null;
+      });
+    }
+    const authResult = await loginPromise;
+    return authResult && authResult.ok ? authResult.token : "";
+  }
+
+  function resolveWorkerEndpoint(kind) {
+    if (kind === "hunts" || kind === "attacks" || kind === "movements") return "/api/movements";
+    if (kind === "convoy_requests" || kind === "requests") return "/api/requests";
+    if (kind === "players") return "/api/players";
+    return "/api/state";
+  }
+
+  async function syncWithWorker(payload, dedupKey = null) {
+    if (!WORKER_CONFIG.enabled) {
+      setSyncState("local", "Local seul");
+      return { ok: true, mode: "local-only" };
+    }
+
+    const baseUrl = String(WORKER_CONFIG.endpoint || "").replace(/\/+$/, "");
+    if (!baseUrl) {
+      setSyncState("error", "URL manquante");
+      return { ok: false, mode: "missing-endpoint", error: "URL Worker manquante" };
+    }
+
+    const kind = (payload && payload.kind) || "state";
     const cacheKey = dedupKey === false ? "" : (dedupKey || kind);
     let sig = "";
     if (cacheKey) {
@@ -2586,7 +3021,77 @@
     const idle = now - lastUserActivityAt > IDLE_AFTER_MS;
     if (hasUrgentMovement(now)) return idle ? 90000 : 45000;
     if (idle) return 10 * 60 * 1000;
-    const     const data = res.data || {};
+    const hasOpenRequest = Array.isArray(convoyRequests) && convoyRequests.some((r) => r && r.status !== "done");
+    if (hasOpenRequest) return unchangedStreak >= 4 ? 180000 : 90000;
+    return unchangedStreak >= 4 ? 10 * 60 * 1000 : 3 * 60 * 1000;
+  }
+
+  function schedulePull(delay) {
+    if (pullTimer) clearTimeout(pullTimer);
+    pullTimer = setTimeout(runScheduledPull, Math.max(500, Number(delay) || 60000));
+  }
+
+  async function runScheduledPull() {
+    pullTimer = null;
+    try {
+      const changed = await pullFromWorker(false);
+      if (changed) renderGlobalBubble(true);
+    } catch (e) {}
+    let next = 60000;
+    try {
+      next = computeSyncDelay();
+    } catch (e) {}
+    schedulePull(next);
+  }
+
+  async function pullFromWorker(force = false) {
+    if (!WORKER_CONFIG.enabled) {
+      setSyncState("local", "Local seul");
+      return false;
+    }
+    const baseUrl = String(WORKER_CONFIG.endpoint || "").replace(/\/+$/, "");
+    if (!baseUrl) {
+      setSyncState("error", "URL manquante");
+      return false;
+    }
+    if (force) {
+      nextRetryAt = 0;
+    }
+    if (!claimSyncLeader(force)) return false;
+    if (!force && Date.now() < nextRetryAt) {
+      setSyncState("backoff", "Pause synchro");
+      return false;
+    }
+
+    setSyncState("syncing", "Synchro…");
+    let token = await ensureWorkerToken(baseUrl, false);
+    if (!token) {
+      nextRetryAt = Date.now() + RETRY_DELAY_MS;
+      setSyncState("error", "Connexion requise");
+      return false;
+    }
+
+    const syncQs = ["scope=active"];
+    if (!force && lastSyncUpdatedAt) syncQs.push(`since=${lastSyncUpdatedAt}`);
+    const syncUrl = `${baseUrl}/api/sync?${syncQs.join("&")}`;
+    let res = await httpJsonRequest("GET", syncUrl, undefined, token);
+
+    if (!res.ok && res.status === 401) {
+      setStoredToken("");
+      token = await ensureWorkerToken(baseUrl, true);
+      if (token) {
+        res = await httpJsonRequest("GET", syncUrl, undefined, token);
+      }
+    }
+
+    if (!res.ok) {
+      nextRetryAt = Date.now() + RETRY_DELAY_MS;
+      setSyncState("error", "Erreur synchro");
+      return false;
+    }
+
+    setSyncState("ok", "Synchro OK");
+    const data = res.data || {};
     lastPullAt = Date.now();
     if (typeof data.updatedAt === "number") lastSyncUpdatedAt = data.updatedAt;
     savePullState();
@@ -2682,7 +3187,79 @@
     if (/recrue/i.test(t)) return { type: "R", tag: "recrue" };
     return { type: "", tag: "" };
   }
-  /* RANK-CORE-    const sig = ["G", "P", "C", "R"].map((k) => counts[k] || 0).join("-") + "-" + (counts.other || 0) + "-" + total;
+  /* RANK-CORE-END */
+
+  let rankMapCache = null;
+  let rankMapCacheAt = 0;
+
+  function readRankMap() {
+    const now = Date.now();
+    if (rankMapCache && now - rankMapCacheAt < 3000) return rankMapCache;
+    let map = {};
+    try {
+      const parsed = JSON.parse(localStorage.getItem(RANK_MAP_KEY) || "{}");
+      if (parsed && typeof parsed === "object") map = parsed;
+    } catch (e) {}
+    rankMapCache = map;
+    rankMapCacheAt = now;
+    return map;
+  }
+
+  function writeRankMap(map) {
+    rankMapCache = map;
+    rankMapCacheAt = Date.now();
+    try {
+      localStorage.setItem(RANK_MAP_KEY, JSON.stringify(map));
+    } catch (e) {}
+  }
+
+  function rankOf(name) {
+    const key = normalizePseudo(name);
+    if (!key) return null;
+    const r = readRankMap()[key];
+    return r && r.t ? r : null;
+  }
+
+  // Grade affiché à gauche du pseudo : [G1], [P2], [C], [R] (recrue)
+  function rankBadgeText(r) {
+    if (!r || !r.t) return "";
+    if (r.t === "G" || r.t === "P") return `[${r.tag}]`;
+    if (r.t === "R") return "[R]";
+    return `[${r.t}]`;
+  }
+
+  // Version texte brut (messages, confirmations) : "[P1] Pseudo"
+  function rankPrefix(name) {
+    const b = rankBadgeText(rankOf(name));
+    return b ? b + " " : "";
+  }
+
+  // Pseudo prêt à afficher dans l'interface du script : "[P1] Pseudo", coloré selon son rang (sinon texte simple).
+  function pnHtml(name) {
+    const r = rankOf(name);
+    if (!r) return esc(name);
+    const label = RANK_LABELS[r.t] + (r.t === "G" || r.t === "P" ? " · " + r.tag : "");
+    return `<span class="fmz-rk fmz-rk-${r.t}" title="${esc(label)}">${esc(rankBadgeText(r))} ${esc(name)}</span>`;
+  }
+
+  function memberTableCols(tbl) {
+    const rows = Array.from(tbl.rows || []);
+    if (rows.length < 2) return null;
+    const head = Array.from(rows[0].cells || []).map((c) => (c.innerText || "").replace(/\s+/g, " ").trim().toLowerCase());
+    let pseudo = -1;
+    let rank = -1;
+    let terrain = -1;
+    head.forEach((h, idx) => {
+      if (pseudo === -1 && (h.includes("pseudo") || h.includes("joueur") || h.includes("membre"))) pseudo = idx;
+      if (rank === -1 && h.includes("rang")) rank = idx;
+      if (terrain === -1 && (h.includes("terrain") || h.includes("tdc") || h.includes("cm²") || h.includes("cm2") || h.includes("superficie"))) terrain = idx;
+    });
+    if (pseudo === -1 || terrain === -1 || rank === -1) return null;
+    return { pseudo, rank };
+  }
+
+  function renderRankLegend(counts, total, anchorTable) {
+    const sig = ["G", "P", "C", "R"].map((k) => counts[k] || 0).join("-") + "-" + (counts.other || 0) + "-" + total;
     let el = document.getElementById("fmz-rank-legend");
     if (!el) {
       el = document.createElement("div");
@@ -2848,8 +3425,56 @@
       map._lastScanAt = now;
       writeAllianceTdcMap(map);
       const statsPayload = computeAndStoreAllianceStatsFromMap(map, now);
-      const 
-                combined.match(/^[-*\s]*([A-Za-zÀ-ÿ0-9'’\s-]+?)\s+se\s+termine\s+dans\s*:/i);
+      const profilesMap = readPlayerProfilesMap();
+      const knownKeys = getKnownAllianceKeys();
+      const playersList = Object.entries(map)
+        .filter(([k, v]) => k && !k.startsWith("_") && knownKeys.has(k) && v && v.tdc > 0)
+        .map(([k, v]) => {
+          const prof = profilesMap[k] || {};
+          return {
+            name: playerDisplayName(v.pseudo),
+            pseudo: playerDisplayName(v.pseudo),
+            tdc: Math.floor(v.tdc),
+            alliance: OWN_ALLIANCE_TAG,
+            attackSpeed: prof.attackSpeed ?? null,
+            workers: prof.workers ?? null,
+            buildings: cleanLevelMap(prof.buildings, BUILDING_NAMES),
+            lab: cleanLevelMap(prof.lab, LAB_NAMES),
+            updatedAt: prof.updatedAt || now
+          };
+        });
+      syncWithWorker({ kind: "players", alliance: OWN_ALLIANCE_TAG, players: playersList }, "lddlp_players");
+      if (statsPayload) {
+        syncWithWorker({ kind: "stats", alliance: OWN_ALLIANCE_TAG, stats: statsPayload }, "lddlp_stats");
+      }
+      if (!dataUnchanged || forceScan) showImportedToast(`Membres importés (${count})`);
+    }
+    return count;
+  }
+
+  function parseLevelEntryFromLine(lineText) {
+    const clean = String(lineText || "").replace(/\s+/g, " ").trim();
+    if (!clean) return null;
+    const m = clean.match(/^(.+?)\s+niveau\s+(\d+)(?:\s*(?:->|→|➔|➜)\s*(\d+))?/i);
+    if (!m) return null;
+    const rawName = m[1].replace(/\s+/g, " ").trim();
+    const level = parseInt(m[2], 10);
+    const targetLevel = m[3] ? parseInt(m[3], 10) : null;
+    if (!rawName || !Number.isFinite(level)) return null;
+    return {
+      name: rawName,
+      level,
+      targetLevel: targetLevel && Number.isFinite(targetLevel) ? targetLevel : null
+    };
+  }
+
+  function extractActiveTimersFromLines(lines, now = Date.now()) {
+    const timers = [];
+    for (let i = 0; i < lines.length; i++) {
+      const combined = `${lines[i]} ${lines[i + 1] || ""}`;
+      if (/se\s+termine\s+dans\s*:/i.test(combined)) {
+        const nameMatch = combined.match(/^[-*\s]*([A-Za-zÀ-ÿ0-9'’\s-]+?)\s+\d+\s+se\s+termine\s+dans\s*:/i) ||
+          combined.match(/^[-*\s]*([A-Za-zÀ-ÿ0-9'’\s-]+?)\s+se\s+termine\s+dans\s*:/i);
         const remSec = parseRemainingSeconds(combined);
         const rawDurMatch = combined.match(/se\s+termine\s+dans\s*:\s*([^-\r\n]+?)(?=\s*-\s*Annuler|\s+Termin[ée]|$)/i);
         timers.push({
@@ -2863,16 +3488,16 @@
   }
 
   function matchTimerToEntry(entryName, targetLevel, timers, list) {
-    const ca. non = canonicalLevelName(entryName, list);
+    const canon = canonicalLevelName(entryName, list);
     if (!canon) return { remainingText: "", finishAt: 0 };
     const canonFold = foldName(canon);
-    const found = tims.find((t) => {
+    const found = timers.find((t) => {
       if (!t.rawName) return false;
-      const tFold = ldName(t.rawName);
+      const tFold = foldName(t.rawName);
       return tFold === canonFold || canonFold.startsWith(tFold) || tFold.startsWith(canonFold);
     });
     if (found) return { remainingText: found.remainingText, finishAt: found.finishAt };
-    if (targetLevel != null& timers.length === 1) {
+    if (targetLevel != null && timers.length === 1) {
       return { remainingText: timers[0].remainingText, finishAt: timers[0].finishAt };
     }
     return { remainingText: "", finishAt: 0 };
@@ -2934,7 +3559,7 @@
     if (!IS_LABORATOIRE || !document.body) return 0;
     const now = Date.now();
     const text = readPageTextWithoutOwnUi();
-    const sig = text.repla(/\s+/g, " ").trim();
+    const sig = text.replace(/\s+/g, " ").trim();
     if (!forceScan && sig && sig === lastLaboSig) return 0;
     lastLaboSig = sig;
 
@@ -2950,7 +3575,7 @@
       }
       if (!entry) continue;
       const labName = canonicalLevelName(entry.name, LAB_NAMES);
-      if (!labName)tinue;
+      if (!labName) continue;
       const timerInfo = entry.targetLevel != null ? matchTimerToEntry(labName, entry.targetLevel, timers, LAB_NAMES) : { remainingText: "", finishAt: 0 };
       lab[labName] = {
         level: entry.level,
@@ -2979,7 +3604,7 @@
     const now = Date.now();
     const playerName = getDevUser();
     const existingArrivals = readCleanTimedArray(STORAGE_KEYS.hunts, now).map((h) => h && h.arrivalAt);
-    const fullText =.body ? document.body.innerText : "";
+    const fullText = document.body ? document.body.innerText : "";
     const lines = fullText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
 
     const blocks = [];
@@ -2993,7 +3618,7 @@
         if (/^(?:attaque\(s\)\s+en\s+cours|vos\s+arm[ée]es?|convois?)/i.test(line)) {
           blocks.push(current);
           current = null;
-        } el
+        } else {
           current.push(line);
         }
       }
@@ -3043,7 +3668,7 @@
     const now = Date.now();
     const playerName = getDevUser();
     const normPlayer = normalizePseudo(playerName);
-    const curren = extractHuntsFromPage();
+    const currentScan = extractHuntsFromPage();
     const seenSigs = new Set(currentScan.map((h) => h.sig));
 
     let stored = readCleanTimedArray(STORAGE_KEYS.hunts, now);
@@ -3109,7 +3734,7 @@
   }
 
   function updateAcquerirTerrainPreview() {
-    if (!IS_ACQUERRAIN || !document.body) return;
+    if (!IS_ACQUERIR_TERRAIN || !document.body) return;
     const areaInp = findHuntAreaInput();
     if (!areaInp) return;
 
@@ -3360,7 +3985,58 @@
   }
 
   function showImportedToast(message = "Données importées") {
-          const targetKind = kindMatch ? kindMatch[1] : "";
+    ensureImportToastContainer();
+    const bubble = document.getElementById("fmz-armee-bubble");
+    if (!bubble) return;
+    bubble.innerHTML = `<span class="fmz-toast-check">✓</span><span>${esc(message)}</span>`;
+    bubble.classList.remove("show");
+    void bubble.offsetWidth;
+    bubble.classList.add("show");
+    if (importToastTimer) clearTimeout(importToastTimer);
+    importToastTimer = setTimeout(() => {
+      bubble.classList.remove("show");
+    }, 3000);
+  }
+
+  function showArmeeImportedBubble(message = "Attaques importées") {
+    showImportedToast(message);
+  }
+
+  function extractAttacksFromArmeePage() {
+    const now = Date.now();
+    const attackerName = getDevUser();
+    const existingArrivals = readCleanTimedArray(STORAGE_KEYS.attacks, now).map((a) => a && a.arrivalAt);
+    const fullText = document.body ? document.body.innerText : "";
+    const lines = fullText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+
+    const blocks = [];
+    let current = null;
+
+    for (const line of lines) {
+      if (/^-?\s*vous\s+allez\s+attaquer\s+/i.test(line)) {
+        if (current) blocks.push(current);
+        current = [line.replace(/^-+\s*/, "")];
+      } else if (current) {
+        if (/^(?:troupes\s+en\s+attaques?\s*:|arriv[ée]e?\s+(?:demain\s+)?à\s+)/i.test(line)) {
+          current.push(line);
+        } else if (/^-?\s*vous\s+(?:allez|chassez|convoquez)/i.test(line)) {
+          blocks.push(current);
+          current = null;
+        }
+      }
+    }
+    if (current) blocks.push(current);
+
+    const parsed = [];
+    blocks.forEach((blk, idx) => {
+      const head = blk[0];
+      const remSec = parseRemainingSeconds(head);
+      if (remSec === null || remSec <= 0) return;
+
+      const targetMatch = head.match(/vous\s+allez\s+attaquer\s+(.+?)\s+dans\s+/i);
+      const rawTargetFull = targetMatch ? targetMatch[1].trim() : "";
+      const kindMatch = rawTargetFull.match(/\((Terrain de chasse|Fourmilière|Fourmiliere|Dôme|Dome)\)\s*$/i);
+      const targetKind = kindMatch ? kindMatch[1] : "";
       const targetRaw = playerDisplayName(
         kindMatch ? rawTargetFull.slice(0, kindMatch.index).trim() : rawTargetFull
       );
@@ -3713,7 +4389,70 @@
     const dispatchChange = (el) => {
       if (!el) return;
       el.dispatchEvent(new Event("input", { bubbles: true }));
-      el.dispatchEvent(      if (res && res.filledCount > 0) {
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    };
+
+    const writeField = (el, val) => {
+      if (!el || val === undefined || val === null || val === "") return false;
+      const strVal = String(val);
+      if (el.tagName === "SELECT") {
+        const target = strVal.trim().toLowerCase();
+        const opt = Array.from(el.options).find(
+          (o) =>
+            String(o.value || "").trim().toLowerCase() === target ||
+            String(o.textContent || "").trim().toLowerCase().includes(target)
+        );
+        if (opt) {
+          el.value = opt.value;
+          dispatchChange(el);
+          return true;
+        }
+        return false;
+      }
+      el.focus();
+      el.value = strVal;
+      dispatchChange(el);
+      return true;
+    };
+
+    const fields = Array.from(document.querySelectorAll("input, select")).filter(isVisibleField);
+    const recipientEl = fields[1] || null;
+    const applesEl = fields[2] || null;
+    const woodEl = fields[3] || null;
+
+    let filledCount = 0;
+    if (recipient && writeField(recipientEl, recipient)) filledCount++;
+    if (Number(apples) > 0 && writeField(applesEl, Math.floor(Number(apples)))) filledCount++;
+    if (Number(wood) > 0 && writeField(woodEl, Math.floor(Number(wood)))) filledCount++;
+
+    return {
+      filledCount,
+      totalVisibleFields: fields.length
+    };
+  }
+
+  function consumePendingCommerceFillIfNeeded() {
+    if (!IS_COMMERCE) return;
+    let raw = "";
+    try {
+      raw = localStorage.getItem(STORAGE_KEYS.pendingCommerceFill) || "";
+    } catch (e) {}
+    if (!raw) return;
+
+    let data = null;
+    try {
+      data = JSON.parse(raw);
+    } catch (e) {}
+
+    try {
+      localStorage.removeItem(STORAGE_KEYS.pendingCommerceFill);
+    } catch (e) {}
+
+    if (!data || Number(data.expiresAt || 0) < Date.now()) return;
+
+    const tryFill = () => {
+      const res = fillCommerceFormFields(data);
+      if (res && res.filledCount > 0) {
         lastCommerceMessage = `✓ Champs pré-remplis pour ${data.recipient || "destinataire"} (🪵 ${formatNumber(data.wood)} · 🍎 ${formatNumber(data.apples)}).`;
         showImportedToast(`Formulaire pré-rempli (${data.recipient || "destinataire"})`);
         renderGlobalBubble();
