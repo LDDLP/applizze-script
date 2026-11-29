@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.19-worker
+// @version      0.6.20-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.19-worker";
+  const SCRIPT_VERSION = "0.6.20-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -2875,12 +2875,11 @@
     if (el.dataset.sig === sig) return;
     el.dataset.sig = sig;
     const item = (k, label) => {
-      const st = RANK_PAGE_STYLE[k];
-      return `<span><b style="color:${st.color};font-weight:${st.weight};text-shadow:${st.shadow}">● ${label}</b> ${counts[k] || 0}</span>`;
+      return `<span><b style="font-weight:400">${label}</b> ${counts[k] || 0}</span>`;
     };
     el.innerHTML =
       item("G", "Greniers") + item("P", "Passeurs") + item("C", "Chasseurs") + item("R", "Recrues") +
-      (counts.other ? `<span style="color:#555">● Sans tag ${counts.other}</span>` : "") +
+      (counts.other ? `<span>Sans tag ${counts.other}</span>` : "") +
       `<span style="margin-left:auto;color:#333">${total} membres</span>`;
   }
 
@@ -2919,19 +2918,13 @@
           counts.other++;
         }
 
-        const st = RANK_PAGE_STYLE[rk.type];
+        // Plus de couleurs rouge / orange / vert sur la page Membres : on retire tout style appliqué
         const cell = cells[cols.pseudo];
         const targets = [cell].concat(Array.from(cell.querySelectorAll("a,b,strong,span,font")));
         targets.forEach((el) => {
-          if (st) {
-            el.style.setProperty("color", st.color, "important");
-            el.style.setProperty("font-weight", st.weight, "important");
-            el.style.setProperty("text-shadow", st.shadow, "important");
-          } else {
-            el.style.removeProperty("color");
-            el.style.removeProperty("font-weight");
-            el.style.removeProperty("text-shadow");
-          }
+          el.style.removeProperty("color");
+          el.style.removeProperty("font-weight");
+          el.style.removeProperty("text-shadow");
         });
       }
     }
@@ -5500,7 +5493,8 @@
     const collapsedMap = getCollapsedSections();
 
     const myAttacks = getOutgoingAttacksForCurrentUser(now);
-    const myHunts = getAllActiveHunts(now).filter((h) => samePseudo(h.player, devUser));
+    const allHunts = getAllActiveHunts(now);
+    const myHunts = allHunts.filter((h) => samePseudo(h.player, devUser));
     const myConvoys = getConvoySummaryForUser(devUser, now);
     const myConvoyTotal = myConvoys.incoming.length + myConvoys.outgoing.length;
 
@@ -5585,6 +5579,14 @@
               .map((a) => renderAttackCardHtml(a, now, devUser))
               .join("");
 
+        const allHuntsHtml = !allHunts.length
+          ? `<div class="fmz-gb-empty">Aucune chasse en cours.</div>`
+          : allHunts
+              .slice()
+              .sort((x, y) => Number(x.arrivalAt || 0) - Number(y.arrivalAt || 0))
+              .map((h) => renderHuntCardHtml(h, now))
+              .join("");
+
         const huntsHtml = !myHunts.length
           ? `<div class="fmz-gb-empty">Aucune chasse en cours.</div>`
           : myHunts
@@ -5625,6 +5627,7 @@
               ${renderSyncStatusHtml()}
             </div>
             ${accountBoxHtml}
+            ${renderSectionBlock("dome_all_hunts", "🌍 Chasses en cours", allHunts.length, allHuntsHtml, "hunt", !!collapsedMap.dome_all_hunts)}
             ${renderSectionBlock("dome_hunts", "🏹 Mes chasses", myHunts.length, huntsHtml, "hunt", !!collapsedMap.dome_hunts)}
             ${renderSectionBlock("dome_attacks", "⚔️ Mes attaques", myAttacks.length, attacksHtml, "danger", !!collapsedMap.dome_attacks)}
             ${renderSectionBlock("dome_convoys", "🚚 Mes convois", myConvoyTotal, convoysHtml, "in", !!collapsedMap.dome_convoys)}
@@ -5650,6 +5653,7 @@
       allianceAttackFilter,
       allianceAttackSort,
       domeCount,
+      allHunts.length,
       allAllianceAttacks.length,
       openConvoyRequestsCount,
       hasUrgentIncoming ? "1" : "0",
