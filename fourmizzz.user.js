@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.14-worker
+// @version      0.6.16-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.14-worker";
+  const SCRIPT_VERSION = "0.6.16-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -90,6 +90,55 @@
   let loginPromise = null;
 
   const lastSentSig = {};
+  const lastSentAt = {};
+  const SENT_SIG_KEY = "fmz_sent_sig_v2";
+  const SENT_SIG_TTL_MS = 2 * 3600 * 1000;
+
+  // Les signatures survivent au rechargement de page (2 h max) : on ne renvoie pas au Worker
+  // des données identiques à chaque changement de page.
+  function loadSentSigs() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(SENT_SIG_KEY) || "{}") || {};
+      const now = Date.now();
+      Object.keys(raw).forEach((k) => {
+        const e = raw[k];
+        if (e && typeof e.s === "string" && now - Number(e.at) < SENT_SIG_TTL_MS) {
+          lastSentSig[k] = e.s;
+          lastSentAt[k] = Number(e.at);
+        }
+      });
+    } catch (e) {}
+  }
+
+  function saveSentSigs() {
+    try {
+      const out = {};
+      const now = Date.now();
+      Object.keys(lastSentSig).forEach((k) => {
+        if (now - (lastSentAt[k] || 0) < SENT_SIG_TTL_MS) out[k] = { s: lastSentSig[k], at: lastSentAt[k] };
+      });
+      localStorage.setItem(SENT_SIG_KEY, JSON.stringify(out));
+    } catch (e) {}
+  }
+
+  function clearSentSigs() {
+    Object.keys(lastSentSig).forEach((k) => delete lastSentSig[k]);
+    Object.keys(lastSentAt).forEach((k) => delete lastSentAt[k]);
+    try {
+      localStorage.removeItem(SENT_SIG_KEY);
+    } catch (e) {}
+  }
+
+  // Signature d'un envoi : on ignore les horodatages volatils (le Worker les ignore aussi pour décider d'écrire).
+  function payloadSig(payload) {
+    const kind = payload && payload.kind;
+    if (kind === "players" || kind === "stats") {
+      return JSON.stringify(payload, (k, v) => (k === "updatedAt" ? undefined : v));
+    }
+    return JSON.stringify(payload);
+  }
+
+  loadSentSigs();
   let nextRetryAt = 0;
   const RETRY_DELAY_MS = 60 * 1000;
   let lastSyncUpdatedAt = 0;
@@ -179,11 +228,19 @@
   function claimSyncLeader(forceTakeover = false) {
     try {
       const now = Date.now();
+      const visible = !document.hidden;
       const cur = JSON.parse(localStorage.getItem(LEADER_KEY) || "null");
-      if (!forceTakeover && cur && cur.id !== TAB_ID && now - Number(cur.at) < LEADER_TTL_MS) {
-        return false;
+      const curUntil = cur ? Number(cur.until) || Number(cur.at) + LEADER_TTL_MS : 0;
+      if (!forceTakeover && cur && cur.id !== TAB_ID && now < curUntil) {
+        // Un onglet visible reprend la main sur un onglet caché (qui synchronise beaucoup moins souvent)
+        if (!(visible && cur.hidden)) return false;
       }
-      localStorage.setItem(LEADER_KEY, JSON.stringify({ id: TAB_ID, at: now }));
+      let delay = 60000;
+      try {
+        delay = computeSyncDelay();
+      } catch (e) {}
+      const until = now + Math.max(LEADER_TTL_MS, delay * 2 + 15000);
+      localStorage.setItem(LEADER_KEY, JSON.stringify({ id: TAB_ID, at: now, until, hidden: !visible }));
       const check = JSON.parse(localStorage.getItem(LEADER_KEY) || "null");
       return !!check && check.id === TAB_ID;
     } catch (e) {
@@ -374,7 +431,7 @@
       setStoredToken("");
       setStoredPassword("");
       promptedThisLoad = false;
-      Object.keys(lastSentSig).forEach((k) => delete lastSentSig[k]);
+      clearSentSigs();
       lastSyncUpdatedAt = 0;
       nextRetryAt = 0;
     }
@@ -1453,7 +1510,7 @@
   }
 
   function resetSyncMemory() {
-    Object.keys(lastSentSig).forEach((k) => delete lastSentSig[k]);
+    clearSentSigs();
     lastSyncUpdatedAt = 0;
     nextRetryAt = 0;
   }
@@ -1682,7 +1739,7 @@
     setStoredToken("");
     setStoredPassword("");
     promptedThisLoad = false;
-    Object.keys(lastSentSig).forEach((k) => delete lastSentSig[k]);
+    clearSentSigs();
     lastSyncUpdatedAt = 0;
     nextRetryAt = 0;
     if (newPseudo && String(newPseudo).trim()) {
@@ -2118,7 +2175,7 @@
     let sig = "";
     if (cacheKey) {
       try {
-        sig = JSON.stringify(payload);
+        sig = payloadSig(payload);
       } catch (e) {}
       if (sig && lastSentSig[cacheKey] === sig) {
         return { ok: true, mode: "unchanged" };
@@ -2150,7 +2207,11 @@
     }
 
     if (res.ok) {
-      if (cacheKey && sig) lastSentSig[cacheKey] = sig;
+      if (cacheKey && sig) {
+        lastSentSig[cacheKey] = sig;
+        lastSentAt[cacheKey] = Date.now();
+        saveSentSigs();
+      }
       setSyncState("ok", "Synchro OK");
     } else {
       nextRetryAt = Date.now() + RETRY_DELAY_MS;
@@ -2365,8 +2426,10 @@
   let presenceFetchedAt = 0;
   let presenceWriteMs = 10 * 60 * 1000;
 
-  async function pullPresence(baseUrl, token) {
-    if (Date.now() - presenceFetchedAt < 60000) return;
+  async function pullPresence(baseUrl, token, force = false) {
+    // La présence n'est affichée que dans la bulle Stats : inutile de l'interroger en arrière-plan.
+    if (!force && !isStatsBubbleOpen()) return;
+    if (Date.now() - presenceFetchedAt < (force ? 15000 : 5 * 60 * 1000)) return;
     presenceFetchedAt = Date.now();
     const res = await httpJsonRequest("GET", `${baseUrl}/api/presence`, undefined, token);
     if (!res.ok || !res.data || res.data.ok !== true) return;
@@ -2400,6 +2463,63 @@
     const p = presenceInfo(name);
     if (!p) return "";
     return `<span class="fmz-gb-presence${p.online ? " on" : ""}" title="Vu actif avec le script (précision ~10 min)">${p.online ? "● " : ""}${esc(p.text)}</span>`;
+  }
+
+  async function requestPresenceRefresh() {
+    try {
+      if (!WORKER_CONFIG.enabled) return;
+      const baseUrl = String(WORKER_CONFIG.endpoint || "").replace(/\/+$/, "");
+      const token = baseUrl ? getStoredToken() : "";
+      if (token) await pullPresence(baseUrl, token, true);
+    } catch (e) {}
+  }
+
+  // ---- Cadence de synchro adaptative -------------------------------------------------
+  // Urgent (déplacement imminent) : 15 s · demandes de convoi ouvertes : 30 s · calme : 60 s puis 2 min
+  // Onglet caché : 5 min (resynchro immédiate au retour). Les compte à rebours restent 100 % locaux.
+  let unchangedStreak = 0;
+  let lastPullAt = 0;
+  let pullTimer = null;
+
+  function hasUrgentMovement(now) {
+    const soon = now + 15 * 60 * 1000;
+    const past = now - 60 * 1000;
+    const keys = [STORAGE_KEYS.attacks, STORAGE_KEYS.movements];
+    for (const key of keys) {
+      const list = readJsonArray(key);
+      for (const m of list) {
+        const t = Number(m && m.arrivalAt);
+        if (t > past && t < soon) return true;
+      }
+    }
+    return false;
+  }
+
+  function computeSyncDelay() {
+    if (document.hidden) return 5 * 60 * 1000;
+    const now = Date.now();
+    if (hasUrgentMovement(now)) return 15000;
+    const hasOpenRequest = Array.isArray(convoyRequests) && convoyRequests.some((r) => r && r.status !== "done");
+    if (hasOpenRequest) return unchangedStreak >= 4 ? 60000 : 30000;
+    return unchangedStreak >= 4 ? 120000 : 60000;
+  }
+
+  function schedulePull(delay) {
+    if (pullTimer) clearTimeout(pullTimer);
+    pullTimer = setTimeout(runScheduledPull, Math.max(500, Number(delay) || 60000));
+  }
+
+  async function runScheduledPull() {
+    pullTimer = null;
+    try {
+      const changed = await pullFromWorker(false);
+      if (changed) renderGlobalBubble(true);
+    } catch (e) {}
+    let next = 60000;
+    try {
+      next = computeSyncDelay();
+    } catch (e) {}
+    schedulePull(next);
   }
 
   async function pullFromWorker(force = false) {
@@ -2450,6 +2570,9 @@
 
     setSyncState("ok", "Synchro OK");
     const data = res.data || {};
+    lastPullAt = Date.now();
+    if (data.unchanged) unchangedStreak++;
+    else unchangedStreak = 0;
 
     if (typeof data.updatedAt === "number") {
       lastSyncUpdatedAt = data.updatedAt;
@@ -2503,6 +2626,173 @@
     const hasMembersTitle = /membres/i.test(bodyText) || SEARCH.includes("membres") || HREF.includes("membres");
     if (!hasMembersTitle) return false;
     return /\bpseudo\b|\bjoueur\b|\bmembre\b/i.test(bodyText) && /\bterrain\b|\btdc\b|\bcm(?:²|2)\b|\bsuperficie\b/i.test(bodyText);
+  }
+
+  // ---- Rangs d'alliance : G = Greniers, P = Passeurs, C = Chasseurs, + recrues ----
+  // 100 % local : la page Membres est lue, la correspondance pseudo → rang est gardée dans le navigateur
+  // et réutilisée pour colorer les pseudos partout dans le script. Aucun appel réseau.
+  const RANK_MAP_KEY = "fmz_member_ranks_v1";
+  const RANK_LABELS = { C: "Chasseurs", G: "Greniers", P: "Passeurs", R: "Recrues" };
+  const RANK_PAGE_STYLE = {
+    G: { color: "#00c957", weight: "800", shadow: "0 0 1px #00381a, 0 1px 2px rgba(0,0,0,.35)" },
+    P: { color: "#ff8c00", weight: "800", shadow: "0 0 1px #4a2800, 0 1px 2px rgba(0,0,0,.35)" },
+    C: { color: "#ff2400", weight: "800", shadow: "0 0 1px #4a0900, 0 1px 2px rgba(0,0,0,.30)" },
+    R: { color: "#707070", weight: "400", shadow: "none" }
+  };
+
+  /* RANK-CORE-START */
+  // Priorité si plusieurs tags : C, puis G, puis P, puis recrue.
+  function parseRankTag(rawText) {
+    const t = String(rawText || "").replace(/\s+/g, " ").trim();
+    if (!t) return { type: "", tag: "" };
+    const edge = "(?:^|[^A-Za-zÀ-ÿ0-9])";
+    const end = "(?![A-Za-zÀ-ÿ0-9])";
+    if (new RegExp(edge + "C" + end).test(t)) return { type: "C", tag: "C" };
+    const g = t.match(new RegExp(edge + "G(\\d{1,2})" + end));
+    if (g) return { type: "G", tag: "G" + g[1] };
+    const pm = t.match(new RegExp(edge + "P(\\d{1,2})" + end));
+    if (pm) return { type: "P", tag: "P" + pm[1] };
+    if (/recrue/i.test(t)) return { type: "R", tag: "recrue" };
+    return { type: "", tag: "" };
+  }
+  /* RANK-CORE-END */
+
+  let rankMapCache = null;
+  let rankMapCacheAt = 0;
+
+  function readRankMap() {
+    const now = Date.now();
+    if (rankMapCache && now - rankMapCacheAt < 3000) return rankMapCache;
+    let map = {};
+    try {
+      const parsed = JSON.parse(localStorage.getItem(RANK_MAP_KEY) || "{}");
+      if (parsed && typeof parsed === "object") map = parsed;
+    } catch (e) {}
+    rankMapCache = map;
+    rankMapCacheAt = now;
+    return map;
+  }
+
+  function writeRankMap(map) {
+    rankMapCache = map;
+    rankMapCacheAt = Date.now();
+    try {
+      localStorage.setItem(RANK_MAP_KEY, JSON.stringify(map));
+    } catch (e) {}
+  }
+
+  function rankOf(name) {
+    const key = normalizePseudo(name);
+    if (!key) return null;
+    const r = readRankMap()[key];
+    return r && r.t ? r : null;
+  }
+
+  // Pseudo prêt à afficher dans l'interface du script, coloré selon son rang (sinon texte simple).
+  function pnHtml(name) {
+    const r = rankOf(name);
+    if (!r) return esc(name);
+    const label = RANK_LABELS[r.t] + (r.t === "G" || r.t === "P" ? " · " + r.tag : "");
+    return `<span class="fmz-rk fmz-rk-${r.t}" title="${esc(label)}">${esc(name)}</span>`;
+  }
+
+  function memberTableCols(tbl) {
+    const rows = Array.from(tbl.rows || []);
+    if (rows.length < 2) return null;
+    const head = Array.from(rows[0].cells || []).map((c) => (c.innerText || "").replace(/\s+/g, " ").trim().toLowerCase());
+    let pseudo = -1;
+    let rank = -1;
+    let terrain = -1;
+    head.forEach((h, idx) => {
+      if (pseudo === -1 && (h.includes("pseudo") || h.includes("joueur") || h.includes("membre"))) pseudo = idx;
+      if (rank === -1 && h.includes("rang")) rank = idx;
+      if (terrain === -1 && (h.includes("terrain") || h.includes("tdc") || h.includes("cm²") || h.includes("cm2") || h.includes("superficie"))) terrain = idx;
+    });
+    if (pseudo === -1 || terrain === -1 || rank === -1) return null;
+    return { pseudo, rank };
+  }
+
+  function renderRankLegend(counts, total, anchorTable) {
+    const sig = ["G", "P", "C", "R"].map((k) => counts[k] || 0).join("-") + "-" + (counts.other || 0) + "-" + total;
+    let el = document.getElementById("fmz-rank-legend");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "fmz-rank-legend";
+      el.style.cssText =
+        "display:flex;flex-wrap:wrap;gap:4px 14px;align-items:center;margin:6px 0 8px;padding:6px 10px;" +
+        "font-size:13px;line-height:1.4;background:rgba(0,0,0,.07);border-radius:8px;";
+    }
+    if (el.parentNode !== anchorTable.parentNode || el.nextSibling !== anchorTable) {
+      anchorTable.parentNode.insertBefore(el, anchorTable);
+    }
+    if (el.dataset.sig === sig) return;
+    el.dataset.sig = sig;
+    const item = (k, label) => {
+      const st = RANK_PAGE_STYLE[k];
+      return `<span><b style="color:${st.color};font-weight:${st.weight};text-shadow:${st.shadow}">● ${label}</b> ${counts[k] || 0}</span>`;
+    };
+    el.innerHTML =
+      item("G", "Greniers") + item("P", "Passeurs") + item("C", "Chasseurs") + item("R", "Recrues") +
+      (counts.other ? `<span style="color:#555">● Sans tag ${counts.other}</span>` : "") +
+      `<span style="margin-left:auto;color:#333"><b>${total}</b> membres</span>`;
+  }
+
+  let lastRanksSig = "";
+
+  function applyMemberRanks(force = false) {
+    if (!document.body || !isMembersPageView()) return;
+    const tables = Array.from(document.querySelectorAll("table")).filter(
+      (tbl) => !(tbl.closest && (tbl.closest("#fmz-gb-root") || tbl.closest("#fmz-gb-left-dock"))) && memberTableCols(tbl)
+    );
+    if (!tables.length) return;
+    const sig = tables.map((t) => t.textContent || "").join("||");
+    if (!force && sig === lastRanksSig && document.getElementById("fmz-rank-legend")) return;
+    lastRanksSig = sig;
+
+    const next = {};
+    const counts = { G: 0, P: 0, C: 0, R: 0, other: 0 };
+    let total = 0;
+
+    for (const tbl of tables) {
+      const cols = memberTableCols(tbl);
+      const rows = Array.from(tbl.rows || []);
+      for (let i = 1; i < rows.length; i++) {
+        const cells = Array.from(rows[i].cells || []);
+        if (cells.length <= Math.max(cols.pseudo, cols.rank)) continue;
+        const rawPseudo = (cells[cols.pseudo].innerText || "").replace(/\s+/g, " ").trim();
+        if (!isCleanPlayerName(rawPseudo)) continue;
+        const rk = parseRankTag(cells[cols.rank].innerText || "");
+        const key = normalizePseudo(rawPseudo);
+        if (!key) continue;
+        total++;
+        if (rk.type) {
+          next[key] = { t: rk.type, tag: rk.tag };
+          counts[rk.type]++;
+        } else {
+          counts.other++;
+        }
+
+        const st = RANK_PAGE_STYLE[rk.type];
+        const cell = cells[cols.pseudo];
+        const targets = [cell].concat(Array.from(cell.querySelectorAll("a,b,strong,span,font")));
+        targets.forEach((el) => {
+          if (st) {
+            el.style.setProperty("color", st.color, "important");
+            el.style.setProperty("font-weight", st.weight, "important");
+            el.style.setProperty("text-shadow", st.shadow, "important");
+          } else {
+            el.style.removeProperty("color");
+            el.style.removeProperty("font-weight");
+            el.style.removeProperty("text-shadow");
+          }
+        });
+      }
+    }
+
+    if (total > 0) {
+      if (JSON.stringify(next) !== JSON.stringify(readRankMap())) writeRankMap(next);
+      renderRankLegend(counts, total, tables[0]);
+    }
   }
 
   function scrapeAllianceMembersTdc(forceScan = false) {
@@ -4311,6 +4601,11 @@
       .fmz-gb-safe-dot.na{background:#64748b;border-color:#cbd5e1}
       .fmz-gb-presence{flex:none;font-size:11px;font-weight:500;color:#94a3b8;white-space:nowrap}
       .fmz-gb-presence.on{color:#34d399}
+      .fmz-rk{font-weight:700}
+      .fmz-rk-G{color:#1de98b}
+      .fmz-rk-P{color:#ffa726}
+      .fmz-rk-C{color:#ff4d3a}
+      .fmz-rk-R{color:#9ca3af;font-weight:400}
       .fmz-gb-summary{
         background:rgba(9,15,28,.9);border:1px solid rgba(56,189,248,.24);border-radius:10px;
         padding:8px 9px;margin-bottom:7px;font-size:11px;line-height:1.55;color:#cbd5e1;
@@ -4495,7 +4790,7 @@
               <div class="fmz-gb-row">
                 <button class="fmz-gb-rank-btn" data-dashboard-player="${esc(pKey)}" type="button" title="Ouvrir la fiche de ${esc(item.name)}">
                   <span class="fmz-gb-rank-left">
-                    <b class="fmz-gb-rank-name">${idx + 1}. ${esc(item.name)}</b>${presenceHtml(item.name)}
+                    <b class="fmz-gb-rank-name">${idx + 1}. ${pnHtml(item.name)}</b>${presenceHtml(item.name)}
                     <span class="fmz-gb-rank-counters">
                       <span class="fmz-gb-cnt-badge" title="Mouvements en cours (attaques + chasses)">⚔️ ${counts.movementsCount}</span>
                       <span class="fmz-gb-cnt-badge" title="Événements de livraison en cours">🚚 ${counts.deliveriesCount}</span>
@@ -4592,7 +4887,7 @@
     return `
       <div class="fmz-gb-row">
         <div class="fmz-gb-row-top">
-          <span>🏹 <b>${esc(player)}</b> · +${formatNumber(gain)} cm²</span>
+          <span>🏹 <b>${pnHtml(player)}</b> · +${formatNumber(gain)} cm²</span>
           <span class="fmz-gb-cd" data-cd="${arrivalAt}">${formatDuration(leftSec)}</span>
         </div>
         <div class="fmz-gb-sub">🕒 ${arrivalTxt}</div>
@@ -4612,10 +4907,10 @@
 
     const atkClean = playerDisplayName(a.attacker || "Inconnu");
     const defClean = playerDisplayName(a.target || "?");
-    const atkLabel = esc(atkClean);
+    const atkLabel = pnHtml(atkClean);
     const defLabel = isMeTarget
       ? `<span style="color:#fca5a5;font-weight:700">${esc(defClean)}</span>`
-      : `<b>${esc(defClean)}</b>`;
+      : `<b>${pnHtml(defClean)}</b>`;
 
     const sentAnts = getAttackSentAnts(a);
     const atkTdc = getAttackerTdcSummary(a);
@@ -4775,7 +5070,7 @@
             return `
               <div class="fmz-gb-row" data-cv-card="${esc(r.id)}">
                 <div class="fmz-gb-row-top">
-                  <span><b>${esc(playerDisplayName(r.player))}</b> · 🪵 ${formatNumber(r.wood)} · 🍎 ${formatNumber(r.apples)}</span>
+                  <span><b>${pnHtml(playerDisplayName(r.player))}</b> · 🪵 ${formatNumber(r.wood)} · 🍎 ${formatNumber(r.apples)}</span>
                 </div>
                 <div class="fmz-gb-tdc">${esc(statusText)}</div>
                 ${progHtml}
@@ -4801,7 +5096,7 @@
         return `
           <div class="fmz-gb-row">
             <div class="fmz-gb-row-top">
-              <span><b>${esc(playerDisplayName(r.player))}</b>${lastBy ? ` ← ${esc(playerDisplayName(lastBy))}` : ""}</span>
+              <span><b>${pnHtml(playerDisplayName(r.player))}</b>${lastBy ? ` ← ${pnHtml(playerDisplayName(lastBy))}` : ""}</span>
               ${
                 activeArr > 0
                   ? `<span class="fmz-gb-cd" data-cd="${activeArr}">${formatDuration(leftSec)}</span>`
@@ -4823,7 +5118,7 @@
         return `
           <div class="fmz-gb-row">
             <div class="fmz-gb-row-top">
-              <span><b>${esc(fromN)}</b> → <b>${esc(toN)}</b></span>
+              <span><b>${pnHtml(fromN)}</b> → <b>${pnHtml(toN)}</b></span>
               <span class="fmz-gb-cd" data-cd="${m.arrivalAt}">${formatDuration(leftSec)}</span>
             </div>
             <div class="fmz-gb-tdc">🪵 ${formatNumber(m.wood)} · 🍎 ${formatNumber(m.apples)}</div>
@@ -4954,7 +5249,7 @@
               return `
                 <div class="fmz-gb-row">
                   <div class="fmz-gb-row-top">
-                    <span>🚚 <b>${esc(c.fromName)}</b> → <b>${esc(c.toName)}</b></span>
+                    <span>🚚 <b>${pnHtml(c.fromName)}</b> → <b>${pnHtml(c.toName)}</b></span>
                     <span class="fmz-gb-cd" data-cd="${c.arrivalAt}">${formatDuration(leftSec)}</span>
                   </div>
                   <div class="fmz-gb-sub">🪵 ${formatNumber(c.wood)} · 🍎 ${formatNumber(c.apples)}</div>
@@ -5017,7 +5312,7 @@
 
     return `
       <div class="fmz-gb-head">
-        <b>👤 Page joueur · ${esc(displayName)}</b>
+        <b>👤 Page joueur · ${pnHtml(displayName)}</b>
         <div class="fmz-gb-head-actions">
           <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
           <button id="fmz-gb-pl-close" class="fmz-gb-btn" type="button" title="Fermer la fiche joueur">✕</button>
@@ -5158,7 +5453,7 @@
                 return `
                   <div class="fmz-gb-row">
                     <div class="fmz-gb-row-top">
-                      <span>🚚 <b>${esc(c.fromName)}</b> → <b>${esc(c.toName)}</b></span>
+                      <span>🚚 <b>${pnHtml(c.fromName)}</b> → <b>${pnHtml(c.toName)}</b></span>
                       <span class="fmz-gb-cd" data-cd="${c.arrivalAt}">${formatDuration(leftSec)}</span>
                     </div>
                     <div class="fmz-gb-sub">🪵 ${formatNumber(c.wood)} · 🍎 ${formatNumber(c.apples)}</div>
@@ -5318,6 +5613,7 @@
       const next = !isStatsBubbleOpen();
       setStatsBubbleOpen(next);
       if (next) {
+        requestPresenceRefresh().then(() => renderGlobalBubble(true));
         setPlayersBubbleOpen(false);
         setGlobalBubbleOpen(false);
         setConvoyBubbleOpen(false);
@@ -5584,6 +5880,7 @@
     if (IS_CONSTRUCTION) scrapeConstructionPage();
     if (IS_LABORATOIRE) scrapeLaboratoirePage();
     scrapeAllianceMembersTdc();
+    applyMemberRanks();
     renderGlobalBubble();
   }
 
@@ -5594,17 +5891,28 @@
     const start = () => {
       runPageTick();
       checkScriptUpdate(false);
-      pullFromWorker(true).finally(() => renderGlobalBubble());
+      pullFromWorker(true).finally(() => {
+        renderGlobalBubble();
+        schedulePull(computeSyncDelay());
+      });
       setTimeout(maybeAutoOpenAuth, 1200);
 
       setInterval(runPageTick, 1000);
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          schedulePull(computeSyncDelay());
+          return;
+        }
+        // Retour au premier plan : on se remet à jour tout de suite si la dernière synchro est ancienne
+        if (Date.now() - lastPullAt > 20000) {
+          unchangedStreak = 0;
+          schedulePull(500);
+        } else {
+          schedulePull(computeSyncDelay());
+        }
+      });
       setInterval(() => {
-        pullFromWorker(false).then((changed) => {
-          if (changed) renderGlobalBubble(true);
-        });
-      }, 15000);
-      setInterval(() => {
-        checkScriptUpdate(false);
+        if (!document.hidden) checkScriptUpdate(false);
       }, 15 * 60 * 1000);
 
       if (document.body && typeof MutationObserver === "function") {
