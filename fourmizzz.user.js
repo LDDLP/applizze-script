@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.17-worker
+// @version      0.6.18-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.17-worker";
+  const SCRIPT_VERSION = "0.6.18-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -2634,9 +2634,9 @@
   const RANK_MAP_KEY = "fmz_member_ranks_v1";
   const RANK_LABELS = { C: "Chasseurs", G: "Greniers", P: "Passeurs", R: "Recrues" };
   const RANK_PAGE_STYLE = {
-    G: { color: "#00c957", weight: "400", shadow: "0 0 1px #00381a, 0 1px 2px rgba(0,0,0,.35)" },
-    P: { color: "#ff8c00", weight: "400", shadow: "0 0 1px #4a2800, 0 1px 2px rgba(0,0,0,.35)" },
-    C: { color: "#ff2400", weight: "400", shadow: "0 0 1px #4a0900, 0 1px 2px rgba(0,0,0,.30)" },
+    G: { color: "#00c957", weight: "400", shadow: "none" },
+    P: { color: "#ff8c00", weight: "400", shadow: "none" },
+    C: { color: "#ff2400", weight: "400", shadow: "none" },
     R: { color: "#707070", weight: "400", shadow: "none" }
   };
 
