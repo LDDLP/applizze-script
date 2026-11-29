@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.26-worker
+// @version      0.6.27-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.26-worker";
+  const SCRIPT_VERSION = "0.6.27-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -1252,8 +1252,8 @@
     { key: "atk_ok", label: "✅ Réussies", title: "Attaques réussies", unit: "", color: "#38bdf8" },
     { key: "atk_fail", label: "❌ Échouées", title: "Attaques échouées", unit: "", color: "#f87171" },
     { key: "flood", label: "🌊 Floods", title: "TDC pris par les floods", unit: " cm²", color: "#a78bfa" },
-    { key: "cv_sent", label: "🚚 Envoyés", title: "Convois envoyés", unit: "", color: "#fbbf24" },
-    { key: "cv_recv", label: "📦 Reçus", title: "Convois reçus", unit: "", color: "#fb923c" }
+    { key: "cv_sent", label: "🚚 Envoyés", title: "Ressources envoyées en convoi", unit: " ress.", color: "#fbbf24" },
+    { key: "cv_recv", label: "📦 Reçus", title: "Ressources reçues par convoi", unit: " ress.", color: "#fb923c" }
   ];
 
   function computeAllianceStats(tabKey, now = Date.now()) {
@@ -1263,6 +1263,8 @@
     const useKnown = knownKeys && knownKeys.size > 0;
     const totals = new Map();
     let events = 0;
+    let woodTotal = 0;
+    let applesTotal = 0;
     const add = (name, val) => {
       const key = normalizePseudo(name);
       if (!key || !(val > 0)) return;
@@ -1279,12 +1281,24 @@
       else if (tabKey === "atk_ok" && e.k === "a" && !e.u && !e.f) add(e.p, 1);
       else if (tabKey === "atk_fail" && e.k === "a" && e.f) add(e.p, 1);
       else if (tabKey === "flood" && e.k === "a" && !e.u && !e.f) add(e.p, e.v);
-      else if (tabKey === "cv_sent" && e.k === "c") add(e.p, 1);
-      else if (tabKey === "cv_recv" && e.k === "c") add(e.t, 1);
+      else if ((tabKey === "cv_sent" || tabKey === "cv_recv") && e.k === "c") {
+        // Quantité de ressources transportées (bois + pommes), pas le nombre de convois
+        const wood = Math.max(0, Number(e.w) || 0);
+        const apples = Math.max(0, Number(e.n) || 0);
+        const who = tabKey === "cv_sent" ? e.p : e.t;
+        const key = normalizePseudo(who);
+        if (key && (!useKnown || knownKeys.has(key))) {
+          woodTotal += wood;
+          applesTotal += apples;
+        }
+        add(who, wood + apples);
+      }
     });
     return {
       rows: Array.from(totals.values()).sort((a, b) => b.value - a.value),
-      since: Number(hist.since) || now
+      since: Number(hist.since) || now,
+      wood: woodTotal,
+      apples: applesTotal
     };
   }
 
@@ -1321,7 +1335,11 @@
       <div class="fmz-gb-tabs fmz-ap-tabs">${tabsHtml}</div>
       <div class="fmz-gb-summary">
         <b>${tab.title}</b> · ${HISTORY_DAYS} derniers jours<br>
-        Total : <b>${formatNumber(total)}${tab.unit}</b><br>
+        Total : <b>${formatNumber(total)}${tab.unit}</b>${
+          tab.key === "cv_sent" || tab.key === "cv_recv"
+            ? ` <span style="color:#cbd5e1">(🪵 ${formatNumber(data.wood || 0)} · 🍎 ${formatNumber(data.apples || 0)})</span>`
+            : ""
+        }<br>
         <span style="color:#94a3b8">Historique enregistré depuis le ${sinceTxt}${tab.key === "atk_ok" || tab.key === "atk_fail" || tab.key === "flood" ? " · réussite calculée par la simulation du script (règle 50–300 %)" : ""}</span>
       </div>
       ${chartHtml}
