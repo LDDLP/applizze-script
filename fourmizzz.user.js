@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.33-worker
+// @version      0.6.34-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.33-worker";
+  const SCRIPT_VERSION = "0.6.34-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -4385,8 +4385,11 @@
 
     const dispatchChange = (el) => {
       if (!el) return;
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-      el.dispatchEvent(new Event("change", { bubbles: true }));
+      ["keydown", "keypress", "input", "keyup", "change"].forEach((t) => {
+        try {
+          el.dispatchEvent(new Event(t, { bubbles: true }));
+        } catch (e) {}
+      });
     };
 
     const writeField = (el, val) => {
@@ -4406,10 +4409,16 @@
         }
         return false;
       }
-      el.focus();
-      el.value = strVal;
+      try {
+        const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, "value");
+        if (setter && setter.set) setter.set.call(el, strVal);
+        else el.value = strVal;
+      } catch (e) {
+        el.value = strVal;
+      }
       dispatchChange(el);
-      return true;
+      return String(el.value) === strVal;
     };
 
     const fields = Array.from(document.querySelectorAll("input, select")).filter(isVisibleField);
@@ -4456,10 +4465,41 @@
     if (Number(apples) > 0 && writeField(applesEl, Math.floor(Number(apples)))) filledCount++;
     if (Number(wood) > 0 && writeField(woodEl, Math.floor(Number(wood)))) filledCount++;
 
+    try {
+      console.info("[FMZ] remplissage commerce", {
+        recipient: recipientEl && { name: recipientEl.name, id: recipientEl.id, placeholder: recipientEl.placeholder, value: recipientEl.value },
+        apples: applesEl && { name: applesEl.name, id: applesEl.id },
+        wood: woodEl && { name: woodEl.name, id: woodEl.id }
+      });
+    } catch (e) {}
+
     return {
       filledCount,
-      totalVisibleFields: fields.length
+      totalVisibleFields: fields.length,
+      recipientEl,
+      recipientOk: !!(recipientEl && String(recipientEl.value || "").trim())
     };
+  }
+
+  // Remplit, puis revérifie plusieurs fois (le site peut vider le champ après coup) ; à défaut, indique le pseudo à saisir
+  function fillCommerceWithRetries(data) {
+    const delays = [0, 250, 800, 1600, 3000];
+    delays.forEach((ms, i) => {
+      setTimeout(() => {
+        const res = fillCommerceFormFields(data);
+        if (i === 0 && res && res.filledCount > 0) {
+          lastCommerceMessage = `✓ Champs pré-remplis pour ${data.recipient || "destinataire"} (🪵 ${formatNumber(data.wood)} · 🍎 ${formatNumber(data.apples)}).`;
+          showImportedToast(`Formulaire pré-rempli (${data.recipient || "destinataire"})`);
+          renderGlobalBubble();
+        }
+        if (i === delays.length - 1 && data.recipient && !(res && res.recipientOk)) {
+          lastCommerceMessage = `⚠️ Destinataire non rempli : saisis « ${data.recipient} » (copié dans le presse-papiers).`;
+          showImportedToast(`Saisis le destinataire : ${data.recipient}`);
+          try { navigator.clipboard.writeText(String(data.recipient)); } catch (e) {}
+          renderGlobalBubble();
+        }
+      }, ms);
+    });
   }
 
   function consumePendingCommerceFillIfNeeded() {
@@ -4481,17 +4521,7 @@
 
     if (!data || Number(data.expiresAt || 0) < Date.now()) return;
 
-    const tryFill = () => {
-      const res = fillCommerceFormFields(data);
-      if (res && res.filledCount > 0) {
-        lastCommerceMessage = `✓ Champs pré-remplis pour ${data.recipient || "destinataire"} (🪵 ${formatNumber(data.wood)} · 🍎 ${formatNumber(data.apples)}).`;
-        showImportedToast(`Formulaire pré-rempli (${data.recipient || "destinataire"})`);
-        renderGlobalBubble();
-      }
-    };
-
-    tryFill();
-    setTimeout(tryFill, 250);
+    fillCommerceWithRetries(data);
   }
 
   function extractOngoingConvoysFromCommercePage() {
@@ -4994,7 +5024,7 @@
     queuePendingConvoyMatch({ requestId: r.id, recipient: destName, wood, apples });
 
     if (IS_COMMERCE) {
-      fillCommerceFormFields({ recipient: destName, apples, wood });
+      fillCommerceWithRetries({ recipient: destName, apples, wood });
       showImportedToast(`Champs remplis pour ${destName}`);
       return {
         ok: true,
