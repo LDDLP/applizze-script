@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.20-worker
+// @version      0.6.21-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.20-worker";
+  const SCRIPT_VERSION = "0.6.21-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -1190,6 +1190,55 @@
       bubble.title = title || "";
     };
 
+    // ---- Remplissage automatique de l'armée avec le max récupérable + bouton 50 % ----
+    const unitRows = () => Array.from(document.querySelectorAll("tr")).filter((tr) => {
+      if (tr.closest("#fmz-gb-root, #fmz-gb-left-dock")) return false;
+      const first = tr.querySelector("td, th");
+      return first && ATTACK_UNIT_LABELS.includes(foldName(first.textContent)) && tr.querySelector("input");
+    });
+    const rowInput = (tr) => Array.from(tr.querySelectorAll("input")).find((el) =>
+      !el.disabled && !["hidden", "submit", "button", "checkbox", "radio", "image", "reset"].includes(String(el.type || "text").toLowerCase()));
+    // Fourmis disponibles sur la ligne = somme des nombres affichés dans les cellules (terrain, fourmilière, loge…)
+    const rowAvailable = (tr) => Array.from(tr.cells || []).slice(1).reduce((sum, td) => {
+      if (td.querySelector("input")) return sum;
+      const t = (td.textContent || "").replace(/\s+/g, "");
+      return /^\d+$/.test(t) ? sum + Number(t) : sum;
+    }, 0);
+    const setInputValue = (el, v) => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+      setter.call(el, String(v));
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    };
+    const fillArmy = (amount) => {
+      let remaining = Math.max(0, Math.floor(amount));
+      unitRows().forEach((tr) => {
+        const input = rowInput(tr);
+        if (!input) return;
+        const avail = rowAvailable(tr);
+        const take = avail > 0 ? Math.min(avail, remaining) : 0;
+        if (avail > 0) setInputValue(input, take > 0 ? take : "");
+        remaining -= take;
+      });
+    };
+
+    let halfBtn = document.getElementById("fmz-attack-half-btn");
+    if (!halfBtn) {
+      halfBtn = document.createElement("button");
+      halfBtn.id = "fmz-attack-half-btn";
+      halfBtn.type = "button";
+      halfBtn.textContent = "50 %";
+      halfBtn.title = "Mettre la moitié du max récupérable dans l'armée";
+      halfBtn.style.cssText = "display:inline-block;vertical-align:middle;margin:4px 0 4px 8px;padding:5px 10px;border:1px solid #64748b;border-radius:8px;background:#172033;color:#f8fafc;font-size:12px;font-weight:700;cursor:pointer;";
+      halfBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const max = Number(bubble.dataset.fmzMax) || 0;
+        if (max > 0) fillArmy(Math.floor(max * 0.5));
+      });
+      bubble.insertAdjacentElement("afterend", halfBtn);
+    }
+
     const update = () => {
       const ants = getAttackPageArmyAnts();
       const arrivalAt = getAttackPageArrivalAt(target);
@@ -1202,6 +1251,7 @@
         return;
       }
 
+      bubble.dataset.fmzMax = "0";
       const result = evaluateSafeAttackTake(target, getDevUser(), 1e12, arrivalAt);
       if (result.outOfRange) {
         paint(
@@ -1219,6 +1269,13 @@
       if (!(max > 0)) {
         paint("bad", "✖ Rien à prendre<br><span style=\"font-weight:500\">Prise maximale nulle</span>", result.reason);
         return;
+      }
+
+      bubble.dataset.fmzMax = String(max);
+      if (!bubble.dataset.fmzAutoFilled) {
+        bubble.dataset.fmzAutoFilled = "1";
+        fillArmy(max);
+        setTimeout(update, 50);
       }
 
       const head = `✔ Arrivera · Flood max = <span style="color:#6ee7b7">${formatNumber(max)} cm²</span> en 1 attaque`;
@@ -4973,7 +5030,7 @@
 
       ${renderSectionBlock(
         "st_ranking",
-        `🏆 Classement TDC ${OWN_ALLIANCE_TAG}`,
+        "🏆",
         rankingList.length,
         rankingHtml,
         "out",
