@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.18-worker
+// @version      0.6.19-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.18-worker";
+  const SCRIPT_VERSION = "0.6.19-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -88,6 +88,12 @@
   let authUi = { open: false, mode: "login", busy: false, error: "", info: "", pseudo: "", pass: "", pass2: "", code: "" };
   let cachedWorkerToken = "";
   let loginPromise = null;
+  let silentLogin404Count = 0;
+
+  // Liste des joueurs de l'alliance, importée depuis l'API officielle de Fourmizzz via le Worker
+  const ROSTER_STORAGE_KEY = "fmz_alliance_roster_v1";
+  const ROSTER_REFRESH_MS = 60 * 60 * 1000;
+  let rosterState = { players: [], codeRequired: false, fetchedAt: 0, loading: false, fromServer: false, error: "" };
 
   const lastSentSig = {};
   const lastSentAt = {};
@@ -1378,8 +1384,12 @@
   function getPlayerCoordinates(pseudo) {
     const norm = normalizePseudo(pseudo);
     if (!norm) return null;
-    const player = DEFAULT_PLAYERS.find((p) => normalizePseudo(p.name) === norm);
-    if (!player || !Number.isFinite(Number(player.x)) || !Number.isFinite(Number(player.y))) return null;
+    let player = DEFAULT_PLAYERS.find((p) => normalizePseudo(p.name) === norm);
+    if (!player) {
+      const rp = rosterState.players.find((p) => normalizePseudo(p.pseudo) === norm);
+      if (rp) player = { x: rp.x, y: rp.y };
+    }
+    if (!player || player.x == null || player.y == null || !Number.isFinite(Number(player.x)) || !Number.isFinite(Number(player.y))) return null;
     return { x: Number(player.x), y: Number(player.y) };
   }
 
@@ -1515,6 +1525,81 @@
     nextRetryAt = 0;
   }
 
+  function rosterKey(raw) {
+    return String(raw || "").trim().toLowerCase();
+  }
+
+  function loadRosterFromCache() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(ROSTER_STORAGE_KEY) || "null");
+      if (raw && Array.isArray(raw.players) && raw.players.length) {
+        rosterState.players = raw.players;
+        rosterState.codeRequired = !!raw.codeRequired;
+        rosterState.fetchedAt = Number(raw.fetchedAt) || 0;
+      }
+    } catch (e) {}
+  }
+
+  function saveRosterToCache() {
+    try {
+      localStorage.setItem(ROSTER_STORAGE_KEY, JSON.stringify({
+        players: rosterState.players,
+        codeRequired: rosterState.codeRequired,
+        fetchedAt: rosterState.fetchedAt
+      }));
+    } catch (e) {}
+  }
+
+  // Les pseudos de l'alliance deviennent des membres connus du script (couleurs, règles d'attaque, etc.)
+  function applyRosterToScript() {
+    rosterState.players.forEach((p) => registerAllianceMemberPseudo(p && p.pseudo));
+  }
+
+  function getRosterPlayer(pseudo) {
+    const key = rosterKey(pseudo);
+    if (!key) return null;
+    return rosterState.players.find((p) => rosterKey(p.pseudo) === key) || null;
+  }
+
+  async function fetchAllianceRoster(force = false) {
+    if (rosterState.loading) return;
+    if (!force && rosterState.fromServer && Date.now() - rosterState.fetchedAt < 30 * 1000) return;
+    const baseUrl = String(WORKER_CONFIG.endpoint || "").replace(/\/+$/, "");
+    if (!baseUrl) return;
+
+    rosterState.loading = true;
+    rosterState.error = "";
+    if (authUi.open) { authCaptureInputs(); renderAuthPanel(); }
+
+    const res = await httpJsonRequest("GET", `${baseUrl}/api/auth/roster`);
+    rosterState.loading = false;
+
+    if (res.ok && res.data && Array.isArray(res.data.players) && res.data.players.length) {
+      rosterState.players = res.data.players;
+      rosterState.codeRequired = !!res.data.codeRequired;
+      rosterState.fetchedAt = Date.now();
+      rosterState.fromServer = true;
+      saveRosterToCache();
+      applyRosterToScript();
+    } else {
+      rosterState.error = (res && res.error) || "Liste de l'alliance indisponible";
+      // Secours : dernière liste connue, sinon la liste intégrée au script (statut d'inscription inconnu)
+      if (!rosterState.players.length) {
+        rosterState.players = DEFAULT_PLAYERS.map((p) => ({ pseudo: p.name, x: p.x, y: p.y }));
+      }
+    }
+    authSyncMode();
+    if (authUi.open) { authCaptureInputs(); renderAuthPanel(); }
+  }
+
+  // Compte déjà créé → connexion (mot de passe seul) ; pas encore de compte → création (mot de passe + confirmation)
+  function authSyncMode() {
+    const p = getRosterPlayer(authUi.pseudo);
+    if (!p) return;
+    if (p.registered === true) authUi.mode = "login";
+    else if (p.registered === false) authUi.mode = "register";
+  }
+
   function authCaptureInputs() {
     const el = (id) => document.getElementById(id);
     if (el("fmz-au-pseudo")) authUi.pseudo = el("fmz-au-pseudo").value;
@@ -1546,33 +1631,48 @@
         </div>`;
     }
 
-    const isReg = authUi.mode === "register";
-    return `
-      <div class="fmz-au-box">
-        ${head}
-        <div class="fmz-au-tabs">
-          <button id="fmz-au-tab-login" class="fmz-au-tab ${isReg ? "" : "active"}" type="button">Connexion</button>
-          <button id="fmz-au-tab-register" class="fmz-au-tab ${isReg ? "active" : ""}" type="button">Inscription</button>
-        </div>
-        <label class="fmz-au-label" for="fmz-au-pseudo">Pseudo en jeu</label>
-        <input id="fmz-au-pseudo" class="fmz-au-input" type="text" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Ton pseudo Fourmizzz">
-        <label class="fmz-au-label" for="fmz-au-pass">Mot de passe${isReg ? " (4 caractères minimum)" : ""}</label>
+    authSyncMode();
+    const chosen = getRosterPlayer(authUi.pseudo);
+    const isReg = authUi.mode === "register" && !!chosen;
+    const options = rosterState.players
+      .map((p) => `<option value="${esc(p.pseudo)}">${esc(p.pseudo)}${p.registered === false ? " (nouveau)" : ""}</option>`)
+      .join("");
+    const selectLabel = rosterState.loading && !rosterState.players.length ? "Chargement de la liste…" : "— Choisis ton pseudo —";
+    const warn = rosterState.error && !rosterState.fromServer
+      ? `<div class="fmz-au-msg err">Liste en ligne indisponible : liste de secours affichée.</div>`
+      : "";
+
+    const passBlock = !chosen ? "" : `
+        <label class="fmz-au-label" for="fmz-au-pass">${isReg ? "Crée ton mot de passe (4 caractères minimum)" : "Mot de passe"}</label>
         <input id="fmz-au-pass" class="fmz-au-input" type="password" autocomplete="${isReg ? "new-password" : "current-password"}" placeholder="Mot de passe">
         ${isReg ? `
         <label class="fmz-au-label" for="fmz-au-pass2">Confirmer le mot de passe</label>
         <input id="fmz-au-pass2" class="fmz-au-input" type="password" autocomplete="new-password" placeholder="Retape le mot de passe">
-        <label class="fmz-au-label" for="fmz-au-code">Code d'alliance (si un officier t'en a donné un)</label>
-        <input id="fmz-au-code" class="fmz-au-input" type="text" autocomplete="off" autocapitalize="off" placeholder="Optionnel">
-        ` : ""}
+        ${rosterState.codeRequired ? `
+        <label class="fmz-au-label" for="fmz-au-code">Code d'alliance</label>
+        <input id="fmz-au-code" class="fmz-au-input" type="text" autocomplete="off" autocapitalize="off" placeholder="Demande-le à un officier">
+        ` : ""}` : ""}
         ${msg}
         <button id="fmz-au-submit" class="fmz-au-btn primary" type="button" ${authUi.busy ? "disabled" : ""}>${
           authUi.busy ? "Patiente…" : (isReg ? "✓ Créer mon compte" : "🔑 Me connecter")
         }</button>
         <div class="fmz-au-hint">${
           isReg
-            ? "Choisis un mot de passe qui n'est pas celui de ton compte Fourmizzz : il est enregistré (chiffré) sur le serveur de l'alliance."
-            : "Pas encore de compte ? Va dans l'onglet Inscription."
-        }</div>
+            ? "Première connexion : choisis un mot de passe (pas celui de ton compte Fourmizzz). Ensuite, tu n'auras plus qu'à choisir ton pseudo et entrer ce mot de passe."
+            : "Une fois connecté, le script te reconnecte automatiquement : le mot de passe n'est plus redemandé."
+        }</div>`;
+
+    return `
+      <div class="fmz-au-box">
+        ${head}
+        <label class="fmz-au-label" for="fmz-au-pseudo">Pseudo en jeu</label>
+        <select id="fmz-au-pseudo" class="fmz-au-input">
+          <option value="">${selectLabel}</option>
+          ${options}
+        </select>
+        ${warn}
+        ${chosen ? "" : msg}
+        ${passBlock}
       </div>`;
   }
 
@@ -1588,6 +1688,21 @@
       wrap.id = "fmz-gb-auth";
       document.body.appendChild(wrap);
       wrap.addEventListener("click", handleAuthPanelClick);
+      wrap.addEventListener("change", (e) => {
+        if (e.target && e.target.id === "fmz-au-pseudo") {
+          authCaptureInputs();
+          authUi.error = "";
+          authUi.info = "";
+          authUi.pass = "";
+          authUi.pass2 = "";
+          authSyncMode();
+          renderAuthPanel();
+          setTimeout(() => {
+            const first = document.getElementById("fmz-au-pass");
+            if (first) first.focus();
+          }, 40);
+        }
+      });
       wrap.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && e.target && e.target.classList && e.target.classList.contains("fmz-au-input")) {
           e.preventDefault();
@@ -1614,7 +1729,10 @@
     else if (!authUi.pseudo && hasStoredDevUser()) authUi.pseudo = getDevUser();
     authUi.pass = "";
     authUi.pass2 = "";
+    if (!getRosterPlayer(authUi.pseudo)) authUi.pseudo = "";
+    authSyncMode();
     if (document.body) renderAuthPanel();
+    fetchAllianceRoster(false);
     setTimeout(() => {
       const first = document.getElementById(authUi.pseudo ? "fmz-au-pass" : "fmz-au-pseudo");
       if (first) first.focus();
@@ -1634,6 +1752,8 @@
   function maybeAutoOpenAuth() {
     if (authUi.open || getStoredToken()) return;
     if (!WORKER_CONFIG.enabled) return;
+    // Identifiants déjà mémorisés : la reconnexion silencieuse s'en occupe, on ne redemande rien
+    if (hasStoredDevUser() && getStoredPassword()) return;
     try {
       if (sessionStorage.getItem("fmz_auth_autoopen_done") === "1") return;
     } catch (e) {}
@@ -1654,14 +1774,14 @@
   async function authSubmit() {
     if (authUi.busy) return;
     authCaptureInputs();
+    authSyncMode();
     const isReg = authUi.mode === "register";
     const pseudo = String(authUi.pseudo || "").trim();
     const password = String(authUi.pass || "");
 
     authUi.error = "";
     authUi.info = "";
-    if (!pseudo) { authUi.error = "Entre ton pseudo."; renderAuthPanel(); return; }
-    if (pseudo.length > 40) { authUi.error = "Pseudo trop long (40 caractères maximum)."; renderAuthPanel(); return; }
+    if (!pseudo) { authUi.error = "Choisis ton pseudo dans la liste."; renderAuthPanel(); return; }
     if (!password) { authUi.error = "Entre ton mot de passe."; renderAuthPanel(); return; }
     if (isReg) {
       if (password.length < 4) { authUi.error = "Mot de passe trop court (4 caractères minimum)."; renderAuthPanel(); return; }
@@ -1682,6 +1802,9 @@
 
     if (res.ok && res.data && res.data.token) {
       const canonical = String((res.data.user && res.data.user.pseudo) || pseudo).trim() || pseudo;
+      const rp = getRosterPlayer(canonical);
+      if (rp) { rp.registered = true; saveRosterToCache(); }
+      silentLogin404Count = 0;
       // Nouvelle session : on repart d'un état propre, avec le pseudo officiel du serveur
       resetSyncMemory();
       forceSetDevUser(canonical);
@@ -1701,8 +1824,9 @@
       return;
     }
 
-    if (res.status === 409) authUi.mode = "login";
-    if (res.status === 404 && !isReg) authUi.mode = "register";
+    const rpErr = getRosterPlayer(pseudo);
+    if (res.status === 409) { authUi.mode = "login"; if (rpErr) rpErr.registered = true; }
+    if (res.status === 404 && !isReg) { authUi.mode = "register"; if (rpErr) rpErr.registered = false; }
     authUi.error = authErrorText(res, authUi.mode);
     authUi.pass = "";
     authUi.pass2 = "";
@@ -2121,8 +2245,17 @@
       return { ok: true, token: loginRes.data.token };
     }
 
-    if ((loginRes.status === 401 || loginRes.status === 404) && !configPassword) {
-      // Identifiants refusés (compte supprimé, mot de passe changé, KV vidé…) : on repart de zéro
+    if (loginRes.status === 404) {
+      // Le KV de Cloudflare met parfois quelques secondes à se propager : on n'efface rien tout de suite,
+      // et on ne redemande l'inscription qu'après plusieurs refus consécutifs.
+      silentLogin404Count++;
+    } else if (loginRes.status === 401) {
+      silentLogin404Count = 0;
+    }
+    const definitiveRefusal = loginRes.status === 401 || (loginRes.status === 404 && silentLogin404Count >= 3);
+    if (definitiveRefusal && !configPassword) {
+      // Identifiants refusés (compte supprimé, mot de passe changé…) : on repart de zéro
+      silentLogin404Count = 0;
       setStoredToken("");
       setStoredPassword("");
       openAuthPanel(
@@ -4412,6 +4545,8 @@
         background:#020617;color:#f8fafc;font-size:16px;margin:0;
       }
       #fmz-gb-auth .fmz-au-input:focus{outline:none;border-color:#22d3ee}
+      #fmz-gb-auth select.fmz-au-input{appearance:auto;-webkit-appearance:menulist;cursor:pointer}
+      #fmz-gb-auth select.fmz-au-input option{background:#020617;color:#f8fafc}
       #fmz-gb-auth .fmz-au-btn{
         width:100%;height:42px;margin-top:12px;border-radius:10px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;
         font:700 14px system-ui,sans-serif;cursor:pointer;
@@ -5903,6 +6038,9 @@
     window.__FMZ_GLOBAL_BUBBLE_BOOTED__ = true;
 
     const start = () => {
+      loadRosterFromCache();
+      applyRosterToScript();
+      if (Date.now() - rosterState.fetchedAt > ROSTER_REFRESH_MS) fetchAllianceRoster(false);
       runPageTick();
       checkScriptUpdate(false);
       pullFromWorker(true).finally(() => {
