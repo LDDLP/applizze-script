@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.32-worker
+// @version      0.6.33-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.32-worker";
+  const SCRIPT_VERSION = "0.6.33-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -4413,9 +4413,43 @@
     };
 
     const fields = Array.from(document.querySelectorAll("input, select")).filter(isVisibleField);
-    const recipientEl = fields[1] || null;
-    const applesEl = fields[2] || null;
-    const woodEl = fields[3] || null;
+
+    const ctxOf = (el) => {
+      const attrs = `${el.name || ""} ${el.id || ""} ${el.placeholder || ""} ${el.title || ""} ${el.getAttribute("aria-label") || ""}`.toLowerCase();
+      let near = "";
+      try {
+        if (el.labels && el.labels.length) near += " " + Array.from(el.labels).map((l) => l.textContent).join(" ");
+      } catch (e) {}
+      const cell = el.closest && el.closest("td, th, li, p");
+      const prevCell = cell && cell.previousElementSibling;
+      if (prevCell) near += " " + prevCell.textContent;
+      let p = el.previousSibling;
+      for (let n = 0; p && n < 3; n++, p = p.previousSibling) near += " " + (p.textContent || "");
+      return { attrs, text: near.toLowerCase().slice(0, 200) };
+    };
+    const RE_RECIPIENT = /destinataire|dest\b|pseudo|joueur|cible|recipient/;
+    const RE_APPLES = /pomme|nourri|food|apple/;
+    const RE_WOOD = /bois|mat[eé]riau|wood/;
+    const ctxs = new Map(fields.map((f) => [f, ctxOf(f)]));
+    const findField = (re, exclude) => {
+      const cand = fields.filter((f) => !exclude.includes(f));
+      return (
+        cand.find((f) => re.test(ctxs.get(f).attrs)) ||
+        cand.find((f) => re.test(ctxs.get(f).text)) ||
+        null
+      );
+    };
+    let applesEl = findField(RE_APPLES, []);
+    let woodEl = findField(RE_WOOD, [applesEl]);
+    let recipientEl = findField(RE_RECIPIENT, [applesEl, woodEl]);
+    if (!recipientEl) {
+      recipientEl =
+        fields.find((f) => f !== applesEl && f !== woodEl && f.tagName !== "SELECT" && /^(text|search|)$/.test(String(f.type || "").toLowerCase())) ||
+        fields[1] ||
+        null;
+    }
+    if (!applesEl) applesEl = fields[2] || null;
+    if (!woodEl) woodEl = fields[3] || null;
 
     let filledCount = 0;
     if (recipient && writeField(recipientEl, recipient)) filledCount++;
@@ -4621,9 +4655,9 @@
         }
         delete convoyDrafts[matchingReq.id];
         requestsChanged = true;
-        if (matchingReq.source === "forum" && matchingReq.forumUrl && samePseudo(fromName, senderName)) {
+        if (matchingReq.source === "forum" && samePseudo(fromName, senderName)) {
           forumRedirect = {
-            url: matchingReq.forumUrl,
+            url: forumTopicUrl(),
             requestId: matchingReq.id,
             text: buildForumReplyText({
               fromName: playerDisplayName(fromName),
@@ -4701,8 +4735,7 @@
   }
 
   function forumTopicUrl() {
-    const jt = forumTopicId();
-    return `${window.location.origin}/alliance.php?forum_menu${jt ? "&jt=" + jt : ""}`;
+    return `${window.location.origin}/alliance.php?forum_menu`;
   }
 
   function forumHash(str) {
@@ -4784,7 +4817,13 @@
         seenChanged = true;
 
         const known = findPlayerByPseudo(m.author);
-        const player = known && known.name ? known.name : m.author;
+        let player = known && known.name ? known.name : m.author;
+        if (!known) {
+          // innerText applique les majuscules du CSS : on récupère la vraie casse du pseudo
+          const el = Array.from(document.querySelectorAll("a, b, strong, span, td"))
+            .find((e) => e.children.length === 0 && String(e.textContent || "").trim().toLowerCase() === m.author.toLowerCase());
+          if (el) player = String(el.textContent).trim();
+        }
 
         // Déjà une demande ouverte identique (le joueur utilise le script) : on ne double pas
         const dup = convoyRequests.some(
@@ -4843,64 +4882,55 @@
     return txt;
   }
 
-  let forumReplyBusy = false;
   function consumePendingForumReply() {
-    if (!IS_FORUM || forumReplyBusy) return;
+    if (!IS_FORUM) return;
     let data = null;
     try {
       data = JSON.parse(localStorage.getItem(STORAGE_KEYS.pendingForumReply) || "null");
     } catch (e) {}
     if (!data) return;
-    if (Number(data.expiresAt || 0) < Date.now()) {
-      try { localStorage.removeItem(STORAGE_KEYS.pendingForumReply); } catch (e) {}
+    const clear = () => { try { localStorage.removeItem(STORAGE_KEYS.pendingForumReply); } catch (e) {} };
+    const save = () => { try { localStorage.setItem(STORAGE_KEYS.pendingForumReply, JSON.stringify(data)); } catch (e) {} };
+    const now = Date.now();
+    if (Number(data.expiresAt || 0) < now || Number(data.actions || 0) >= 12) { clear(); return; }
+    if (now - Number(data.lastActionAt || 0) < 1500) return; // on laisse la page réagir au clic précédent
+
+    const inScript = (el) => !!(el.closest && (el.closest("#fmz-gb-root") || el.closest("#fmz-gb-left-dock")));
+    const ta = Array.from(document.querySelectorAll("textarea")).find((t) => {
+      if (inScript(t)) return false;
+      const r = t.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    });
+    if (ta) {
+      ta.focus();
+      ta.value = String(data.text || "");
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+      ta.dispatchEvent(new Event("change", { bubbles: true }));
+      try { ta.scrollIntoView({ block: "center" }); } catch (e) {}
+      clear();
+      showImportedToast("Rapport de convoi pré-rempli : clique sur Envoyer");
       return;
     }
-    // Bon sujet ? (même identifiant jt)
-    let wantJt = "";
-    try { wantJt = new URL(data.url).searchParams.get("jt") || ""; } catch (e) {}
-    if (wantJt && wantJt !== forumTopicId()) return;
 
-    forumReplyBusy = true;
-    let tries = 0;
-    const findTextarea = () =>
-      Array.from(document.querySelectorAll("textarea")).find((t) => {
-        if (t.closest && (t.closest("#fmz-gb-root") || t.closest("#fmz-gb-left-dock"))) return false;
-        const r = t.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
-      });
-    const clickReply = () => {
-      const btn = Array.from(document.querySelectorAll("button, a, input[type=button], input[type=submit], span, div"))
-        .filter((el) => !(el.closest && (el.closest("#fmz-gb-root") || el.closest("#fmz-gb-left-dock"))))
-        .find((el) => el.children.length <= 2 && /^\s*répondre\s*$/i.test(el.value || el.textContent || ""));
-      if (btn) btn.click();
+    const findClickable = (re) =>
+      Array.from(document.querySelectorAll("a, button, input[type=button], input[type=submit], span, div, td, li, b"))
+        .filter((el) => !inScript(el))
+        .filter((el) => el.children.length === 0 || (el.children.length === 1 && el.firstElementChild.tagName === "IMG"))
+        .find((el) => re.test(String(el.value || el.textContent || "").replace(/\s+/g, " ").trim()));
+    const act = (el) => {
+      data.lastActionAt = now;
+      data.actions = Number(data.actions || 0) + 1;
+      save();
+      (el.closest("a, button, input") || el).click();
     };
-    const step = () => {
-      tries++;
-      let ta = findTextarea();
-      if (!ta && tries === 1) {
-        clickReply();
-        setTimeout(step, 400);
-        return;
-      }
-      if (ta) {
-        ta.focus();
-        ta.value = String(data.text || "");
-        ta.dispatchEvent(new Event("input", { bubbles: true }));
-        ta.dispatchEvent(new Event("change", { bubbles: true }));
-        try { ta.scrollIntoView({ block: "center" }); } catch (e) {}
-        try { localStorage.removeItem(STORAGE_KEYS.pendingForumReply); } catch (e) {}
-        showImportedToast("Rapport de convoi pré-rempli : clique sur Envoyer");
-        forumReplyBusy = false;
-        return;
-      }
-      if (tries < 25) {
-        if (tries % 5 === 0) clickReply();
-        setTimeout(step, 400);
-      } else {
-        forumReplyBusy = false;
-      }
-    };
-    step();
+
+    // Dans le sujet : « Répondre » ; dans l'onglet Convois : le sujet ; sinon : l'onglet « Convois »
+    const reply = findClickable(/^répondre$/i);
+    if (reply) return act(reply);
+    const topic = findClickable(/^demande\s+de\s+convois?$/i);
+    if (topic) return act(topic);
+    const tab = findClickable(/^convois$/i);
+    if (tab) return act(tab);
   }
 
   function createConvoyRequest({ wood, apples, note }) {
