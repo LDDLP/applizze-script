@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.36-worker
+// @version      0.6.37-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.36-worker";
+  const SCRIPT_VERSION = "0.6.37-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -63,6 +63,7 @@
     forumSeen: "fmz_forum_seen_v1",
     membersAuth: "fmz_members_auth_v1",
     launchedAttacks: "fmz_launched_attacks_v1",
+    deletedRequests: "fmz_deleted_requests_v1",
     devUser: "fmz_local_dev_user_v1",
     allianceTdc: "fmz_alliance_tdc_v1",
     allianceStats: "fmz_alliance_stats_v1",
@@ -3177,7 +3178,8 @@
     mergeRemoteConvoys(allMovements.filter((m) => m && m.type === "convoy"));
 
     if (Array.isArray(data.requests)) {
-      const remoteReqs = data.requests.map((r) => ({
+      const deletedIds = new Set(readDeletedRequestIds());
+      const remoteReqs = data.requests.filter((r) => r && !deletedIds.has(String(r.id))).map((r) => ({
         ...r,
         deliveries: Array.isArray(r.deliveries) ? r.deliveries : []
       }));
@@ -4915,7 +4917,8 @@
             url: forumTopicUrl(),
             requestId: matchingReq.id,
             text: buildForumReplyText({
-              fromName: playerDisplayName(fromName),
+              fromName: canonName(fromName),
+              toName: canonName(destName || matchingReq.player),
               wood: delivery.wood,
               apples: delivery.apples,
               arrivalAt: cv.arrivalAt,
@@ -5123,14 +5126,14 @@
     } catch (e) {}
   }
 
-  function buildForumReplyText({ fromName, wood, apples, arrivalAt, remaining }) {
+  function buildForumReplyText({ fromName, toName, wood, apples, arrivalAt, remaining }) {
     const d = new Date(Number(arrivalAt) || Date.now());
     const hh = String(d.getHours()).padStart(2, "0");
     const mm = String(d.getMinutes()).padStart(2, "0");
     const parts = [];
     if (wood > 0) parts.push(`${formatNumber(wood)} bois`);
     if (apples > 0) parts.push(`${formatNumber(apples)} pommes`);
-    let txt = `✅ Convoi envoyé par ${fromName} : ${parts.join(" + ")} (arrivée ${hh}h${mm})`;
+    let txt = `✅ Convoi envoyé par ${fromName} à ${toName || "?"} : ${parts.join(" + ")} (arrivée ${hh}h${mm})`;
     if (remaining && (remaining.wood > 0 || remaining.apples > 0)) {
       txt += ` — reste à livrer : ${formatNumber(remaining.wood)} bois / ${formatNumber(remaining.apples)} pommes`;
     }
@@ -5186,6 +5189,34 @@
     if (topic) return act(topic);
     const tab = findClickable(/^convois$/i);
     if (tab) return act(tab);
+  }
+
+  // ---------- Suppression d'une demande de convoi (administrateur) ----------
+  const CONVOY_ADMINS = ["deadkat"];
+  function isConvoyAdmin() {
+    return CONVOY_ADMINS.includes(normalizePseudo(getDevUser()));
+  }
+
+  function readDeletedRequestIds() {
+    try {
+      const a = JSON.parse(localStorage.getItem(STORAGE_KEYS.deletedRequests) || "[]");
+      return Array.isArray(a) ? a.map(String) : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function deleteConvoyRequest(reqId) {
+    const id = String(reqId);
+    convoyRequests = convoyRequests.filter((r) => r && String(r.id) !== id);
+    saveConvoyRequestsLocal();
+    // On retient l'identifiant : la demande ne revient pas si une synchro arrive avant la suppression côté serveur
+    try {
+      const ids = readDeletedRequestIds().filter((x) => x !== id);
+      ids.push(id);
+      localStorage.setItem(STORAGE_KEYS.deletedRequests, JSON.stringify(ids.slice(-100)));
+    } catch (e) {}
+    syncWithWorker({ kind: "requests", action: "delete", id }, false);
   }
 
   function createConvoyRequest({ wood, apples, note }) {
@@ -6214,6 +6245,7 @@
                 ${progHtml}
                 ${r.note ? `<div class="fmz-gb-sub">${esc(r.note)}</div>` : ""}
                 ${actionBlock}
+                ${isConvoyAdmin() ? `<div class="fmz-gb-actions"><button class="fmz-gb-btn" data-cv-act="delete" data-cv-id="${esc(r.id)}" type="button">🗑️ Supprimer la demande</button></div>` : ""}
               </div>
             `;
           })
@@ -6957,6 +6989,15 @@
       const act = cvActBtn.getAttribute("data-cv-act");
       const r = convoyRequests.find((item) => item.id === reqId);
       if (!r) return;
+      if (act === "delete") {
+        if (!isConvoyAdmin()) return;
+        if (!window.confirm(`Supprimer la demande de ${playerDisplayName(r.player)} (${formatNumber(r.wood)} bois · ${formatNumber(r.apples)} pommes) ?`)) return;
+        deleteConvoyRequest(reqId);
+        lastCommerceMessage = "🗑️ Demande supprimée.";
+        showImportedToast("Demande supprimée");
+        renderGlobalBubble(true);
+        return;
+      }
       const rem = reqRemaining(r);
       const card = target.closest("[data-cv-card]");
       const woodInp = card ? card.querySelector('[data-cv-df="wood"]') : null;
