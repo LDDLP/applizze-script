@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.27-worker
+// @version      0.6.28-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.27-worker";
+  const SCRIPT_VERSION = "0.6.28-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -1328,8 +1328,8 @@
       <div class="fmz-gb-head">
         <b>📈 Stats alliance ${OWN_ALLIANCE_TAG}</b>
         <div class="fmz-gb-head-actions">
-          <button id="fmz-gb-ap-back" class="fmz-gb-btn" type="button" title="Retour au tableau de bord">←</button>
-          <button id="fmz-gb-ap-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
+          <button id="fmz-gb-ap-back" class="fmz-gb-btn" type="button" title="Retour au tableau de bord">← Retour</button>
+          <button id="fmz-gb-ap-close" class="fmz-gb-btn" type="button" title="Réduire">Réduire ▾</button>
         </div>
       </div>
       <div class="fmz-gb-tabs fmz-ap-tabs">${tabsHtml}</div>
@@ -5118,6 +5118,54 @@
         border-radius:8px !important;vertical-align:top;
         -webkit-appearance:none;appearance:none;
       }
+
+      /* ---- Ergonomie : ce qui se touche a l'air touchable ---- */
+      #fmz-gb-root, #fmz-gb-left-dock{-webkit-tap-highlight-color:transparent}
+      .fmz-gb-fab, .fmz-gb-btn, .fmz-gb-tab, .fmz-gb-filter-btn, .fmz-gb-rank-btn{
+        transition:transform .08s ease,background-color .14s ease,border-color .14s ease,color .14s ease;
+      }
+      .fmz-gb-fab:active, .fmz-gb-btn:active, .fmz-gb-tab:active, .fmz-gb-filter-btn:active{transform:scale(.96)}
+      .fmz-gb-dock .fmz-gb-fab{
+        position:relative;min-height:36px;
+        box-shadow:0 4px 12px rgba(0,0,0,.45), inset 0 -2px 0 rgba(255,255,255,.08);
+      }
+      .fmz-gb-dock .fmz-gb-fab::before{
+        content:"▴";position:absolute;top:-10px;left:50%;transform:translateX(-50%);
+        font-size:10px;line-height:1;color:#67e8f9;opacity:.9;pointer-events:none;
+      }
+      .fmz-gb-dock .fmz-gb-fab.active::before{content:"▾"}
+      .fmz-gb-btn{min-height:30px;padding:5px 10px}
+      .fmz-gb-head{flex-wrap:wrap}
+      .fmz-gb-head-actions{margin-left:auto}
+      .fmz-gb-rank-btn{min-height:34px;border-radius:8px}
+      .fmz-gb-rank-btn:active{background:rgba(56,189,248,.14) !important}
+      .fmz-gb-go{color:#67e8f9;font-size:18px;line-height:1;font-weight:700;margin-left:2px;opacity:.9}
+      .fmz-gb-hint{font-size:11px;color:#94a3b8;margin:0 0 6px 2px}
+      .fmz-gb-sec-title{cursor:pointer}
+      /* Onglets des stats : défilables, avec un dégradé qui montre qu'il y a une suite */
+      .fmz-ap-tabs{
+        overflow-x:auto !important;overflow-y:hidden !important;scrollbar-width:none;-webkit-overflow-scrolling:touch;
+        -webkit-mask-image:linear-gradient(to right,#000 calc(100% - 30px),transparent);
+        mask-image:linear-gradient(to right,#000 calc(100% - 30px),transparent);
+      }
+      .fmz-ap-tabs::-webkit-scrollbar{display:none}
+      .fmz-ap-tabs.fmz-at-end{-webkit-mask-image:none;mask-image:none}
+      .fmz-ap-tabs .fmz-gb-tab{
+        flex:0 0 auto !important;min-width:92px !important;padding:0 12px !important;
+        overflow:visible !important;text-overflow:clip !important;
+      }
+      /* Mini-guide de premier lancement */
+      @keyframes fmzGuidePulse{
+        0%,100%{box-shadow:0 0 0 2px rgba(34,211,238,.9),0 0 10px rgba(34,211,238,.5)}
+        50%{box-shadow:0 0 0 4px rgba(34,211,238,.55),0 0 18px rgba(34,211,238,.8)}
+      }
+      #fmz-gb-guide-ring{position:fixed;z-index:10001;pointer-events:none;border-radius:999px;animation:fmzGuidePulse 1.3s infinite ease-in-out}
+      #fmz-gb-guide{
+        position:fixed;left:10px;right:10px;bottom:74px;z-index:10002;max-width:380px;margin:0 auto;box-sizing:border-box;
+        background:rgba(13,20,36,.98);color:#e2e8f0;border:1px solid rgba(56,189,248,.5);border-radius:14px;
+        padding:12px 14px;font:12px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;
+        box-shadow:0 10px 30px rgba(0,0,0,.55);
+      }
     `;
     (document.head || document.body).appendChild(style);
   }
@@ -5256,6 +5304,9 @@
 
     const rankingList = sanitizeRankingItems(rawRanking, playersFromMap);
 
+    const rankingHintHtml = rankingList.length
+      ? `<div class="fmz-gb-hint">👆 Touche un joueur pour ouvrir sa fiche</div>`
+      : "";
     const rankingHtml = !rankingList.length
       ? `<div class="fmz-gb-empty">Aucun classement ${OWN_ALLIANCE_TAG} disponible (ouvre la page Membres).</div>`
       : rankingList
@@ -5279,6 +5330,7 @@
                   <span class="fmz-gb-rank-right">
                     <span class="fmz-gb-cd">${formatNumber(item.tdc)} cm²</span>
                     <span class="fmz-gb-safe-dot ${dotClass}" aria-label="${esc(dotTitle)}" title="${esc(dotTitle)}"></span>
+                    <span class="fmz-gb-go" aria-hidden="true">›</span>
                   </span>
                 </button>
               </div>
@@ -5294,7 +5346,7 @@
         <b>📊 Tableau de bord ${OWN_ALLIANCE_TAG} · ${esc(devUser)}</b>
         <div class="fmz-gb-head-actions">
           <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
-          <button id="fmz-gb-st-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
+          <button id="fmz-gb-st-close" class="fmz-gb-btn" type="button" title="Réduire">Réduire ▾</button>
         </div>
       </div>
 
@@ -5309,13 +5361,13 @@
         <a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.membersUrl)}">📋 Membres ${OWN_ALLIANCE_TAG}</a>
       </div>
 
-      <button id="fmz-gb-ap-open" class="fmz-ap-open" type="button">📈 Stats alliance</button>
+      <button id="fmz-gb-ap-open" class="fmz-ap-open" type="button">📈 Stats alliance ›</button>
 
       ${renderSectionBlock(
         "st_ranking",
         "🏆",
         rankingList.length,
-        rankingHtml,
+        rankingHintHtml + rankingHtml,
         "out",
         !!collapsedMap.st_ranking
       )}
@@ -5469,7 +5521,7 @@
         <b>🛡️ Alliance · Attaques</b>
         <div class="fmz-gb-head-actions">
           <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
-          <button id="fmz-gb-al-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
+          <button id="fmz-gb-al-close" class="fmz-gb-btn" type="button" title="Réduire">Réduire ▾</button>
         </div>
       </div>
 
@@ -5633,7 +5685,7 @@
         <b>🚚 Convois · ${esc(devUser)}</b>
         <div class="fmz-gb-head-actions">
           <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
-          <button id="fmz-gb-cv-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
+          <button id="fmz-gb-cv-close" class="fmz-gb-btn" type="button" title="Réduire">Réduire ▾</button>
         </div>
       </div>
 
@@ -5797,7 +5849,7 @@
         <b>👤 Page joueur · ${pnHtml(displayName)}</b>
         <div class="fmz-gb-head-actions">
           <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
-          <button id="fmz-gb-pl-close" class="fmz-gb-btn" type="button" title="Fermer la fiche joueur">✕</button>
+          <button id="fmz-gb-pl-close" class="fmz-gb-btn" type="button" title="Fermer la fiche joueur">✕ Fermer</button>
         </div>
       </div>
 
@@ -5884,7 +5936,7 @@
       leftDock.innerHTML = `
         ${playerCardHtml}
         ${statsCardHtml}
-        <div class="fmz-gb-top-row">${buildAuthFabHtml()}${buildUpdateLinkHtml()}</div>
+        <div class="fmz-gb-top-row">${buildAuthFabHtml()}${buildUpdateLinkHtml()}<button id="fmz-gb-help-fab" class="fmz-gb-fab help" type="button" title="Aide : à quoi servent les boutons"><span>❓</span></button></div>
         <div class="fmz-gb-dock">
           <button id="fmz-gb-st-fab" class="fmz-gb-fab stats ${statsOpen ? "active" : ""}" type="button" title="Tableau de bord ${OWN_ALLIANCE_TAG}">
             <span>📊 ${OWN_ALLIANCE_TAG}</span>
@@ -5894,6 +5946,7 @@
           </button>
         </div>
       `;
+      refreshTabScrollHints();
     }
 
     const domeCount = myAttacks.length + myHunts.length + myConvoyTotal;
@@ -5961,9 +6014,9 @@
             <div class="fmz-gb-head">
               <b>🏛️ Dôme · ${esc(devUser)}</b>
               <div class="fmz-gb-head-actions">
-                <button id="fmz-gb-account-btn" class="fmz-gb-btn" type="button" title="Compte : connexion, inscription, déconnexion">🔐</button>
+                <button id="fmz-gb-account-btn" class="fmz-gb-btn" type="button" title="Compte : connexion, inscription, déconnexion">🔐 Compte</button>
                 <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
-                <button id="fmz-gb-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
+                <button id="fmz-gb-close" class="fmz-gb-btn" type="button" title="Réduire">Réduire ▾</button>
               </div>
             </div>
             <div class="fmz-gb-status-bar">
@@ -6061,6 +6114,10 @@
   function handleGlobalBubbleClick(e) {
     const target = e.target;
     if (!target || !target.closest) return;
+
+    if (target.closest("#fmz-guide-next")) { advanceGuide(); return; }
+    if (target.closest("#fmz-guide-skip")) { endGuide(); return; }
+    if (target.closest("#fmz-gb-help-fab")) { startGuide(true); return; }
 
     const secHeader = target.closest("[data-toggle-sec]");
     if (secHeader && secHeader.closest("#fmz-gb-card")) {
@@ -6359,10 +6416,10 @@
       isStatsBubbleOpen() || isPlayersBubbleOpen();
     if (!anyOpen) return;
     const path = typeof e.composedPath === "function" ? e.composedPath() : [];
-    const isOwnUi = (el) => el && el.id && (el.id === "fmz-gb-root" || el.id === "fmz-gb-left-dock" || el.id === "fmz-gb-auth");
+    const isOwnUi = (el) => el && el.id && (el.id === "fmz-gb-root" || el.id === "fmz-gb-left-dock" || el.id === "fmz-gb-auth" || el.id === "fmz-gb-guide");
     let inside = path.some(isOwnUi);
     if (!inside && !path.length && e.target && e.target.closest) {
-      inside = !!e.target.closest("#fmz-gb-root, #fmz-gb-left-dock");
+      inside = !!e.target.closest("#fmz-gb-root, #fmz-gb-left-dock, #fmz-gb-guide");
     }
     if (inside) return;
     setGlobalBubbleOpen(false);
@@ -6375,6 +6432,117 @@
     renderGlobalBubble(true);
   }
 
+  // ---- Onglets défilants : dégradé tant qu'il y a une suite, onglet actif centré ----
+  function refreshTabScrollHints() {
+    document.querySelectorAll(".fmz-ap-tabs").forEach((el) => {
+      if (!el.dataset.fmzCentered) {
+        el.dataset.fmzCentered = "1";
+        const act = el.querySelector(".fmz-gb-tab.active");
+        if (act) {
+          const a = act.getBoundingClientRect();
+          const c = el.getBoundingClientRect();
+          el.scrollLeft += (a.left + a.width / 2) - (c.left + c.width / 2);
+        }
+      }
+      el.classList.toggle("fmz-at-end", el.scrollLeft + el.clientWidth >= el.scrollWidth - 4);
+    });
+  }
+
+  // ---- Mini-guide de premier lancement (jamais bloquant, rouvrable avec le bouton ❓) ----
+  const GUIDE_KEY = "fmz_guide_seen_v1";
+  const GUIDE_STEPS = [
+    { sel: "#fmz-gb-st-fab", title: "📊 Tableau de bord", text: "Touche ici pour ouvrir le classement de l'alliance. Touche ensuite un joueur pour ouvrir sa fiche." },
+    { sel: "#fmz-gb-pl-fab", title: "👤 Joueur", text: "Ta fiche, ou celle d'un membre : combats et livraisons." },
+    { sel: "#fmz-gb-al-fab", title: "🛡️ Attaques", text: "Toutes les attaques de l'alliance, avec filtres, tri et compte à rebours." },
+    { sel: "#fmz-gb-cv-fab", title: "🚚 Convois", text: "Les demandes de ressources en cours et les livraisons." },
+    { sel: "#fmz-gb-fab", title: "🏛️ Dôme", text: "Tes chasses, tes attaques et tes convois en cours. Le ▴ au-dessus d'un bouton indique qu'il ouvre un panneau ; « Réduire ▾ » le referme. Le bouton ❓ rouvre ce guide." }
+  ];
+  let guideStep = -1;
+
+  function guideSeen() {
+    try { return localStorage.getItem(GUIDE_KEY) === "1"; } catch (e) { return false; }
+  }
+
+  function positionGuideRing() {
+    const ring = document.getElementById("fmz-gb-guide-ring");
+    if (!ring || guideStep < 0) return;
+    const step = GUIDE_STEPS[guideStep];
+    const el = step && document.querySelector(step.sel);
+    if (!el) { ring.style.display = "none"; return; }
+    const r = el.getBoundingClientRect();
+    ring.style.display = "block";
+    ring.style.left = (r.left - 4) + "px";
+    ring.style.top = (r.top - 4) + "px";
+    ring.style.width = (r.width + 8) + "px";
+    ring.style.height = (r.height + 8) + "px";
+  }
+
+  function renderGuide() {
+    let box = document.getElementById("fmz-gb-guide");
+    let ring = document.getElementById("fmz-gb-guide-ring");
+    if (guideStep < 0 || guideStep >= GUIDE_STEPS.length) {
+      if (box) box.remove();
+      if (ring) ring.remove();
+      return;
+    }
+    if (!document.body) return;
+    injectGlobalBubbleStyles();
+    if (!box) {
+      box = document.createElement("div");
+      box.id = "fmz-gb-guide";
+      document.body.appendChild(box);
+    }
+    if (!ring) {
+      ring = document.createElement("div");
+      ring.id = "fmz-gb-guide-ring";
+      document.body.appendChild(ring);
+    }
+    const s = GUIDE_STEPS[guideStep];
+    const last = guideStep === GUIDE_STEPS.length - 1;
+    box.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+        <b style="color:#f8fafc;font-size:13px">${esc(s.title)}</b>
+        <span style="color:#94a3b8;font-size:11px">${guideStep + 1}/${GUIDE_STEPS.length}</span>
+      </div>
+      <div style="margin:6px 0 10px">${esc(s.text)}</div>
+      <div style="display:flex;gap:8px;justify-content:flex-end">
+        <button id="fmz-guide-skip" class="fmz-gb-btn" type="button">Passer</button>
+        <button id="fmz-guide-next" class="fmz-gb-btn primary" type="button">${last ? "Compris ✓" : "Suivant ›"}</button>
+      </div>`;
+    positionGuideRing();
+  }
+
+  function startGuide(force = false) {
+    if (!force && guideSeen()) return false;
+    if (!document.getElementById("fmz-gb-st-fab")) return false;
+    guideStep = 0;
+    renderGuide();
+    return true;
+  }
+
+  function endGuide() {
+    guideStep = -1;
+    try { localStorage.setItem(GUIDE_KEY, "1"); } catch (e) {}
+    renderGuide();
+  }
+
+  function advanceGuide() {
+    guideStep++;
+    if (guideStep >= GUIDE_STEPS.length) { endGuide(); return; }
+    renderGuide();
+  }
+
+  // Premier lancement : on attend que la fenêtre de connexion soit fermée, sans jamais bloquer
+  function tryStartGuide(attempt = 0) {
+    if (guideSeen() || guideStep >= 0) return;
+    if (attempt > 10) return;
+    if (authUi.open || !document.getElementById("fmz-gb-st-fab")) {
+      setTimeout(() => tryStartGuide(attempt + 1), 4000);
+      return;
+    }
+    startGuide(false);
+  }
+
   function bindGlobalBubbleEvents() {
     if (document.body.dataset.fmzGbEventsBound === "1") return;
     document.body.dataset.fmzGbEventsBound = "1";
@@ -6383,6 +6551,8 @@
     document.addEventListener("input", handleGlobalBubbleChange);
     document.addEventListener("change", handleGlobalBubbleChange);
     document.addEventListener("keydown", handleGlobalBubbleKeydown);
+    document.addEventListener("scroll", refreshTabScrollHints, true);
+    window.addEventListener("resize", positionGuideRing);
   }
 
   function runPageTick() {
@@ -6390,6 +6560,8 @@
     removeLegacyRessourcesPanel();
     cleanAllianceTdcMap();
     if (!selectedPlayerKey) selectedPlayerKey = normalizePseudo(getDevUser());
+    refreshTabScrollHints();
+    if (guideStep >= 0) positionGuideRing();
     bindGlobalBubbleEvents();
 
     if (IS_HUNT_PAGE) reconcileHunts();
@@ -6440,6 +6612,7 @@
         });
       }
       setTimeout(maybeAutoOpenAuth, 1200);
+      setTimeout(() => tryStartGuide(0), 3500);
 
       ["pointerdown", "keydown", "touchstart", "scroll"].forEach((evName) => {
         window.addEventListener(evName, () => {
