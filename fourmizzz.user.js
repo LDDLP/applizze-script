@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.30-worker
+// @version      0.6.31-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.30-worker";
+  const SCRIPT_VERSION = "0.6.31-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -2002,9 +2002,9 @@
         ${isReg ? `
         <label class="fmz-au-label" for="fmz-au-pass2">Confirmer le mot de passe</label>
         <input id="fmz-au-pass2" class="fmz-au-input" type="password" autocomplete="new-password" placeholder="Retape le mot de passe">
-        ${rosterState.codeRequired ? `
-        <label class="fmz-au-label" for="fmz-au-code">Code d'alliance</label>
-        <input id="fmz-au-code" class="fmz-au-input" type="text" autocomplete="off" autocapitalize="off" placeholder="Demande-le à un officier">
+        ${(rosterState.codeRequired || (chosen && chosen.needsCode)) ? `
+        <label class="fmz-au-label" for="fmz-au-code">${chosen && chosen.needsCode ? "Mot de passe admin (pseudo réservé)" : "Code d'alliance"}</label>
+        <input id="fmz-au-code" class="fmz-au-input" type="text" autocomplete="off" autocapitalize="off" placeholder="${chosen && chosen.needsCode ? "Mot de passe administrateur" : "Demande-le à un officier"}">
         ` : ""}` : ""}
         ${msg}
         <button id="fmz-au-submit" class="fmz-au-btn primary" type="button" ${authUi.busy ? "disabled" : ""}>${
