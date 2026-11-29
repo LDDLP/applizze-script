@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.34-worker
+// @version      0.6.36-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.34-worker";
+  const SCRIPT_VERSION = "0.6.36-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -61,6 +61,8 @@
     pendingConvoyMatch: "fmz_pending_convoy_match_v1",
     pendingForumReply: "fmz_pending_forum_reply_v1",
     forumSeen: "fmz_forum_seen_v1",
+    membersAuth: "fmz_members_auth_v1",
+    launchedAttacks: "fmz_launched_attacks_v1",
     devUser: "fmz_local_dev_user_v1",
     allianceTdc: "fmz_alliance_tdc_v1",
     allianceStats: "fmz_alliance_stats_v1",
@@ -197,9 +199,9 @@
   let cardFlashUntil = 0;
 
   const DEFAULT_PLAYERS = [
-    { name: "Peps", x: 80, y: 52, va: 0 },
+    { name: "peps", x: 80, y: 52, va: 0 },
     { name: "Blue59", x: 27, y: 41, va: 0 },
-    { name: "Legrotteuh", x: 30, y: 43, va: 0 },
+    { name: "legrotteuh", x: 30, y: 43, va: 0 },
     { name: "Silas88", x: 2, y: 47, va: 0 },
     { name: "GrenouilleQc101", x: 95, y: 40, va: 0 },
     { name: "Hydci", x: 37, y: 41, va: 0 },
@@ -222,7 +224,58 @@
 
   const LDDLP_KEYS = new Set(DEFAULT_PLAYERS.map((p) => normalizePseudo(p.name)));
 
+  // Liste officielle des membres = celle de la page Membres (partagée via le worker).
+  function readMembersAuth() {
+    try {
+      const a = JSON.parse(localStorage.getItem(STORAGE_KEYS.membersAuth) || "null");
+      if (a && Array.isArray(a.names) && a.names.length) return a;
+    } catch (e) {}
+    return null;
+  }
+
+  // Pseudo avec sa vraie casse (celle de la page Membres)
+  function canonName(name) {
+    const clean = playerDisplayName(name);
+    const auth = readMembersAuth();
+    if (!auth) return clean;
+    const key = normalizePseudo(clean);
+    const hit = auth.names.find((n) => normalizePseudo(n) === key);
+    return hit ? playerDisplayName(hit) : clean;
+  }
+
+  function applyMembersAuth(names) {
+    const clean = (Array.isArray(names) ? names : [])
+      .map((n) => playerDisplayName(n))
+      .filter((n) => isCleanPlayerName(n));
+    if (!clean.length) return false;
+    const prev = readMembersAuth();
+    const sig = (arr) => JSON.stringify(arr.slice().sort());
+    if (prev && sig(prev.names) === sig(clean)) return false;
+    try {
+      localStorage.setItem(STORAGE_KEYS.membersAuth, JSON.stringify({ names: clean, at: Date.now() }));
+    } catch (e) {}
+    const keys = new Set(clean.map(normalizePseudo));
+    // Les anciens membres disparaissent des données locales
+    try {
+      const map = readAllianceTdcMap();
+      let changed = false;
+      for (const k of Object.keys(map)) {
+        if (!k.startsWith("_") && !keys.has(k)) { delete map[k]; changed = true; }
+      }
+      if (changed) writeAllianceTdcMap(map);
+      const stats = readAllianceStats();
+      if (stats && Array.isArray(stats.topPlayers)) {
+        stats.topPlayers = stats.topPlayers.filter((p) => keys.has(normalizePseudo(p && (p.name || p.pseudo || p.player))));
+        stats.memberCount = stats.topPlayers.length;
+        writeAllianceStats(stats);
+      }
+    } catch (e) {}
+    return true;
+  }
+
   function getKnownAllianceKeys() {
+    const auth = readMembersAuth();
+    if (auth) return new Set(auth.names.map(normalizePseudo));
     // Uniquement la liste intégrée + les pseudos enregistrés explicitement (roster / page Membres LDDLP).
     // On ne relit plus le localStorage (tdc / stats) : c'était une boucle qui gardait les joueurs parasites.
     const keys = new Set(LDDLP_KEYS);
@@ -238,6 +291,8 @@
     if (!isCleanPlayerName(clean)) return false;
     const norm = normalizePseudo(clean);
     if (!norm) return false;
+    const auth = readMembersAuth();
+    if (auth) return auth.names.some((n) => normalizePseudo(n) === norm); // liste officielle : on n'ajoute plus rien
     if (!LDDLP_KEYS.has(norm)) {
       LDDLP_KEYS.add(norm);
       try {
@@ -3097,6 +3152,10 @@
 
     if (data.unchanged) return false;
 
+    if (Array.isArray(data.members) && data.members.length) {
+      applyMembersAuth(data.members);
+    }
+
     if (Array.isArray(data.players)) {
       ingestRemotePlayersTdc(data.players);
     } else if (data.state && Array.isArray(data.state.players)) {
@@ -3354,6 +3413,20 @@
     }
     lastMembersTableSig = currentSig;
 
+    const scannedNames = {};
+    for (const tbl of tables) {
+      const hdr = Array.from((tbl.rows[0] && tbl.rows[0].cells) || []).map((c) => (c.innerText || "").replace(/\s+/g, " ").trim().toLowerCase());
+      const pIdx = hdr.findIndex((h) => h.includes("pseudo") || h.includes("joueur") || h.includes("membre"));
+      if (pIdx < 0) continue;
+      Array.from(tbl.rows).slice(1).forEach((row) => {
+        const cell = row.cells && row.cells[pIdx];
+        const raw = cell ? (cell.innerText || "").replace(/\s+/g, " ").trim() : "";
+        if (raw && isCleanPlayerName(raw)) scannedNames[normalizePseudo(raw)] = playerDisplayName(raw);
+      });
+    }
+    const scannedList = Object.values(scannedNames);
+    if (scannedList.length) applyMembersAuth(scannedList);
+
     const map = cleanAllianceTdcMap();
     const now = Date.now();
     let count = 0;
@@ -3439,7 +3512,7 @@
             updatedAt: prof.updatedAt || now
           };
         });
-      syncWithWorker({ kind: "players", alliance: OWN_ALLIANCE_TAG, players: playersList }, "lddlp_players");
+      syncWithWorker({ kind: "players", alliance: OWN_ALLIANCE_TAG, players: playersList, members: scannedList }, "lddlp_players");
       if (statsPayload) {
         syncWithWorker({ kind: "stats", alliance: OWN_ALLIANCE_TAG, stats: statsPayload }, "lddlp_stats");
       }
@@ -3998,6 +4071,146 @@
     showImportedToast(message);
   }
 
+  // ---------- Attaques lancées : on retient l'armée envoyée au clic sur « Attaquer » ----------
+  // Utile quand l'armée est masquée dans « Attaque(s) en cours » (script d'un joueur) : le script reprend
+  // alors les fourmis réellement envoyées pour calculer la règle 50–300 %, la prise max, etc.
+  function readLaunches() {
+    try {
+      const a = JSON.parse(localStorage.getItem(STORAGE_KEYS.launchedAttacks) || "[]");
+      return Array.isArray(a) ? a : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function writeLaunches(arr) {
+    try {
+      localStorage.setItem(STORAGE_KEYS.launchedAttacks, JSON.stringify(arr.slice(-40)));
+    } catch (e) {}
+  }
+
+  function launchKindKey(k) {
+    return String(k || "")
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^a-z]/g, "");
+  }
+
+  function pruneLaunches(list, now) {
+    // Rattachée à une attaque : on la garde jusqu'à l'arrivée ; sinon 15 min (attaque refusée par le jeu, par ex.)
+    return list.filter((l) => l && (l.arrivalAt > 0 ? l.arrivalAt + 60000 > now : now - Number(l.launchedAt || 0) < 15 * 60 * 1000));
+  }
+
+  let lastLaunchCaptureSig = "";
+  let lastLaunchCaptureAt = 0;
+
+  function captureAttackLaunch(buttonLabel) {
+    const lm = String(buttonLabel || "").match(/^\s*attaquer\s+(.+?)\s*!?\s*$/i);
+    if (!lm) return;
+    const target = playerDisplayName(lm[1]);
+    const targetPseudo = normalizePseudo(target);
+    if (!targetPseudo) return;
+
+    // Lieu visé
+    let targetKind = "";
+    const sel = Array.from(document.querySelectorAll("select")).find((el) => {
+      if (el.closest && (el.closest("#fmz-gb-root") || el.closest("#fmz-gb-left-dock"))) return false;
+      return Array.from(el.options).some((o) => /terrain|fourmili|d[oô]me/i.test(o.textContent || ""));
+    });
+    if (sel && sel.selectedIndex >= 0) {
+      const t = String(sel.options[sel.selectedIndex].textContent || "");
+      if (/terrain/i.test(t)) targetKind = "Terrain de chasse";
+      else if (/fourmili/i.test(t)) targetKind = "Fourmilière";
+      else if (/d[oô]me/i.test(t)) targetKind = "Dôme";
+    }
+
+    // Armée envoyée (champs de la colonne « Armée »)
+    const troops = [];
+    document.querySelectorAll("tr").forEach((tr) => {
+      if (tr.closest && (tr.closest("#fmz-gb-root") || tr.closest("#fmz-gb-left-dock"))) return;
+      const input = tr.querySelector("input[type=text], input[type=number], input:not([type])");
+      const first = tr.cells && tr.cells[0];
+      if (!input || !first) return;
+      const qty = parseFrInt(input.value);
+      const name = String(first.innerText || "").replace(/\s+/g, " ").trim();
+      if (qty && qty > 0 && name) troops.push({ quantity: qty, name });
+    });
+    const ants = troops.reduce((sum, t) => sum + t.quantity, 0);
+    if (ants <= 0) return;
+
+    const sig = `${targetPseudo}|${targetKind}|${ants}`;
+    const now = Date.now();
+    if (sig === lastLaunchCaptureSig && now - lastLaunchCaptureAt < 3000) return; // clic + submit = un seul enregistrement
+    lastLaunchCaptureSig = sig;
+    lastLaunchCaptureAt = now;
+
+    const list = pruneLaunches(readLaunches(), now);
+    list.push({
+      id: now + "_" + Math.floor(Math.random() * 1e6),
+      target,
+      targetPseudo,
+      targetKind,
+      troops,
+      ants,
+      launchedAt: now,
+      arrivalAt: 0
+    });
+    writeLaunches(list);
+    showImportedToast(`Attaque enregistrée : ${formatNumber(ants)} fourmis → ${target}`);
+  }
+
+  // Rattache une attaque vue dans « Attaque(s) en cours » à un lancement mémorisé
+  function matchLaunchForAttack(item, now) {
+    const original = readLaunches();
+    const list = pruneLaunches(original, now);
+    const sameTarget = (l) =>
+      l.targetPseudo === item.targetPseudo &&
+      (!l.targetKind || !item.targetKind || launchKindKey(l.targetKind) === launchKindKey(item.targetKind));
+
+    let hit = list.find((l) => l.arrivalAt > 0 && sameTarget(l) && Math.abs(l.arrivalAt - item.arrivalAt) <= 180000) || null;
+    let changed = list.length !== original.length;
+    if (!hit) {
+      const cand = list
+        .filter((l) => !l.arrivalAt && sameTarget(l) && Number(l.launchedAt) <= item.arrivalAt && (item.ants <= 0 || l.ants === item.ants))
+        .sort((a, b) => a.launchedAt - b.launchedAt)[0];
+      if (cand) {
+        cand.arrivalAt = item.arrivalAt;
+        hit = cand;
+        changed = true;
+      }
+    }
+    if (changed) writeLaunches(list);
+    return hit;
+  }
+
+  let attackLaunchBound = false;
+  function bindAttackLaunchCapture() {
+    if (attackLaunchBound || !IS_ATTACK_PAGE) return;
+    attackLaunchBound = true;
+    document.addEventListener(
+      "click",
+      (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest("input[type=submit], input[type=button], button") : null;
+        if (!btn) return;
+        const label = String(btn.value || btn.textContent || "");
+        if (/^\s*attaquer\s+\S/i.test(label)) captureAttackLaunch(label);
+      },
+      true
+    );
+    document.addEventListener(
+      "submit",
+      (e) => {
+        const f = e.target;
+        if (!f || !f.querySelector) return;
+        const btn = f.querySelector("input[type=submit], button[type=submit], button:not([type])");
+        const label = String((btn && (btn.value || btn.textContent)) || "");
+        if (/^\s*attaquer\s+\S/i.test(label)) captureAttackLaunch(label);
+      },
+      true
+    );
+  }
+
   function extractAttacksFromArmeePage() {
     const now = Date.now();
     const attackerName = getDevUser();
@@ -4041,7 +4254,7 @@
       if (!targetPseudo) return;
 
       const troopLine = blk.find((l) => /troupes\s+en\s+attaques?\s*:/i.test(l)) || "";
-      const troops = parseTroopsList(troopLine);
+      let troops = parseTroopsList(troopLine);
       let totalAnts = troops.reduce((sum, t) => sum + (Number(t.quantity) || 0), 0);
       if (totalAnts <= 0) {
         const antMatch = blk.join(" ").match(/([\d\s\u00a0.,]+)\s+fourmis?\b/i);
@@ -4055,6 +4268,16 @@
       const arrivalLabel = arrivalMatch ? arrivalMatch[1] : "";
 
       const arrivalAt = computeArrivalTimestamp(remSec, now, existingArrivals);
+
+      // Armée masquée sur la page : on reprend les fourmis envoyées au lancement
+      let antsSource = "";
+      const launched = matchLaunchForAttack({ targetPseudo, targetKind, arrivalAt, ants: totalAnts }, now);
+      if (launched && totalAnts <= 0) {
+        troops = launched.troops.map((t) => ({ quantity: t.quantity, name: t.name }));
+        totalAnts = launched.ants;
+        antsSource = "lancement";
+      }
+
       const sig = buildStableSig(
         [
           normalizePseudo(attackerName),
@@ -4076,6 +4299,7 @@
         targetKind,
         troops,
         ants: totalAnts,
+        antsSource,
         arrivalLabel,
         rawText: blk.join(" "),
         detectedAt: now,
@@ -4120,6 +4344,7 @@
           targetKind: item.targetKind || prev.targetKind,
           troops: item.troops.length ? item.troops : prev.troops,
           ants: item.ants || prev.ants,
+          antsSource: item.antsSource || prev.antsSource || "",
           arrivalLabel: item.arrivalLabel || prev.arrivalLabel,
           rawText: item.rawText || prev.rawText || "",
           arrivalAt: diff < 180000 ? prev.arrivalAt : item.arrivalAt,
@@ -4847,7 +5072,7 @@
         seenChanged = true;
 
         const known = findPlayerByPseudo(m.author);
-        let player = known && known.name ? known.name : m.author;
+        let player = canonName(known && known.name ? known.name : m.author);
         if (!known) {
           // innerText applique les majuscules du CSS : on récupère la vraie casse du pseudo
           const el = Array.from(document.querySelectorAll("a, b, strong, span, td"))
@@ -5607,7 +5832,7 @@
     if (Array.isArray(rawList)) {
       for (const item of rawList) {
         if (!item || typeof item !== "object") continue;
-        const pName = playerDisplayName(String(item.name || item.pseudo || item.player || "").trim());
+        const pName = canonName(String(item.name || item.pseudo || item.player || "").trim());
         if (!isCleanPlayerName(pName)) continue;
         if (!isKnownAllianceMemberName(pName)) continue;
         const pVal = item.tdc ?? item.terrain ?? item.value ?? item.score ?? 0;
@@ -5666,7 +5891,7 @@
       )
       .map(([, v]) => ({
         key: normalizePseudo(playerDisplayName(v.pseudo)),
-        name: playerDisplayName(v.pseudo),
+        name: canonName(v.pseudo),
         tdc: Math.floor(v.tdc)
       }))
       .sort((a, b) => b.tdc - a.tdc);
@@ -5677,7 +5902,11 @@
       (stats && Array.isArray(stats.items) && stats.items) ||
       [];
 
-    const rankingList = sanitizeRankingItems(rawRanking, playersFromMap);
+    // Scan de la page Membres récent : ses chiffres priment sur les stats partagées (potentiellement plus anciennes)
+    const freshLocalScan = Object.values(tdcMap).some(
+      (v) => v && v.source === "alliance_page" && now - Number(v.updatedAt || 0) < 10 * 60 * 1000
+    );
+    const rankingList = sanitizeRankingItems(freshLocalScan ? [] : rawRanking, playersFromMap);
 
     const rankingHintHtml = rankingList.length
       ? `<div class="fmz-gb-hint">👆 Touche un joueur pour ouvrir sa fiche</div>`
@@ -6935,6 +7164,7 @@
     document.addEventListener("keydown", handleGlobalBubbleKeydown);
     document.addEventListener("scroll", refreshTabScrollHints, true);
     window.addEventListener("resize", positionGuideRing);
+    bindAttackLaunchCapture();
   }
 
   function runPageTick() {
