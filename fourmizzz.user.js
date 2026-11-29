@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.16-worker
+// @version      0.6.17-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.16-worker";
+  const SCRIPT_VERSION = "0.6.17-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -2634,9 +2634,9 @@
   const RANK_MAP_KEY = "fmz_member_ranks_v1";
   const RANK_LABELS = { C: "Chasseurs", G: "Greniers", P: "Passeurs", R: "Recrues" };
   const RANK_PAGE_STYLE = {
-    G: { color: "#00c957", weight: "800", shadow: "0 0 1px #00381a, 0 1px 2px rgba(0,0,0,.35)" },
-    P: { color: "#ff8c00", weight: "800", shadow: "0 0 1px #4a2800, 0 1px 2px rgba(0,0,0,.35)" },
-    C: { color: "#ff2400", weight: "800", shadow: "0 0 1px #4a0900, 0 1px 2px rgba(0,0,0,.30)" },
+    G: { color: "#00c957", weight: "400", shadow: "0 0 1px #00381a, 0 1px 2px rgba(0,0,0,.35)" },
+    P: { color: "#ff8c00", weight: "400", shadow: "0 0 1px #4a2800, 0 1px 2px rgba(0,0,0,.35)" },
+    C: { color: "#ff2400", weight: "400", shadow: "0 0 1px #4a0900, 0 1px 2px rgba(0,0,0,.30)" },
     R: { color: "#707070", weight: "400", shadow: "none" }
   };
 
@@ -2688,12 +2688,26 @@
     return r && r.t ? r : null;
   }
 
-  // Pseudo prêt à afficher dans l'interface du script, coloré selon son rang (sinon texte simple).
+  // Grade affiché à gauche du pseudo : [G1], [P2], [C], [R] (recrue)
+  function rankBadgeText(r) {
+    if (!r || !r.t) return "";
+    if (r.t === "G" || r.t === "P") return `[${r.tag}]`;
+    if (r.t === "R") return "[R]";
+    return `[${r.t}]`;
+  }
+
+  // Version texte brut (messages, confirmations) : "[P1] Pseudo"
+  function rankPrefix(name) {
+    const b = rankBadgeText(rankOf(name));
+    return b ? b + " " : "";
+  }
+
+  // Pseudo prêt à afficher dans l'interface du script : "[P1] Pseudo", coloré selon son rang (sinon texte simple).
   function pnHtml(name) {
     const r = rankOf(name);
     if (!r) return esc(name);
     const label = RANK_LABELS[r.t] + (r.t === "G" || r.t === "P" ? " · " + r.tag : "");
-    return `<span class="fmz-rk fmz-rk-${r.t}" title="${esc(label)}">${esc(name)}</span>`;
+    return `<span class="fmz-rk fmz-rk-${r.t}" title="${esc(label)}">${esc(rankBadgeText(r))} ${esc(name)}</span>`;
   }
 
   function memberTableCols(tbl) {
@@ -2734,7 +2748,7 @@
     el.innerHTML =
       item("G", "Greniers") + item("P", "Passeurs") + item("C", "Chasseurs") + item("R", "Recrues") +
       (counts.other ? `<span style="color:#555">● Sans tag ${counts.other}</span>` : "") +
-      `<span style="margin-left:auto;color:#333"><b>${total}</b> membres</span>`;
+      `<span style="margin-left:auto;color:#333">${total} membres</span>`;
   }
 
   let lastRanksSig = "";
@@ -3257,7 +3271,7 @@
         if (!involvesMe) continue;
 
         newlyFailing.push(
-          `• ${playerDisplayName(atk.attacker)} → ${playerDisplayName(atk.target)} (${afterEv.failReason}, TDC ${formatNumber(afterEv.attacker.before)} vs ${formatNumber(afterEv.target.before)} cm²)`
+          `• ${rankPrefix(atk.attacker)}${playerDisplayName(atk.attacker)} → ${rankPrefix(atk.target)}${playerDisplayName(atk.target)} (${afterEv.failReason}, TDC ${formatNumber(afterEv.attacker.before)} vs ${formatNumber(afterEv.target.before)} cm²)`
         );
       }
 
@@ -4198,18 +4212,18 @@
 
   function formatTdcChangeBadge(label, beforeVal, afterVal, deltaVal) {
     if (beforeVal == null || beforeVal <= 0) {
-      return `<span class="fmz-gb-tdc-delta fmz-gb-tdc-flat">${esc(label)} : ?</span>`;
+      return `<span class="fmz-gb-tdc-delta fmz-gb-tdc-flat">${pnHtml(label)} : ?</span>`;
     }
     const cleanAfter = afterVal != null ? afterVal : beforeVal;
     const rawDelta = deltaVal !== undefined && deltaVal !== null ? deltaVal : (cleanAfter - beforeVal);
     if (rawDelta === 0 || beforeVal === cleanAfter) {
-      return `<span class="fmz-gb-tdc-delta fmz-gb-tdc-flat">${esc(label)} : ${formatNumber(beforeVal)} (0)</span>`;
+      return `<span class="fmz-gb-tdc-delta fmz-gb-tdc-flat">${pnHtml(label)} : ${formatNumber(beforeVal)} (0)</span>`;
     }
     const isGain = rawDelta > 0;
     const cls = isGain ? "fmz-gb-tdc-up" : "fmz-gb-tdc-down";
     const sign = isGain ? "+" : "-";
     const diffAbs = Math.abs(rawDelta);
-    return `<span class="fmz-gb-tdc-delta ${cls}">${esc(label)} : ${formatNumber(beforeVal)} → ${formatNumber(cleanAfter)} (${sign}${formatNumber(diffAbs)})</span>`;
+    return `<span class="fmz-gb-tdc-delta ${cls}">${pnHtml(label)} : ${formatNumber(beforeVal)} → ${formatNumber(cleanAfter)} (${sign}${formatNumber(diffAbs)})</span>`;
   }
 
   function injectGlobalBubbleStyles() {
@@ -4601,7 +4615,7 @@
       .fmz-gb-safe-dot.na{background:#64748b;border-color:#cbd5e1}
       .fmz-gb-presence{flex:none;font-size:11px;font-weight:500;color:#94a3b8;white-space:nowrap}
       .fmz-gb-presence.on{color:#34d399}
-      .fmz-rk{font-weight:700}
+      .fmz-rk{font-weight:400}
       .fmz-rk-G{color:#1de98b}
       .fmz-rk-P{color:#ffa726}
       .fmz-rk-C{color:#ff4d3a}
