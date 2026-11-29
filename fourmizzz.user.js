@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.31-worker
+// @version      0.6.32-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.31-worker";
+  const SCRIPT_VERSION = "0.6.32-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -37,6 +37,7 @@
   const IS_CONSTRUCTION = PATH.includes("construction.php");
   const IS_LABORATOIRE = PATH.includes("laboratoire.php");
   const IS_REINE = PATH.includes("reine.php");
+  const IS_FORUM = PATH.includes("alliance.php") && /(?:^|[?&])forum_menu(?:[=&]|$)/.test(SEARCH);
 
   const OWN_ALLIANCE_TAG = "LDDLP";
 
@@ -58,6 +59,8 @@
     convoyLog: "fmz_local_convoy_log_v1",
     pendingCommerceFill: "fmz_pending_commerce_fill_v1",
     pendingConvoyMatch: "fmz_pending_convoy_match_v1",
+    pendingForumReply: "fmz_pending_forum_reply_v1",
+    forumSeen: "fmz_forum_seen_v1",
     devUser: "fmz_local_dev_user_v1",
     allianceTdc: "fmz_alliance_tdc_v1",
     allianceStats: "fmz_alliance_stats_v1",
@@ -4199,6 +4202,7 @@
   }
 
   function isOwnRequest(r, currentUser) {
+    if (r && r.source === "forum") return samePseudo(r.player, currentUser);
     return samePseudo(r && r.player, currentUser) || samePseudo(r && r.createdBy, currentUser);
   }
 
@@ -4555,6 +4559,7 @@
     writeJsonArray(STORAGE_KEYS.movements, dedupedMovements);
 
     let requestsChanged = false;
+    let forumRedirect = null;
     for (const cv of newlyDetected) {
       const fromName = (cv.from && cv.from.name) || cv.createdBy || senderName;
       const fromNorm = normalizePseudo(fromName);
@@ -4616,6 +4621,19 @@
         }
         delete convoyDrafts[matchingReq.id];
         requestsChanged = true;
+        if (matchingReq.source === "forum" && matchingReq.forumUrl && samePseudo(fromName, senderName)) {
+          forumRedirect = {
+            url: matchingReq.forumUrl,
+            requestId: matchingReq.id,
+            text: buildForumReplyText({
+              fromName: playerDisplayName(fromName),
+              wood: delivery.wood,
+              apples: delivery.apples,
+              arrivalAt: cv.arrivalAt,
+              remaining: leftAfter
+            })
+          };
+        }
         syncWithWorker(
           {
             kind: "requests",
@@ -4657,10 +4675,232 @@
       lastCommerceMessage = `✓ ${newlyDetected.length} convoi(s) importé(s) depuis la page Commerce.`;
     }
 
+    if (forumRedirect) {
+      queuePendingForumReply(forumRedirect);
+      showImportedToast("Convoi envoyé : retour au forum…");
+      setTimeout(() => { window.location.href = forumRedirect.url; }, 1200);
+    }
+
     const snapshotKey = detected.map((c) => convoyDedupeKey(c)).sort().join("||");
     if (newlyDetected.length > 0 || snapshotKey !== lastCommerceSnapshotKey) {
       lastCommerceSnapshotKey = snapshotKey;
     }
+  }
+
+
+  // ---------- Forum : demandes de convois postées par les joueurs sans le script ----------
+  const FORUM_DATE_RE = /^\d{1,2}\s+[a-zéèêûôîàç]+\.?\s+à\s+\d{1,2}h\d{2}$/i;
+  const FORUM_STOP_RE = /^(?:répondre|général|convois|flood)\b/i;
+
+  function forumTopicId() {
+    try {
+      return new URLSearchParams(window.location.search).get("jt") || "";
+    } catch (e) {
+      return "";
+    }
+  }
+
+  function forumTopicUrl() {
+    const jt = forumTopicId();
+    return `${window.location.origin}/alliance.php?forum_menu${jt ? "&jt=" + jt : ""}`;
+  }
+
+  function forumHash(str) {
+    let h = 5381;
+    for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) >>> 0;
+    return h.toString(36);
+  }
+
+  // « Bois 1 000 000 / pommes 500 000 » (ordre libre, espaces/points acceptés comme séparateurs de milliers)
+  function parseForumResources(text) {
+    const NUM = "(\\d[\\d \\u00a0\\u202f.]*)";
+    const toInt = (m) => (m ? parseInt(String(m[1]).replace(/\D/g, ""), 10) || 0 : 0);
+    const wood = toInt(new RegExp("bois\\s*:?\\s*" + NUM, "i").exec(text));
+    const apples = toInt(new RegExp("pommes?\\s*:?\\s*" + NUM, "i").exec(text));
+    return { wood, apples };
+  }
+
+  function extractForumMessages() {
+    const text = (document.body && document.body.innerText) || "";
+    const lines = text.split(/\n+/).map((l) => l.trim()).filter(Boolean);
+    const messages = [];
+    let cur = null;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (FORUM_DATE_RE.test(line) && i > 0) {
+        if (cur) messages.push(cur);
+        cur = { author: lines[i - 1], date: line, body: [] };
+        continue;
+      }
+      if (!cur) continue;
+      if (FORUM_STOP_RE.test(line)) {
+        messages.push(cur);
+        cur = null;
+        continue;
+      }
+      cur.body.push(line);
+    }
+    if (cur) messages.push(cur);
+    return messages.map((m) => ({ ...m, body: m.body.join("\n") }));
+  }
+
+  function readForumSeen() {
+    try {
+      const a = JSON.parse(localStorage.getItem(STORAGE_KEYS.forumSeen) || "[]");
+      return Array.isArray(a) ? a : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function writeForumSeen(arr) {
+    try {
+      localStorage.setItem(STORAGE_KEYS.forumSeen, JSON.stringify(arr.slice(-300)));
+    } catch (e) {}
+  }
+
+  let forumScanBusy = false;
+  function scanForumConvoyRequests() {
+    if (!IS_FORUM || forumScanBusy) return;
+    const jt = forumTopicId();
+    if (!jt) return;
+    const pageText = (document.body && document.body.innerText) || "";
+    // On ne lit que les sujets « Demande de convois »
+    if (!/demande\s+de\s+convois?/i.test(pageText)) return;
+
+    forumScanBusy = true;
+    try {
+      const seen = readForumSeen();
+      let seenChanged = false;
+      for (const m of extractForumMessages()) {
+        if (/formulaire|exemple|ci-dessous|convoi\s+envoy/i.test(m.body)) continue; // consignes + rapports déjà postés
+        const { wood, apples } = parseForumResources(m.body);
+        if (wood <= 0 && apples <= 0) continue;
+        if (!isCleanPlayerName(m.author)) continue;
+
+        const key = `${jt}|${normalizePseudo(m.author)}|${m.date}|${wood}|${apples}`;
+        if (seen.includes(key)) continue;
+        seen.push(key);
+        seenChanged = true;
+
+        const known = findPlayerByPseudo(m.author);
+        const player = known && known.name ? known.name : m.author;
+
+        // Déjà une demande ouverte identique (le joueur utilise le script) : on ne double pas
+        const dup = convoyRequests.some(
+          (r) => r && r.status !== "done" && samePseudo(r.player, player) &&
+            Number(r.wood || 0) === wood && Number(r.apples || 0) === apples
+        );
+        if (dup) continue;
+
+        const newReq = {
+          id: "forum_" + forumHash(key),
+          player,
+          wood,
+          apples,
+          note: "Forum",
+          source: "forum",
+          forumUrl: forumTopicUrl(),
+          forumKey: key,
+          status: "open",
+          deliveries: [],
+          createdAt: Date.now(),
+          createdBy: getDevUser(),
+          _pending: true
+        };
+        if (convoyRequests.some((r) => r && String(r.id) === newReq.id)) continue;
+        convoyRequests.push(newReq);
+        saveConvoyRequestsLocal();
+        syncWithWorker({ kind: "requests", action: "create", request: newReq }, false);
+        showImportedToast(`Demande forum de ${player} ajoutée`);
+      }
+      if (seenChanged) writeForumSeen(seen);
+    } finally {
+      forumScanBusy = false;
+    }
+  }
+
+  function queuePendingForumReply({ url, text, requestId }) {
+    try {
+      localStorage.setItem(
+        STORAGE_KEYS.pendingForumReply,
+        JSON.stringify({ url, text, requestId: String(requestId || ""), expiresAt: Date.now() + 5 * 60 * 1000 })
+      );
+    } catch (e) {}
+  }
+
+  function buildForumReplyText({ fromName, wood, apples, arrivalAt, remaining }) {
+    const d = new Date(Number(arrivalAt) || Date.now());
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const parts = [];
+    if (wood > 0) parts.push(`${formatNumber(wood)} bois`);
+    if (apples > 0) parts.push(`${formatNumber(apples)} pommes`);
+    let txt = `✅ Convoi envoyé par ${fromName} : ${parts.join(" + ")} (arrivée ${hh}h${mm})`;
+    if (remaining && (remaining.wood > 0 || remaining.apples > 0)) {
+      txt += ` — reste à livrer : ${formatNumber(remaining.wood)} bois / ${formatNumber(remaining.apples)} pommes`;
+    }
+    return txt;
+  }
+
+  let forumReplyBusy = false;
+  function consumePendingForumReply() {
+    if (!IS_FORUM || forumReplyBusy) return;
+    let data = null;
+    try {
+      data = JSON.parse(localStorage.getItem(STORAGE_KEYS.pendingForumReply) || "null");
+    } catch (e) {}
+    if (!data) return;
+    if (Number(data.expiresAt || 0) < Date.now()) {
+      try { localStorage.removeItem(STORAGE_KEYS.pendingForumReply); } catch (e) {}
+      return;
+    }
+    // Bon sujet ? (même identifiant jt)
+    let wantJt = "";
+    try { wantJt = new URL(data.url).searchParams.get("jt") || ""; } catch (e) {}
+    if (wantJt && wantJt !== forumTopicId()) return;
+
+    forumReplyBusy = true;
+    let tries = 0;
+    const findTextarea = () =>
+      Array.from(document.querySelectorAll("textarea")).find((t) => {
+        if (t.closest && (t.closest("#fmz-gb-root") || t.closest("#fmz-gb-left-dock"))) return false;
+        const r = t.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+    const clickReply = () => {
+      const btn = Array.from(document.querySelectorAll("button, a, input[type=button], input[type=submit], span, div"))
+        .filter((el) => !(el.closest && (el.closest("#fmz-gb-root") || el.closest("#fmz-gb-left-dock"))))
+        .find((el) => el.children.length <= 2 && /^\s*répondre\s*$/i.test(el.value || el.textContent || ""));
+      if (btn) btn.click();
+    };
+    const step = () => {
+      tries++;
+      let ta = findTextarea();
+      if (!ta && tries === 1) {
+        clickReply();
+        setTimeout(step, 400);
+        return;
+      }
+      if (ta) {
+        ta.focus();
+        ta.value = String(data.text || "");
+        ta.dispatchEvent(new Event("input", { bubbles: true }));
+        ta.dispatchEvent(new Event("change", { bubbles: true }));
+        try { ta.scrollIntoView({ block: "center" }); } catch (e) {}
+        try { localStorage.removeItem(STORAGE_KEYS.pendingForumReply); } catch (e) {}
+        showImportedToast("Rapport de convoi pré-rempli : clique sur Envoyer");
+        forumReplyBusy = false;
+        return;
+      }
+      if (tries < 25) {
+        if (tries % 5 === 0) clickReply();
+        setTimeout(step, 400);
+      } else {
+        forumReplyBusy = false;
+      }
+    };
+    step();
   }
 
   function createConvoyRequest({ wood, apples, note }) {
@@ -6660,6 +6900,10 @@
     if (IS_CONSTRUCTION) scrapeConstructionPage();
     if (IS_LABORATOIRE) scrapeLaboratoirePage();
     if (IS_REINE) scrapeReinePage();
+    if (IS_FORUM) {
+      scanForumConvoyRequests();
+      consumePendingForumReply();
+    }
     scrapeAllianceMembersTdc();
     applyMemberRanks();
     try { recordAllianceHistory(); } catch (e) {}
