@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.22-worker
+// @version      0.6.26-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.22-worker";
+  const SCRIPT_VERSION = "0.6.26-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -49,6 +49,7 @@
   const STORAGE_KEYS = {
     hunts: "fmz_local_hunts_v1",
     huntHistory: "fmz_local_hunt_history_v1",
+    allianceHistory: "fmz_alliance_history_v1",
     huntBenchmarks: "fmz_local_hunt_benchmarks_v1",
     attacks: "fmz_local_attacks_v1",
     movements: "fmz_local_movements_v1",
@@ -94,6 +95,12 @@
   const ROSTER_STORAGE_KEY = "fmz_alliance_roster_v1";
   const ROSTER_REFRESH_MS = 60 * 60 * 1000;
   let rosterState = { players: [], codeRequired: false, fetchedAt: 0, loading: false, fromServer: false, error: "" };
+
+  // Espacement minimal entre deux envois du même type (moins d'écritures côté Worker / KV).
+  // Les données les plus changeantes (TDC, stats) ne partent qu'une fois toutes les 30 min ; le dernier état est toujours envoyé.
+  const SEND_MIN_GAP_MS = { players: 30 * 60 * 1000, stats: 30 * 60 * 1000, hunts: 45000, attacks: 45000 };
+  const pendingSends = {};
+  const pendingTimers = {};
 
   const lastSentSig = {};
   const lastSentAt = {};
@@ -148,11 +155,28 @@
   let nextRetryAt = 0;
   const RETRY_DELAY_MS = 60 * 1000;
   let lastSyncUpdatedAt = 0;
+  const PULL_STATE_KEY = "fmz_last_pull_v1";
+  function loadPullState() {
+    try {
+      const v = JSON.parse(localStorage.getItem(PULL_STATE_KEY) || "null");
+      if (v && Number(v.at) > 0) return { at: Number(v.at), updatedAt: Number(v.updatedAt) || 0 };
+    } catch (e) {}
+    return { at: 0, updatedAt: 0 };
+  }
+  function savePullState() {
+    try { localStorage.setItem(PULL_STATE_KEY, JSON.stringify({ at: Date.now(), updatedAt: lastSyncUpdatedAt })); } catch (e) {}
+  }
+  function clearPullState() {
+    try { localStorage.removeItem(PULL_STATE_KEY); } catch (e) {}
+  }
   let syncStatus = { state: "idle", label: "Prêt", at: 0 };
   let allianceAttackFilter = "all";
   let allianceAttackSort = "time";
   let selectedPlayerKey = "";
   let selectedPlayerTab = "combats";
+  let allianceStatsPageOpen = false;
+  let allianceStatsTab = "hunts";
+  let historyRev = 0;
   let buildingHubTab = "buildings";
   let updateAvailableInfo = { available: false, remoteVersion: "" };
 
@@ -438,7 +462,7 @@
       setStoredPassword("");
       promptedThisLoad = false;
       clearSentSigs();
-      lastSyncUpdatedAt = 0;
+      lastSyncUpdatedAt = 0; clearPullState();
       nextRetryAt = 0;
     }
     return clean;
@@ -1132,6 +1156,178 @@
     return broken.sort((a, b) => Number(a.item.arrivalAt || 0) - Number(b.item.arrivalAt || 0));
   }
 
+  // ---- Historique local (30 jours) pour la page « Stats alliance » ----
+  // Le script ne garde que les mouvements en cours : chaque chasse / attaque / convoi vu est donc
+  // enregistré ici dès qu'il apparaît, et compte dans les stats une fois arrivé.
+  const HISTORY_DAYS = 30;
+  let lastHistoryRecordAt = 0;
+
+  function readAllianceHistory() {
+    try {
+      const h = JSON.parse(localStorage.getItem(STORAGE_KEYS.allianceHistory) || "null");
+      if (h && typeof h === "object" && h.events && typeof h.events === "object") return h;
+    } catch (e) {}
+    return { since: Date.now(), events: {} };
+  }
+
+  function recordAllianceHistory(force = false) {
+    const now = Date.now();
+    if (!force && now - lastHistoryRecordAt < 4000) return;
+    lastHistoryRecordAt = now;
+    const hist = readAllianceHistory();
+    const ev = hist.events;
+    let changed = false;
+
+    // Un événement encore à venir est mis à jour ; une fois arrivé, il est figé.
+    const upsert = (id, e) => {
+      const old = ev[id];
+      if (old && Number(old.at) <= now) return;
+      if (old && JSON.stringify(old) === JSON.stringify(e)) return;
+      ev[id] = e;
+      changed = true;
+    };
+
+    // Chasses terminées déjà archivées par le script
+    readJsonArray(STORAGE_KEYS.huntHistory).forEach((h) => {
+      if (!h) return;
+      const at = Number(h.finishedAt || h.arrivalAt || 0);
+      if (!at || at > now || !(Number(h.area) > 0)) return;
+      const id = "h:" + String(h.sig || h.id);
+      if (ev[id]) return;
+      ev[id] = { k: "h", p: playerDisplayName(h.player), v: Math.floor(Number(h.area)), at };
+      changed = true;
+    });
+
+    getAllActiveHunts(now).forEach((h) => {
+      const at = Number(h.arrivalAt || 0);
+      if (!at || !(Number(h.area) > 0)) return;
+      upsert("h:" + String(h.sig || h.id), { k: "h", p: playerDisplayName(h.player), v: Math.floor(Number(h.area)), at });
+    });
+
+    const chains = getTdcChains();
+    getAllAllianceAttacks(now).forEach((a) => {
+      const at = Number(a.arrivalAt || 0);
+      if (!at) return;
+      const r = chains.attacks.get(String(a.sig || a.id));
+      const known = !!(r && r.target && r.target.before != null && r.target.before > 0);
+      upsert("a:" + String(a.sig || a.id), {
+        k: "a",
+        p: playerDisplayName(a.attacker),
+        t: playerDisplayName(a.target),
+        n: Math.max(0, getAttackSentAnts(a)),
+        at,
+        f: known && r.willFail ? 1 : 0,
+        u: known ? 0 : 1,
+        v: known && !r.willFail ? Math.floor(r.taken || 0) : 0
+      });
+    });
+
+    readJsonArray(STORAGE_KEYS.movements).forEach((m) => {
+      if (!m || m.type !== "convoy") return;
+      const at = Number(m.arrivalAt || 0);
+      if (!at) return;
+      upsert("c:" + convoyDedupeKey(m), {
+        k: "c",
+        p: playerDisplayName((m.from && m.from.name) || m.createdBy || ""),
+        t: playerDisplayName((m.to && m.to.name) || ""),
+        w: Number(m.wood) || 0,
+        n: Number(m.apples) || 0,
+        at
+      });
+    });
+
+    const limit = now - (HISTORY_DAYS + 1) * 86400000;
+    Object.keys(ev).forEach((id) => {
+      if (Number(ev[id].at) < limit) { delete ev[id]; changed = true; }
+    });
+
+    if (changed) {
+      historyRev++;
+      try { localStorage.setItem(STORAGE_KEYS.allianceHistory, JSON.stringify(hist)); } catch (e) {}
+    }
+  }
+
+  const ALLIANCE_STATS_TABS = [
+    { key: "hunts", label: "🏹 Chassé", title: "Total terrain chassé", unit: " cm²", color: "#34d399" },
+    { key: "atk_ok", label: "✅ Réussies", title: "Attaques réussies", unit: "", color: "#38bdf8" },
+    { key: "atk_fail", label: "❌ Échouées", title: "Attaques échouées", unit: "", color: "#f87171" },
+    { key: "flood", label: "🌊 Floods", title: "TDC pris par les floods", unit: " cm²", color: "#a78bfa" },
+    { key: "cv_sent", label: "🚚 Envoyés", title: "Convois envoyés", unit: "", color: "#fbbf24" },
+    { key: "cv_recv", label: "📦 Reçus", title: "Convois reçus", unit: "", color: "#fb923c" }
+  ];
+
+  function computeAllianceStats(tabKey, now = Date.now()) {
+    const hist = readAllianceHistory();
+    const from = now - HISTORY_DAYS * 86400000;
+    const knownKeys = getKnownAllianceKeys();
+    const useKnown = knownKeys && knownKeys.size > 0;
+    const totals = new Map();
+    let events = 0;
+    const add = (name, val) => {
+      const key = normalizePseudo(name);
+      if (!key || !(val > 0)) return;
+      if (useKnown && !knownKeys.has(key)) return;
+      const cur = totals.get(key) || { name: playerDisplayName(name), value: 0 };
+      cur.value += val;
+      totals.set(key, cur);
+    };
+    Object.values(hist.events).forEach((e) => {
+      const at = Number(e.at);
+      if (!(at <= now && at >= from)) return;
+      events++;
+      if (tabKey === "hunts" && e.k === "h") add(e.p, e.v);
+      else if (tabKey === "atk_ok" && e.k === "a" && !e.u && !e.f) add(e.p, 1);
+      else if (tabKey === "atk_fail" && e.k === "a" && e.f) add(e.p, 1);
+      else if (tabKey === "flood" && e.k === "a" && !e.u && !e.f) add(e.p, e.v);
+      else if (tabKey === "cv_sent" && e.k === "c") add(e.p, 1);
+      else if (tabKey === "cv_recv" && e.k === "c") add(e.t, 1);
+    });
+    return {
+      rows: Array.from(totals.values()).sort((a, b) => b.value - a.value),
+      since: Number(hist.since) || now
+    };
+  }
+
+  function buildAllianceStatsPageHtml(devUser, now) {
+    const tab = ALLIANCE_STATS_TABS.find((t) => t.key === allianceStatsTab) || ALLIANCE_STATS_TABS[0];
+    const data = computeAllianceStats(tab.key, now);
+    const max = data.rows.reduce((m, r) => Math.max(m, r.value), 0) || 1;
+    const total = data.rows.reduce((sum, r) => sum + r.value, 0);
+    const sinceTxt = new Date(data.since).toLocaleDateString("fr-FR", { day: "2-digit", month: "2-digit" });
+
+    const tabsHtml = ALLIANCE_STATS_TABS.map((t) =>
+      `<button class="fmz-gb-tab ${t.key === tab.key ? "active" : ""}" data-ap-tab="${t.key}" type="button">${t.label}</button>`
+    ).join("");
+
+    const chartHtml = !data.rows.length
+      ? `<div class="fmz-gb-empty">Aucune donnée pour l'instant. L'historique se remplit au fil des chasses, attaques et convois vus par le script.</div>`
+      : data.rows.map((r, idx) => {
+          const pct = Math.max(3, Math.round((r.value / max) * 100));
+          return `
+            <div class="fmz-ap-row">
+              <div class="fmz-ap-label"><span>${idx + 1}. ${pnHtml(r.name)}</span><b>${formatNumber(r.value)}${tab.unit}</b></div>
+              <div class="fmz-ap-track"><div class="fmz-ap-bar" style="width:${pct}%;background:${tab.color}"></div></div>
+            </div>`;
+        }).join("");
+
+    return `
+      <div class="fmz-gb-head">
+        <b>📈 Stats alliance ${OWN_ALLIANCE_TAG}</b>
+        <div class="fmz-gb-head-actions">
+          <button id="fmz-gb-ap-back" class="fmz-gb-btn" type="button" title="Retour au tableau de bord">←</button>
+          <button id="fmz-gb-ap-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
+        </div>
+      </div>
+      <div class="fmz-gb-tabs fmz-ap-tabs">${tabsHtml}</div>
+      <div class="fmz-gb-summary">
+        <b>${tab.title}</b> · ${HISTORY_DAYS} derniers jours<br>
+        Total : <b>${formatNumber(total)}${tab.unit}</b><br>
+        <span style="color:#94a3b8">Historique enregistré depuis le ${sinceTxt}${tab.key === "atk_ok" || tab.key === "atk_fail" || tab.key === "flood" ? " · réussite calculée par la simulation du script (règle 50–300 %)" : ""}</span>
+      </div>
+      ${chartHtml}
+    `;
+  }
+
   function getAttackPageTargetPseudo() {
     if (!IS_ENNEMIE || !document.body) return "";
     const text = document.body.innerText || "";
@@ -1614,7 +1810,7 @@
 
   function resetSyncMemory() {
     clearSentSigs();
-    lastSyncUpdatedAt = 0;
+    lastSyncUpdatedAt = 0; clearPullState();
     nextRetryAt = 0;
   }
 
@@ -1957,7 +2153,7 @@
     setStoredPassword("");
     promptedThisLoad = false;
     clearSentSigs();
-    lastSyncUpdatedAt = 0;
+    lastSyncUpdatedAt = 0; clearPullState();
     nextRetryAt = 0;
     if (newPseudo && String(newPseudo).trim()) {
       try {
@@ -2408,6 +2604,23 @@
       }
     }
 
+    const minGap = SEND_MIN_GAP_MS[kind] || 0;
+    if (cacheKey && minGap > 0) {
+      const sinceLast = Date.now() - (lastSentAt[cacheKey] || 0);
+      if (sinceLast < minGap) {
+        pendingSends[cacheKey] = { payload, dedupKey };
+        if (!pendingTimers[cacheKey]) {
+          pendingTimers[cacheKey] = setTimeout(() => {
+            pendingTimers[cacheKey] = null;
+            const pending = pendingSends[cacheKey];
+            delete pendingSends[cacheKey];
+            if (pending) syncWithWorker(pending.payload, pending.dedupKey);
+          }, minGap - sinceLast + 200);
+        }
+        return { ok: true, mode: "throttled" };
+      }
+    }
+
     if (Date.now() < nextRetryAt) {
       setSyncState("backoff", "Pause synchro");
       return { ok: false, mode: "backoff", error: "Nouvel essai différé" };
@@ -2655,7 +2868,7 @@
   async function pullPresence(baseUrl, token, force = false) {
     // La présence n'est affichée que dans la bulle Stats : inutile de l'interroger en arrière-plan.
     if (!force && !isStatsBubbleOpen()) return;
-    if (Date.now() - presenceFetchedAt < (force ? 15000 : 5 * 60 * 1000)) return;
+    if (Date.now() - presenceFetchedAt < 30 * 60 * 1000) return;
     presenceFetchedAt = Date.now();
     const res = await httpJsonRequest("GET", `${baseUrl}/api/presence`, undefined, token);
     if (!res.ok || !res.data || res.data.ok !== true) return;
@@ -2701,8 +2914,8 @@
   }
 
   // ---- Cadence de synchro adaptative -------------------------------------------------
-  // Urgent (déplacement imminent) : 15 s · demandes de convoi ouvertes : 30 s · calme : 60 s puis 2 min
-  // Onglet caché : 5 min (resynchro immédiate au retour). Les compte à rebours restent 100 % locaux.
+  // Urgent (déplacement imminent) : 45 s · demandes de convoi ouvertes : 90 s · calme : 3 min puis 10 min
+  // Inactif 10 min : 10 min · onglet caché : 15 min (resynchro immédiate au retour). Les compte à rebours restent 100 % locaux.
   let unchangedStreak = 0;
   let lastPullAt = 0;
   let pullTimer = null;
@@ -2721,13 +2934,19 @@
     return false;
   }
 
+  // Dernière action de l'utilisateur : un onglet laissé ouvert sans toucher interroge beaucoup moins le Worker.
+  let lastUserActivityAt = Date.now();
+  const IDLE_AFTER_MS = 10 * 60 * 1000;
+
   function computeSyncDelay() {
-    if (document.hidden) return 5 * 60 * 1000;
+    if (document.hidden) return 15 * 60 * 1000;
     const now = Date.now();
-    if (hasUrgentMovement(now)) return 15000;
+    const idle = now - lastUserActivityAt > IDLE_AFTER_MS;
+    if (hasUrgentMovement(now)) return idle ? 90000 : 45000;
+    if (idle) return 10 * 60 * 1000;
     const hasOpenRequest = Array.isArray(convoyRequests) && convoyRequests.some((r) => r && r.status !== "done");
-    if (hasOpenRequest) return unchangedStreak >= 4 ? 60000 : 30000;
-    return unchangedStreak >= 4 ? 120000 : 60000;
+    if (hasOpenRequest) return unchangedStreak >= 4 ? 180000 : 90000;
+    return unchangedStreak >= 4 ? 10 * 60 * 1000 : 3 * 60 * 1000;
   }
 
   function schedulePull(delay) {
@@ -2797,6 +3016,8 @@
     setSyncState("ok", "Synchro OK");
     const data = res.data || {};
     lastPullAt = Date.now();
+    if (typeof data.updatedAt === "number") lastSyncUpdatedAt = data.updatedAt;
+    savePullState();
     if (data.unchanged) unchangedStreak++;
     else unchangedStreak = 0;
 
@@ -4841,6 +5062,12 @@
       .fmz-rk-P{color:#ffa726}
       .fmz-rk-C{color:#ff4d3a}
       .fmz-rk-R{color:#9ca3af;font-weight:400}
+      .fmz-ap-tabs{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+      .fmz-ap-row{margin:8px 0}
+      .fmz-ap-label{display:flex;justify-content:space-between;gap:8px;font-size:12px;color:#e2e8f0;margin-bottom:3px}
+      .fmz-ap-track{height:10px;border-radius:5px;background:rgba(148,163,184,.18);overflow:hidden}
+      .fmz-ap-bar{height:100%;border-radius:5px}
+      .fmz-ap-open{display:block;width:100%;margin:8px 0;padding:8px 10px;border:1px solid rgba(56,189,248,.45);border-radius:10px;background:rgba(14,116,144,.35);color:#e0f2fe;font-size:13px;font-weight:700;cursor:pointer}
       .fmz-gb-summary{
         background:rgba(9,15,28,.9);border:1px solid rgba(56,189,248,.24);border-radius:10px;
         padding:8px 9px;margin-bottom:7px;font-size:11px;line-height:1.55;color:#cbd5e1;
@@ -5063,6 +5290,8 @@
         ${renderSyncStatusHtml()}
         <a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.membersUrl)}">📋 Membres ${OWN_ALLIANCE_TAG}</a>
       </div>
+
+      <button id="fmz-gb-ap-open" class="fmz-ap-open" type="button">📈 Stats alliance</button>
 
       ${renderSectionBlock(
         "st_ranking",
@@ -5608,6 +5837,9 @@
       playersOpen ? "1" : "0",
       selectedPlayerKey,
       selectedPlayerTab,
+      allianceStatsPageOpen ? "1" : "0",
+      allianceStatsTab,
+      historyRev,
       allAllianceAttacks.length,
       getAllActiveHunts(now).length,
       getOngoingDirectConvoys(now).length,
@@ -5628,7 +5860,7 @@
 
       const statsCardHtml =
         statsOpen && !playersOpen
-          ? `<div id="fmz-gb-card" class="fmz-gb-card fmz-hud-enter">${buildStatsBubbleHtml(devUser, now, collapsedMap)}</div>`
+          ? `<div id="fmz-gb-card" class="fmz-gb-card fmz-hud-enter">${allianceStatsPageOpen ? buildAllianceStatsPageHtml(devUser, now) : buildStatsBubbleHtml(devUser, now, collapsedMap)}</div>`
           : "";
 
       leftDock.innerHTML = `
@@ -5855,8 +6087,36 @@
       return;
     }
 
+    if (target.closest("#fmz-gb-ap-open")) {
+      allianceStatsPageOpen = true;
+      recordAllianceHistory(true);
+      renderGlobalBubble(true);
+      return;
+    }
+
+    const apTabBtn = target.closest("[data-ap-tab]");
+    if (apTabBtn && apTabBtn.closest("#fmz-gb-card")) {
+      allianceStatsTab = apTabBtn.getAttribute("data-ap-tab") || "hunts";
+      renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.closest("#fmz-gb-ap-back")) {
+      allianceStatsPageOpen = false;
+      renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.closest("#fmz-gb-ap-close")) {
+      allianceStatsPageOpen = false;
+      setStatsBubbleOpen(false);
+      renderGlobalBubble(true);
+      return;
+    }
+
     if (target.closest("#fmz-gb-st-fab")) {
       const next = !isStatsBubbleOpen();
+      allianceStatsPageOpen = false;
       setStatsBubbleOpen(next);
       if (next) {
         requestPresenceRefresh().then(() => renderGlobalBubble(true));
@@ -5870,6 +6130,7 @@
     }
 
     if (target.closest("#fmz-gb-st-close")) {
+      allianceStatsPageOpen = false;
       setStatsBubbleOpen(false);
       renderGlobalBubble(true);
       return;
@@ -6091,6 +6352,7 @@
     setAllianceBubbleOpen(false);
     setStatsBubbleOpen(false);
     setPlayersBubbleOpen(false);
+    allianceStatsPageOpen = false;
     accountDrawerOpen = false;
     renderGlobalBubble(true);
   }
@@ -6127,6 +6389,7 @@
     if (IS_LABORATOIRE) scrapeLaboratoirePage();
     scrapeAllianceMembersTdc();
     applyMemberRanks();
+    try { recordAllianceHistory(); } catch (e) {}
     renderGlobalBubble();
   }
 
@@ -6140,11 +6403,37 @@
       if (Date.now() - rosterState.fetchedAt > ROSTER_REFRESH_MS) fetchAllianceRoster(false);
       runPageTick();
       checkScriptUpdate(false);
-      pullFromWorker(true).finally(() => {
+      // Fourmizzz recharge la page à chaque clic : on ne refait pas une synchro complète à chaque fois.
+      // Si la dernière synchro date de moins de 3 min, on s'appuie sur les données locales déjà à jour.
+      const savedPull = loadPullState();
+      const savedAge = Date.now() - savedPull.at;
+      if (savedPull.at && savedAge >= 0 && savedAge < 3 * 60 * 1000) {
+        lastPullAt = savedPull.at;
+        lastSyncUpdatedAt = savedPull.updatedAt;
         renderGlobalBubble();
-        schedulePull(computeSyncDelay());
-      });
+        let nextDelay = 60000;
+        try { nextDelay = computeSyncDelay(); } catch (e) {}
+        schedulePull(Math.max(5000, nextDelay - savedAge));
+      } else {
+        if (savedPull.updatedAt) lastSyncUpdatedAt = savedPull.updatedAt;
+        pullFromWorker(!savedPull.updatedAt).finally(() => {
+          renderGlobalBubble();
+          schedulePull(computeSyncDelay());
+        });
+      }
       setTimeout(maybeAutoOpenAuth, 1200);
+
+      ["pointerdown", "keydown", "touchstart", "scroll"].forEach((evName) => {
+        window.addEventListener(evName, () => {
+          const wasIdle = Date.now() - lastUserActivityAt > IDLE_AFTER_MS;
+          lastUserActivityAt = Date.now();
+          // Retour après une longue inactivité : une seule synchro immédiate si la dernière est ancienne
+          if (wasIdle && Date.now() - lastPullAt > 120000) {
+            unchangedStreak = 0;
+            schedulePull(1500);
+          }
+        }, { passive: true, capture: true });
+      });
 
       setInterval(runPageTick, 1000);
       document.addEventListener("visibilitychange", () => {
@@ -6153,7 +6442,7 @@
           return;
         }
         // Retour au premier plan : on se remet à jour tout de suite si la dernière synchro est ancienne
-        if (Date.now() - lastPullAt > 20000) {
+        if (Date.now() - lastPullAt > 120000) {
           unchangedStreak = 0;
           schedulePull(500);
         } else {
