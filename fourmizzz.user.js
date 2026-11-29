@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.28-worker
+// @version      0.6.29-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.28-worker";
+  const SCRIPT_VERSION = "0.6.29-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -36,6 +36,7 @@
   const IS_COMMERCE = PATH.includes("commerce.php");
   const IS_CONSTRUCTION = PATH.includes("construction.php");
   const IS_LABORATOIRE = PATH.includes("laboratoire.php");
+  const IS_REINE = PATH.includes("reine.php");
 
   const OWN_ALLIANCE_TAG = "LDDLP";
 
@@ -187,6 +188,7 @@
   let lastMembersImportAt = 0;
   let lastConstructionSig = "";
   let lastLaboSig = "";
+  let lastReineSig = "";
 
   const prevPillCounts = { alliance: null, convoy: null, dome: null };
   let cardFlashUntil = 0;
@@ -548,6 +550,7 @@
       return {
         pseudo: "",
         attackSpeed: null,
+        workers: null,
         buildings: {},
         lab: {},
         updatedAt: 0
@@ -558,6 +561,7 @@
     return {
       pseudo: cur.pseudo || playerDisplayName(pseudo),
       attackSpeed: cur.attackSpeed != null && Number.isFinite(Number(cur.attackSpeed)) ? Number(cur.attackSpeed) : null,
+      workers: cur.workers != null && Number.isFinite(Number(cur.workers)) && Number(cur.workers) >= 0 ? Number(cur.workers) : null,
       buildings: cleanLevelMap(cur.buildings, BUILDING_NAMES),
       lab: cleanLevelMap(cur.lab, LAB_NAMES),
       updatedAt: Number(cur.updatedAt || 0)
@@ -573,6 +577,7 @@
     const prev = map[norm] || {
       pseudo: cleanName,
       attackSpeed: null,
+      workers: null,
       buildings: {},
       lab: {},
       updatedAt: 0
@@ -596,11 +601,16 @@
       patch && patch.attackSpeed !== undefined
         ? (patch.attackSpeed != null && Number.isFinite(Number(patch.attackSpeed)) ? Number(patch.attackSpeed) : null)
         : prev.attackSpeed;
+    const nextWorkers =
+      patch && patch.workers !== undefined
+        ? (patch.workers != null && Number.isFinite(Number(patch.workers)) && Number(patch.workers) >= 0 ? Math.floor(Number(patch.workers)) : null)
+        : (prev.workers ?? null);
     if (
       map[norm] &&
       sameLevels(prev.buildings, nextBuildings) &&
       sameLevels(prev.lab, nextLab) &&
-      (prev.attackSpeed ?? null) === (nextVa ?? null)
+      (prev.attackSpeed ?? null) === (nextVa ?? null) &&
+      (prev.workers ?? null) === (nextWorkers ?? null)
     ) {
       return prev;
     }
@@ -612,6 +622,7 @@
         patch && patch.attackSpeed !== undefined
           ? (patch.attackSpeed != null && Number.isFinite(Number(patch.attackSpeed)) ? Number(patch.attackSpeed) : null)
           : prev.attackSpeed,
+      workers: nextWorkers,
       buildings: nextBuildings,
       lab: nextLab,
       updatedAt: Date.now()
@@ -632,6 +643,7 @@
               pseudo: next.pseudo,
               ...(curTdc != null && curTdc > 0 ? { tdc: curTdc } : {}),
               attackSpeed: next.attackSpeed,
+              workers: next.workers,
               buildings: next.buildings,
               lab: next.lab,
               updatedAt: next.updatedAt
@@ -674,6 +686,10 @@
       }
       if (p.lab && typeof p.lab === "object") {
         patch.lab = p.lab;
+      }
+      if (p.workers !== undefined && p.workers !== null && p.workers !== "") {
+        const wNum = Number(p.workers);
+        if (Number.isFinite(wNum) && wNum >= 0) patch.workers = wNum;
       }
 
       if (Object.keys(patch).length > 0) {
@@ -1253,10 +1269,37 @@
     { key: "atk_fail", label: "❌ Échouées", title: "Attaques échouées", unit: "", color: "#f87171" },
     { key: "flood", label: "🌊 Floods", title: "TDC pris par les floods", unit: " cm²", color: "#a78bfa" },
     { key: "cv_sent", label: "🚚 Envoyés", title: "Ressources envoyées en convoi", unit: " ress.", color: "#fbbf24" },
-    { key: "cv_recv", label: "📦 Reçus", title: "Ressources reçues par convoi", unit: " ress.", color: "#fb923c" }
+    { key: "cv_recv", label: "📦 Reçus", title: "Ressources reçues par convoi", unit: " ress.", color: "#fb923c" },
+    { key: "workers", label: "👷 Ouvrières", title: "Nombre d'ouvrières", unit: "", color: "#f59e0b", profile: true },
+    { key: "va", label: "⚡ VA", title: "Vitesse d'attaque (niveau)", unit: "", color: "#22d3ee", profile: true }
   ];
 
+  // Classements issus des profils (page Reine / Laboratoire), pas de l'historique des mouvements
+  function computeProfileRanking(tabKey, now = Date.now()) {
+    const profiles = readPlayerProfilesMap();
+    const knownKeys = getKnownAllianceKeys();
+    const useKnown = knownKeys && knownKeys.size > 0;
+    const rows = [];
+    Object.keys(profiles).forEach((key) => {
+      if (useKnown && !knownKeys.has(key)) return;
+      const prof = profiles[key];
+      if (!prof) return;
+      const name = playerDisplayName(prof.pseudo || key);
+      let value = null;
+      if (tabKey === "workers") {
+        value = prof.workers != null && Number.isFinite(Number(prof.workers)) && Number(prof.workers) > 0 ? Number(prof.workers) : null;
+      } else {
+        value = getPlayerAttackSpeed(name);
+      }
+      if (value == null) return;
+      rows.push({ name, value });
+    });
+    rows.sort((a, b) => b.value - a.value);
+    return { rows, since: now, wood: 0, apples: 0 };
+  }
+
   function computeAllianceStats(tabKey, now = Date.now()) {
+    if (tabKey === "workers" || tabKey === "va") return computeProfileRanking(tabKey, now);
     const hist = readAllianceHistory();
     const from = now - HISTORY_DAYS * 86400000;
     const knownKeys = getKnownAllianceKeys();
@@ -1308,13 +1351,29 @@
     const max = data.rows.reduce((m, r) => Math.max(m, r.value), 0) || 1;
     const total = data.rows.reduce((sum, r) => sum + r.value, 0);
     const sinceTxt = new Date(data.since).toLocaleDateString("fr-FR", { day: "2-digit", month: "2-digit" });
+    let profileTotalHtml = "";
+    let profileNote = "";
+    let emptyMsg = "Aucune donnée pour l'instant. L'historique se remplit au fil des chasses, attaques et convois vus par le script.";
+    if (tab.profile) {
+      const nPlayers = data.rows.length;
+      if (tab.key === "va") {
+        const avg = nPlayers ? total / nPlayers : 0;
+        profileTotalHtml = `Moyenne : <b>${(Math.round(avg * 10) / 10).toLocaleString("fr-FR")}</b> · ${nPlayers} joueur(s) renseigné(s)`;
+        profileNote = "Niveau lu dans le Laboratoire de chaque joueur qui utilise le script";
+        emptyMsg = "Aucune donnée pour l'instant : chaque joueur doit ouvrir son Laboratoire.";
+      } else {
+        profileTotalHtml = `Total : <b>${formatNumber(total)}</b> ouvrières · ${nPlayers} joueur(s) renseigné(s)`;
+        profileNote = "Nombre lu sur la page Reine de chaque joueur qui utilise le script";
+        emptyMsg = "Aucune donnée pour l'instant : chaque joueur doit ouvrir sa page Reine.";
+      }
+    }
 
     const tabsHtml = ALLIANCE_STATS_TABS.map((t) =>
       `<button class="fmz-gb-tab ${t.key === tab.key ? "active" : ""}" data-ap-tab="${t.key}" type="button">${t.label}</button>`
     ).join("");
 
     const chartHtml = !data.rows.length
-      ? `<div class="fmz-gb-empty">Aucune donnée pour l'instant. L'historique se remplit au fil des chasses, attaques et convois vus par le script.</div>`
+      ? `<div class="fmz-gb-empty">${esc(emptyMsg)}</div>`
       : data.rows.map((r, idx) => {
           const pct = Math.max(3, Math.round((r.value / max) * 100));
           return `
@@ -1334,13 +1393,13 @@
       </div>
       <div class="fmz-gb-tabs fmz-ap-tabs">${tabsHtml}</div>
       <div class="fmz-gb-summary">
-        <b>${tab.title}</b> · ${HISTORY_DAYS} derniers jours<br>
-        Total : <b>${formatNumber(total)}${tab.unit}</b>${
+        <b>${tab.title}</b>${tab.profile ? "" : ` · ${HISTORY_DAYS} derniers jours`}<br>
+        ${tab.profile ? profileTotalHtml : `Total : <b>${formatNumber(total)}${tab.unit}</b>`}${
           tab.key === "cv_sent" || tab.key === "cv_recv"
             ? ` <span style="color:#cbd5e1">(🪵 ${formatNumber(data.wood || 0)} · 🍎 ${formatNumber(data.apples || 0)})</span>`
             : ""
         }<br>
-        <span style="color:#94a3b8">Historique enregistré depuis le ${sinceTxt}${tab.key === "atk_ok" || tab.key === "atk_fail" || tab.key === "flood" ? " · réussite calculée par la simulation du script (règle 50–300 %)" : ""}</span>
+        <span style="color:#94a3b8">${tab.profile ? esc(profileNote) : `Historique enregistré depuis le ${sinceTxt}`}${tab.key === "atk_ok" || tab.key === "atk_fail" || tab.key === "flood" ? " · réussite calculée par la simulation du script (règle 50–300 %)" : ""}</span>
       </div>
       ${chartHtml}
     `;
@@ -3370,6 +3429,7 @@
             tdc: Math.floor(v.tdc),
             alliance: OWN_ALLIANCE_TAG,
             attackSpeed: prof.attackSpeed ?? null,
+            workers: prof.workers ?? null,
             buildings: cleanLevelMap(prof.buildings, BUILDING_NAMES),
             lab: cleanLevelMap(prof.lab, LAB_NAMES),
             updatedAt: prof.updatedAt || now
@@ -3470,6 +3530,21 @@
       updatePlayerProfile(getDevUser(), { buildings }, true);
     }
     return count;
+  }
+
+  // Page Reine : « Ouvrière 135 782 » = nombre d'ouvrières du joueur connecté
+  function scrapeReinePage(forceScan = false) {
+    if (!IS_REINE || !document.body) return 0;
+    const text = readPageTextWithoutOwnUi();
+    const sig = text.replace(/\s+/g, " ").trim();
+    if (!forceScan && sig && sig === lastReineSig) return 0;
+    lastReineSig = sig;
+    const m = text.match(/Ouvri[èe]re[\s\u00a0\u202f]+(\d{1,3}(?:[\u00a0\u202f ]\d{3})+|\d+)/);
+    if (!m) return 0;
+    const n = parseInt(String(m[1]).replace(/[^\d]/g, ""), 10);
+    if (!Number.isFinite(n) || n < 0) return 0;
+    updatePlayerProfile(getDevUser(), { workers: n }, true);
+    return n;
   }
 
   function scrapeLaboratoirePage(forceScan = false) {
@@ -5736,6 +5811,12 @@
         ? `<b>${va}</b>`
         : `<span style="color:#94a3b8">Non renseignée</span>`;
 
+    const workersCount = getPlayerProfile(displayName).workers;
+    const workersBadge =
+      workersCount != null
+        ? `<b>${formatNumber(workersCount)}</b>`
+        : `<span style="color:#94a3b8">Non renseigné (ouvre la page Reine)</span>`;
+
     const coordsBadge =
       coords
         ? `<b>(${coords.x} ; ${coords.y})</b>`
@@ -5796,6 +5877,7 @@
       <div class="fmz-gb-summary">
         <div>📐 TDC : ${tdcBadge}</div>
         <div>⚡ Vitesse d'attaque (VA) : ${vaBadge}</div>
+        <div>👷 Ouvrières : ${workersBadge}</div>
         <div>📍 Coordonnées : ${coordsBadge}</div>
         <div>🎯 Portée actuelle (50%–300%) : ${atkBadge}</div>
         <div>🕒 Portée à l'arrivée : ${arrivalBadge}</div>
@@ -6577,6 +6659,7 @@
     }
     if (IS_CONSTRUCTION) scrapeConstructionPage();
     if (IS_LABORATOIRE) scrapeLaboratoirePage();
+    if (IS_REINE) scrapeReinePage();
     scrapeAllianceMembersTdc();
     applyMemberRanks();
     try { recordAllianceHistory(); } catch (e) {}
