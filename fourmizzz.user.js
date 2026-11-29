@@ -2,68 +2,7 @@
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
 // @version      0.6.29-worker
-// @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
-// @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
-// @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
-// @match        *://s5.fourmizzz.fr/*
-// @run-at       document-end
-// @grant        GM_xmlhttpRequest
-// @grant        GM_getValue
-// @grant        GM_setValue
-// @connect      applizze-worker.devreuxbenoit571.workers.dev
-// @connect      raw.githubusercontent.com
-// ==/UserScript==
-
-(function () {
-  "use strict";
-
-  if (typeof window === "undefined" || !window.location) return;
-
-  const HOST = window.location.hostname.toLowerCase();
-  if (HOST !== "s5.fourmizzz.fr") return;
-
-  const SCRIPT_VERSION = "0.6.29-worker";
-
-  const PATH = window.location.pathname.toLowerCase();
-  const HREF = window.location.href.toLowerCase();
-  const SEARCH = window.location.search.toLowerCase();
-  const IS_RESSOURCES = PATH.includes("ressources.php");
-  const IS_ACQUERIR_TERRAIN = PATH.includes("acquerirterrain.php");
-  const IS_HUNT_PAGE = IS_RESSOURCES || IS_ACQUERIR_TERRAIN;
-  const IS_ARMEE = PATH.includes("armee.php");
-  const IS_ENNEMIE = PATH.includes("ennemie.php");
-  const IS_ATTACK_PAGE = IS_ARMEE || IS_ENNEMIE;
-  const IS_COMMERCE = PATH.includes("commerce.php");
-  const IS_CONSTRUCTION = PATH.includes("construction.php");
-  const IS_LABORATOIRE = PATH.includes("laboratoire.php");
-  const IS_REINE = PATH.includes("reine.php");
-
-  const OWN_ALLIANCE_TAG = "LDDLP";
-
-  const SHORTCUT_LINKS = {
-    discordUrl: "https://discord.com/app",
-    siteUrl: "https://applizzz.pages.dev/",
-    membersUrl: "https://s5.fourmizzz.fr/alliance.php?Membres",
-    scriptUpdateUrl: "https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js"
-  };
-
-  const STORAGE_KEYS = {
-    hunts: "fmz_local_hunts_v1",
-    huntHistory: "fmz_local_hunt_history_v1",
-    allianceHistory: "fmz_alliance_history_v1",
-    huntBenchmarks: "fmz_local_hunt_benchmarks_v1",
-    attacks: "fmz_local_attacks_v1",
-    movements: "fmz_local_movements_v1",
-    convoyRequests: "fmz_local_convoy_requests_v1",
-    convoyLog: "fmz_local_convoy_log_v1",
-    pendingCommerceFill: "fmz_pending_commerce_fill_v1",
-    pendingConvoyMatch: "fmz_pending_convoy_match_v1",
-    devUser: "fmz_local_dev_user_v1",
-    allianceTdc: "fmz_alliance_tdc_v1",
-    allianceStats: "fmz_alliance_stats_v1",
-    playerProfiles: "fmz_player_profiles_v1",
-    authToken: "fmz_local_auth_token_v1",
-    workerPass: "fmz_local_worker_pass_v1",
+// @updateURL        workerPass: "fmz_local_worker_pass_v1",
     bubbleOpen: "fmz_global_bubble_open_v1",
     convoyBubbleOpen: "fmz_convoy_bubble_open_v1",
     allianceBubbleOpen: "fmz_alliance_bubble_open_v1",
@@ -105,73 +44,7 @@
 
   const lastSentSig = {};
   const lastSentAt = {};
-  const SENT_SIG_KEY = "fmz_sent_sig_v2";
-  const SENT_SIG_TTL_MS = 2 * 3600 * 1000;
-
-  // Les signatures survivent au rechargement de page (2 h max) : on ne renvoie pas au Worker
-  // des données identiques à chaque changement de page.
-  function loadSentSigs() {
-    try {
-      const raw = JSON.parse(localStorage.getItem(SENT_SIG_KEY) || "{}") || {};
-      const now = Date.now();
-      Object.keys(raw).forEach((k) => {
-        const e = raw[k];
-        if (e && typeof e.s === "string" && now - Number(e.at) < SENT_SIG_TTL_MS) {
-          lastSentSig[k] = e.s;
-          lastSentAt[k] = Number(e.at);
-        }
-      });
-    } catch (e) {}
-  }
-
-  function saveSentSigs() {
-    try {
-      const out = {};
-      const now = Date.now();
-      Object.keys(lastSentSig).forEach((k) => {
-        if (now - (lastSentAt[k] || 0) < SENT_SIG_TTL_MS) out[k] = { s: lastSentSig[k], at: lastSentAt[k] };
-      });
-      localStorage.setItem(SENT_SIG_KEY, JSON.stringify(out));
-    } catch (e) {}
-  }
-
-  function clearSentSigs() {
-    Object.keys(lastSentSig).forEach((k) => delete lastSentSig[k]);
-    Object.keys(lastSentAt).forEach((k) => delete lastSentAt[k]);
-    try {
-      localStorage.removeItem(SENT_SIG_KEY);
-    } catch (e) {}
-  }
-
-  // Signature d'un envoi : on ignore les horodatages volatils (le Worker les ignore aussi pour décider d'écrire).
-  function payloadSig(payload) {
-    const kind = payload && payload.kind;
-    if (kind === "players" || kind === "stats") {
-      return JSON.stringify(payload, (k, v) => (k === "updatedAt" ? undefined : v));
-    }
-    return JSON.stringify(payload);
-  }
-
-  loadSentSigs();
-  let nextRetryAt = 0;
-  const RETRY_DELAY_MS = 60 * 1000;
-  let lastSyncUpdatedAt = 0;
-  const PULL_STATE_KEY = "fmz_last_pull_v1";
-  function loadPullState() {
-    try {
-      const v = JSON.parse(localStorage.getItem(PULL_STATE_KEY) || "null");
-      if (v && Number(v.at) > 0) return { at: Number(v.at), updatedAt: Number(v.updatedAt) || 0 };
-    } catch (e) {}
-    return { at: 0, updatedAt: 0 };
-  }
-  function savePullState() {
-    try { localStorage.setItem(PULL_STATE_KEY, JSON.stringify({ at: Date.now(), updatedAt: lastSyncUpdatedAt })); } catch (e) {}
-  }
-  function clearPullState() {
-    try { localStorage.removeItem(PULL_STATE_KEY); } catch (e) {}
-  }
-  let syncStatus = { state: "idle", label: "Prêt", at: 0 };
-  let allianceAttackFilter = "all";
+  const   let allianceAttackFilter = "all";
   let allianceAttackSort = "time";
   let selectedPlayerKey = "";
   let selectedPlayerTab = "combats";
@@ -190,39 +63,7 @@
   let lastLaboSig = "";
   let lastReineSig = "";
 
-  const prevPillCounts = { alliance: null, convoy: null, dome: null };
-  let cardFlashUntil = 0;
-
-  const DEFAULT_PLAYERS = [
-    { name: "Peps", x: 80, y: 52, va: 0 },
-    { name: "Blue59", x: 27, y: 41, va: 0 },
-    { name: "Legrotteuh", x: 30, y: 43, va: 0 },
-    { name: "Silas88", x: 2, y: 47, va: 0 },
-    { name: "GrenouilleQc101", x: 95, y: 40, va: 0 },
-    { name: "Hydci", x: 37, y: 41, va: 0 },
-    { name: "Scrimey", x: 0, y: 54, va: 0 },
-    { name: "Roiscorpion", x: 93, y: 39, va: 0 },
-    { name: "Mick", x: 2, y: 77, va: 0 },
-    { name: "Belphegor", x: 48, y: 56, va: 0 },
-    { name: "Eldindon", x: 98, y: 48, va: 0 },
-    { name: "Disco", x: 17, y: 80, va: 0 },
-    { name: "Halfou", x: 15, y: 79, va: 0 },
-    { name: "spartiate61", x: 95, y: 45, va: 0 },
-    { name: "DEADKAT", x: 35, y: 81, va: 0 },
-    { name: "Nyfarix", x: 77, y: 84, va: 0 },
-    { name: "Atiraya", x: 68, y: 82, va: 0 },
-    { name: "Ange", x: 25, y: 79, va: 0 },
-    { name: "Hantiz", x: 84, y: 78, va: 0 },
-    { name: "Arktik22", x: 68, y: 1, va: 0 },
-    { name: "gireg", x: 90, y: 40, va: 0 }
-  ];
-
-  const LDDLP_KEYS = new Set(DEFAULT_PLAYERS.map((p) => normalizePseudo(p.name)));
-
-  function getKnownAllianceKeys() {
-    const keys = new Set(LDDLP_KEYS);
-    try {
-      const tdcRaw = JSON.parse(localStorage.getItem(STORAGE_KEYS.allianceTdc) || "{}");
+  const (localStorage.getItem(STORAGE_KEYS.allianceTdc) || "{}");
       if (tdcRaw && typeof tdcRaw === "object") {
         for (const [k, v] of Object.entries(tdcRaw)) {
           if (!k || k.startsWith("_")) continue;
