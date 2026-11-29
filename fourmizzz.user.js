@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.13-worker
+// @version      0.6.14-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
-// @description  Outils d'alliance centralisés sur S5 : chasses, attaques, règle 50%-300% / 20% max, convois, fiche joueur, import auto construction/laboratoire et inscription/connexion Worker.
+// @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
 // @match        *://s5.fourmizzz.fr/*
 // @run-at       document-end
 // @grant        GM_xmlhttpRequest
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.13-worker";
+  const SCRIPT_VERSION = "0.6.14-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -60,8 +60,8 @@
     allianceTdc: "fmz_alliance_tdc_v1",
     allianceStats: "fmz_alliance_stats_v1",
     playerProfiles: "fmz_player_profiles_v1",
-    authToken: "fmz_local_auth_token_v2",
-    workerPass: "fmz_local_worker_pass_v2",
+    authToken: "fmz_local_auth_token_v1",
+    workerPass: "fmz_local_worker_pass_v1",
     bubbleOpen: "fmz_global_bubble_open_v1",
     convoyBubbleOpen: "fmz_convoy_bubble_open_v1",
     allianceBubbleOpen: "fmz_alliance_bubble_open_v1",
@@ -84,20 +84,21 @@
     }
   };
 
+  let promptedThisLoad = false;
+  let authUi = { open: false, mode: "login", busy: false, error: "", info: "", pseudo: "", pass: "", pass2: "", code: "" };
   let cachedWorkerToken = "";
   let loginPromise = null;
-  let accountDrawerOpen = false;
-  let registerDrawerOpen = false;
-  let authFeedbackMessage = "";
 
   const lastSentSig = {};
   let nextRetryAt = 0;
-  const RETRY_DELAY_MS = 30 * 1000;
+  const RETRY_DELAY_MS = 60 * 1000;
   let lastSyncUpdatedAt = 0;
   let syncStatus = { state: "idle", label: "Prêt", at: 0 };
   let allianceAttackFilter = "all";
+  let allianceAttackSort = "time";
   let selectedPlayerKey = "";
   let selectedPlayerTab = "combats";
+  let buildingHubTab = "buildings";
   let updateAvailableInfo = { available: false, remoteVersion: "" };
 
   let lastLeftDockSig = "";
@@ -107,6 +108,9 @@
   let lastMembersImportAt = 0;
   let lastConstructionSig = "";
   let lastLaboSig = "";
+
+  const prevPillCounts = { alliance: null, convoy: null, dome: null };
+  let cardFlashUntil = 0;
 
   const DEFAULT_PLAYERS = [
     { name: "Peps", x: 80, y: 52, va: 0 },
@@ -133,54 +137,6 @@
   ];
 
   const LDDLP_KEYS = new Set(DEFAULT_PLAYERS.map((p) => normalizePseudo(p.name)));
-
-  function readBoolStorage(key, defaultVal = false) {
-    try {
-      const v = localStorage.getItem(key);
-      if (v === null || v === undefined) return defaultVal;
-      return v === "1" || v === "true";
-    } catch (e) {
-      return defaultVal;
-    }
-  }
-
-  function writeBoolStorage(key, val) {
-    try {
-      localStorage.setItem(key, val ? "1" : "0");
-    } catch (e) {}
-  }
-
-  function isGlobalBubbleOpen() { return readBoolStorage(STORAGE_KEYS.bubbleOpen, false); }
-  function setGlobalBubbleOpen(v) { writeBoolStorage(STORAGE_KEYS.bubbleOpen, !!v); }
-  function isConvoyBubbleOpen() { return readBoolStorage(STORAGE_KEYS.convoyBubbleOpen, false); }
-  function setConvoyBubbleOpen(v) { writeBoolStorage(STORAGE_KEYS.convoyBubbleOpen, !!v); }
-  function isAllianceBubbleOpen() { return readBoolStorage(STORAGE_KEYS.allianceBubbleOpen, false); }
-  function setAllianceBubbleOpen(v) { writeBoolStorage(STORAGE_KEYS.allianceBubbleOpen, !!v); }
-  function isStatsBubbleOpen() { return readBoolStorage(STORAGE_KEYS.statsBubbleOpen, false); }
-  function setStatsBubbleOpen(v) { writeBoolStorage(STORAGE_KEYS.statsBubbleOpen, !!v); }
-  function isPlayersBubbleOpen() { return readBoolStorage(STORAGE_KEYS.playersBubbleOpen, false); }
-  function setPlayersBubbleOpen(v) { writeBoolStorage(STORAGE_KEYS.playersBubbleOpen, !!v); }
-
-  function getCollapsedSections() {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEYS.bubbleSections);
-      const parsed = raw ? JSON.parse(raw) : {};
-      return parsed && typeof parsed === "object" ? parsed : {};
-    } catch (e) {
-      return {};
-    }
-  }
-
-  function toggleSectionCollapsed(key) {
-    if (!key) return false;
-    const map = getCollapsedSections();
-    const next = !map[key];
-    map[key] = next;
-    try {
-      localStorage.setItem(STORAGE_KEYS.bubbleSections, JSON.stringify(map));
-    } catch (e) {}
-    return next;
-  }
 
   function getKnownAllianceKeys() {
     const keys = new Set(LDDLP_KEYS);
@@ -216,40 +172,6 @@
     return true;
   }
 
-  function getAllianceMemberNamesSorted(extraNames = []) {
-    const byNorm = new Map();
-    const addName = (raw) => {
-      const clean = playerDisplayName(raw);
-      if (!isCleanPlayerName(clean)) return;
-      const norm = normalizePseudo(clean);
-      if (!norm) return;
-      if (!byNorm.has(norm)) byNorm.set(norm, clean);
-    };
-
-    (DEFAULT_PLAYERS || []).forEach((p) => addName(p && p.name));
-
-    try {
-      const tdcRaw = JSON.parse(localStorage.getItem(STORAGE_KEYS.allianceTdc) || "{}");
-      if (tdcRaw && typeof tdcRaw === "object") {
-        for (const [k, v] of Object.entries(tdcRaw)) {
-          if (!k || k.startsWith("_")) continue;
-          addName((v && v.pseudo) || k);
-        }
-      }
-    } catch (e) {}
-
-    try {
-      const stRaw = JSON.parse(localStorage.getItem(STORAGE_KEYS.allianceStats) || "null");
-      const top = stRaw && (stRaw.topPlayers || stRaw.ranking || stRaw.items);
-      if (Array.isArray(top)) {
-        for (const item of top) addName(item && (item.name || item.pseudo || item.player));
-      }
-    } catch (e) {}
-
-    (extraNames || []).forEach((n) => addName(n));
-    return Array.from(byNorm.values()).sort((a, b) => a.localeCompare(b, "fr"));
-  }
-
   const TAB_ID = Math.random().toString(36).slice(2);
   const LEADER_KEY = "fmz_sync_leader_v1";
   const LEADER_TTL_MS = 40 * 1000;
@@ -258,7 +180,9 @@
     try {
       const now = Date.now();
       const cur = JSON.parse(localStorage.getItem(LEADER_KEY) || "null");
-      if (!forceTakeover && cur && cur.id !== TAB_ID && now - Number(cur.at) < LEADER_TTL_MS) return false;
+      if (!forceTakeover && cur && cur.id !== TAB_ID && now - Number(cur.at) < LEADER_TTL_MS) {
+        return false;
+      }
       localStorage.setItem(LEADER_KEY, JSON.stringify({ id: TAB_ID, at: now }));
       const check = JSON.parse(localStorage.getItem(LEADER_KEY) || "null");
       return !!check && check.id === TAB_ID;
@@ -283,10 +207,12 @@
       const nums = numPart.split(".").map((n) => parseInt(n, 10) || 0);
       return { nums, suffix: suffix.toLowerCase() };
     };
-    const a = parse(localVer), b = parse(remoteVer);
+    const a = parse(localVer);
+    const b = parse(remoteVer);
     const len = Math.max(a.nums.length, b.nums.length);
     for (let i = 0; i < len; i++) {
-      const av = a.nums[i] || 0, bv = b.nums[i] || 0;
+      const av = a.nums[i] || 0;
+      const bv = b.nums[i] || 0;
       if (bv > av) return 1;
       if (bv < av) return -1;
     }
@@ -302,8 +228,11 @@
           url,
           headers: { "Cache-Control": "no-cache" },
           onload: (res) => {
-            if (res.status >= 200 && res.status < 300) resolve({ ok: true, text: res.responseText || "" });
-            else resolve({ ok: false, status: res.status });
+            if (res.status >= 200 && res.status < 300) {
+              resolve({ ok: true, text: res.responseText || "" });
+            } else {
+              resolve({ ok: false, status: res.status });
+            }
           },
           onerror: () => resolve({ ok: false })
         });
@@ -331,6 +260,7 @@
     const url = `${SHORTCUT_LINKS.scriptUpdateUrl}?t=${now}`;
     const res = await httpTextGet(url);
     if (!res.ok || !res.text) return updateAvailableInfo;
+
     const m = res.text.match(/@version\s+([^\r\n]+)/i);
     if (!m) return updateAvailableInfo;
 
@@ -339,275 +269,56 @@
     updateAvailableInfo = { available: isNewer, remoteVersion };
 
     try {
-      localStorage.setItem(STORAGE_KEYS.remoteVersionCache, JSON.stringify({ remoteVersion, checkedAt: now }));
+      localStorage.setItem(
+        STORAGE_KEYS.remoteVersionCache,
+        JSON.stringify({ remoteVersion, checkedAt: now })
+      );
     } catch (e) {}
+
     renderGlobalBubble();
     return updateAvailableInfo;
   }
 
   function isSessionLocked() {
-    return syncStatus.state === "ok" && !!getStoredToken();
+    return syncStatus.state === "ok" || !!getStoredToken();
   }
 
   function setSyncState(state, label) {
     syncStatus = { state, label, at: Date.now() };
     if (isSessionLocked()) {
       accountDrawerOpen = false;
-      registerDrawerOpen = false;
     }
   }
 
-  function getDevUser() {
-    try {
-      const val = localStorage.getItem(STORAGE_KEYS.devUser);
-      if (val && val.trim()) return val.trim();
-    } catch (e) {}
-    return DEFAULT_DEV_USER;
-  }
-
-  function setDevUser(name) {
-    const clean = String(name || "").trim() || DEFAULT_DEV_USER;
-    const changed = normalizePseudo(getDevUser()) !== normalizePseudo(clean);
-    try {
-      localStorage.setItem(STORAGE_KEYS.devUser, clean);
-    } catch (e) {}
-    if (changed) {
-      setStoredToken("");
-      setStoredPassword("");
-      Object.keys(lastSentSig).forEach((k) => delete lastSentSig[k]);
-      lastSyncUpdatedAt = 0;
-      nextRetryAt = 0;
+  function triggerCardImportFlash() {
+    cardFlashUntil = Date.now() + 900;
+    const card = document.getElementById("fmz-gb-card");
+    if (card) {
+      card.classList.remove("fmz-import-flash");
+      void card.offsetWidth;
+      card.classList.add("fmz-import-flash");
     }
-    return clean;
-  }
-
-  function getStoredPassword() {
-    try {
-      const ls = localStorage.getItem(STORAGE_KEYS.workerPass);
-      if (ls && ls.trim()) return ls.trim();
-    } catch (e) {}
-    try {
-      if (typeof GM_getValue === "function") {
-        const gm = GM_getValue(STORAGE_KEYS.workerPass, "");
-        if (typeof gm === "string" && gm.trim()) {
-          try { localStorage.setItem(STORAGE_KEYS.workerPass, gm.trim()); } catch (e) {}
-          return gm.trim();
-        }
-      }
-    } catch (e) {}
-    return "";
-  }
-
-  function setStoredPassword(pw) {
-    const clean = String(pw || "").trim();
-    try {
-      if (clean) localStorage.setItem(STORAGE_KEYS.workerPass, clean);
-      else localStorage.removeItem(STORAGE_KEYS.workerPass);
-    } catch (e) {}
-    try {
-      if (typeof GM_setValue === "function") GM_setValue(STORAGE_KEYS.workerPass, clean);
-    } catch (e) {}
-    return clean;
-  }
-
-  function getStoredToken() {
-    if (cachedWorkerToken) return cachedWorkerToken;
-    try {
-      const val = (localStorage.getItem(STORAGE_KEYS.authToken) || "").trim();
-      if (val) cachedWorkerToken = val;
-      return val;
-    } catch (e) {
-      return "";
-    }
-  }
-
-  function setStoredToken(token) {
-    const clean = String(token || "").trim();
-    cachedWorkerToken = clean;
-    try {
-      if (clean) localStorage.setItem(STORAGE_KEYS.authToken, clean);
-      else localStorage.removeItem(STORAGE_KEYS.authToken);
-    } catch (e) {}
-    return clean;
-  }
-  async function registerAccountOnWorker(pseudo, password) {
-    const baseUrl = String(WORKER_CONFIG.endpoint || "").replace(/\/+$/, "");
-    const cleanPseudo = String(pseudo || "").trim();
-    const cleanPass = String(password || "").trim();
-
-    if (!cleanPseudo) {
-      authFeedbackMessage = "⚠️ Choisis un pseudo.";
-      renderGlobalBubble(true);
-      return { ok: false, error: "Pseudo requis" };
-    }
-    if (cleanPass.length < 4) {
-      authFeedbackMessage = "⚠️ Mot de passe : 4 caractères minimum.";
-      renderGlobalBubble(true);
-      return { ok: false, error: "Mot de passe trop court" };
-    }
-
-    setDevUser(cleanPseudo);
-    setSyncState("syncing", "Inscription…");
-    renderGlobalBubble(true);
-
-    const regRes = await httpJsonRequest("POST", `${baseUrl}/api/auth/register`, {
-      pseudo: cleanPseudo,
-      password: cleanPass
-    });
-
-    if (regRes.ok && regRes.data && regRes.data.token) {
-      setStoredToken(regRes.data.token);
-      setStoredPassword(cleanPass);
-      registerDrawerOpen = false;
-      accountDrawerOpen = false;
-      nextRetryAt = 0;
-      authFeedbackMessage = `✓ Compte inscrit pour ${cleanPseudo}`;
-      setSyncState("ok", "Synchro OK");
-      showImportedToast(`Compte inscrit (${cleanPseudo})`);
-      await pullFromWorker(true);
-      renderGlobalBubble(true);
-      return { ok: true, token: regRes.data.token };
-    }
-
-    const errMsg = (regRes && regRes.error) || "Inscription impossible";
-    authFeedbackMessage = `⚠️ ${errMsg}`;
-    setSyncState("error", "Inscription refusée");
-    renderGlobalBubble(true);
-    return { ok: false, error: errMsg };
-  }
-
-  async function loginToWorker(baseUrl, forceRegister = false) {
-    const authCfg = (WORKER_CONFIG && WORKER_CONFIG.auth) || {};
-    const mode = String(authCfg.mode || "member").toLowerCase();
-    const pseudo = String(authCfg.pseudo || getDevUser() || "").trim();
-    const configPassword = String(authCfg.password || "").trim();
-    const password = configPassword || getStoredPassword();
-
-    if (!pseudo || !password) {
-      setSyncState("error", "Inscription / Mdp requis");
-      return { ok: false, error: "Pseudo ou mot de passe manquant" };
-    }
-
-    if (forceRegister) {
-      return await registerAccountOnWorker(pseudo, password);
-    }
-
-    const loginBody = mode === "admin"
-      ? { mode: "admin", pseudo: pseudo || "Administrateur", password }
-      : { mode: "member", pseudo, password };
-
-    const loginRes = await httpJsonRequest("POST", `${baseUrl}/api/auth/login`, loginBody);
-    if (loginRes.ok && loginRes.data && loginRes.data.token) {
-      setStoredToken(loginRes.data.token);
-      setStoredPassword(password);
-      authFeedbackMessage = "";
-      return { ok: true, token: loginRes.data.token };
-    }
-
-    if (mode !== "admin" && authCfg.autoRegister && loginRes.status === 404 && pseudo) {
-      return await registerAccountOnWorker(pseudo, password);
-    }
-
-    if (loginRes.status === 401 && !configPassword) {
-      setStoredPassword("");
-      setSyncState("error", "Mdp incorrect");
-      authFeedbackMessage = "⚠️ Mot de passe incorrect.";
-    } else if (loginRes.status === 404) {
-      setSyncState("error", "À inscrire");
-      authFeedbackMessage = "⚠️ Compte non créé : clique sur Inscription.";
-    } else {
-      authFeedbackMessage = `⚠️ ${loginRes.error || "Connexion refusée"}`;
-    }
-
-    return { ok: false, error: loginRes.error || "Connexion au Worker refusée" };
-  }
-
-  async function ensureWorkerToken(baseUrl, forceRefresh = false) {
-    if (!forceRefresh) {
-      const existing = getStoredToken();
-      if (existing) return existing;
-    }
-    if (!loginPromise) {
-      loginPromise = loginToWorker(baseUrl, false).finally(() => {
-        loginPromise = null;
-      });
-    }
-    const authResult = await loginPromise;
-    return authResult && authResult.ok ? authResult.token : "";
-  }
-
-  function resolveWorkerEndpoint(kind) {
-    if (kind === "hunts" || kind === "attacks" || kind === "movements") return "/api/movements";
-    if (kind === "convoy_requests" || kind === "requests") return "/api/requests";
-    if (kind === "players") return "/api/players";
-    if (kind === "stats") return "/api/players";
-    return "/api/state";
-  }
-
-  async function syncWithWorker(payload, dedupKey = null) {
-    if (!WORKER_CONFIG.enabled) {
-      setSyncState("local", "Local seul");
-      return { ok: true, mode: "local-only" };
-    }
-
-    const baseUrl = String(WORKER_CONFIG.endpoint || "").replace(/\/+$/, "");
-    if (!baseUrl) {
-      setSyncState("error", "URL manquante");
-      return { ok: false, mode: "missing-endpoint", error: "URL Worker manquante" };
-    }
-
-    const kind = (payload && payload.kind) || "state";
-    const cacheKey = dedupKey === false ? "" : (dedupKey || kind);
-    let sig = "";
-    if (cacheKey) {
-      try { sig = JSON.stringify(payload); } catch (e) {}
-      if (sig && lastSentSig[cacheKey] === sig) return { ok: true, mode: "unchanged" };
-    }
-
-    if (Date.now() < nextRetryAt) {
-      setSyncState("backoff", "Pause synchro");
-      return { ok: false, mode: "backoff", error: "Nouvel essai différé" };
-    }
-
-    setSyncState("syncing", "Envoi…");
-    let token = await ensureWorkerToken(baseUrl, false);
-    if (!token) {
-      nextRetryAt = Date.now() + RETRY_DELAY_MS;
-      return { ok: false, mode: "auth-failed", error: "Impossible d'obtenir un token Worker" };
-    }
-
-    const path = resolveWorkerEndpoint(kind);
-    let res = await httpJsonRequest("POST", `${baseUrl}${path}`, payload, token);
-
-    if (!res.ok && res.status === 401) {
-      setStoredToken("");
-      token = await ensureWorkerToken(baseUrl, true);
-      if (token) res = await httpJsonRequest("POST", `${baseUrl}${path}`, payload, token);
-    }
-
-    if (res.ok) {
-      if (cacheKey && sig) lastSentSig[cacheKey] = sig;
-      setSyncState("ok", "Synchro OK");
-    } else {
-      nextRetryAt = Date.now() + RETRY_DELAY_MS;
-      setSyncState("error", "Erreur synchro");
-    }
-
-    return res;
   }
 
   function spawnCelebrationBurst(type = "hunt", labelText = "") {
     if (!document.body) return;
     injectGlobalBubbleStyles();
-    const icons = type === "convoy" ? ["🚚", "🪵", "🍎", "✨"] : ["🏹", "✨", "🌿", "📐"];
+
+    const icons =
+      type === "convoy"
+        ? ["🚚", "🪵", "🍎", "✨"]
+        : ["🏹", "✨", "🌿", "📐"];
+
     let layer = document.getElementById("fmz-celebration-layer");
     if (!layer) {
       layer = document.createElement("div");
       layer.id = "fmz-celebration-layer";
       document.body.appendChild(layer);
     }
+
     const baseRight = 48 + Math.floor(Math.random() * 140);
     const baseBottom = 68;
+
     icons.forEach((icon, i) => {
       const p = document.createElement("span");
       p.className = "fmz-burst-particle";
@@ -622,6 +333,7 @@
       layer.appendChild(p);
       setTimeout(() => p.remove(), 1450);
     });
+
     if (labelText) {
       const tag = document.createElement("div");
       tag.className = `fmz-burst-label ${type === "convoy" ? "convoy" : "hunt"}`;
@@ -631,6 +343,42 @@
       layer.appendChild(tag);
       setTimeout(() => tag.remove(), 1850);
     }
+  }
+
+  function getDevUser() {
+    try {
+      const val = localStorage.getItem(STORAGE_KEYS.devUser);
+      return val && val.trim() ? val.trim() : DEFAULT_DEV_USER;
+    } catch (e) {
+      return DEFAULT_DEV_USER;
+    }
+  }
+
+  function hasStoredDevUser() {
+    try {
+      const val = localStorage.getItem(STORAGE_KEYS.devUser);
+      return !!(val && val.trim());
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function setDevUser(name) {
+    if (isSessionLocked()) return getDevUser();
+    const clean = String(name || "").trim() || DEFAULT_DEV_USER;
+    const changed = normalizePseudo(getDevUser()) !== normalizePseudo(clean);
+    try {
+      localStorage.setItem(STORAGE_KEYS.devUser, clean);
+    } catch (e) {}
+    if (changed) {
+      setStoredToken("");
+      setStoredPassword("");
+      promptedThisLoad = false;
+      Object.keys(lastSentSig).forEach((k) => delete lastSentSig[k]);
+      lastSyncUpdatedAt = 0;
+      nextRetryAt = 0;
+    }
+    return clean;
   }
 
   function readPlayerProfilesMap() {
@@ -644,7 +392,9 @@
   }
 
   function writePlayerProfilesMap(mapObj) {
-    try { localStorage.setItem(STORAGE_KEYS.playerProfiles, JSON.stringify(mapObj)); } catch (e) {}
+    try {
+      localStorage.setItem(STORAGE_KEYS.playerProfiles, JSON.stringify(mapObj));
+    } catch (e) {}
   }
 
   const BUILDING_NAMES = [
@@ -683,7 +433,9 @@
     for (const [key, val] of Object.entries(map)) {
       const name = canonicalLevelName(key, list);
       if (!name || !val || !Number.isFinite(Number(val.level))) continue;
-      if (!out[name] || Number(val.updatedAt || 0) >= Number(out[name].updatedAt || 0)) out[name] = val;
+      if (!out[name] || Number(val.updatedAt || 0) >= Number(out[name].updatedAt || 0)) {
+        out[name] = val;
+      }
     }
     return out;
   }
@@ -694,13 +446,26 @@
       hidden.push([el, el.style.visibility]);
       el.style.visibility = "hidden";
     });
-    try { return document.body ? document.body.innerText || "" : ""; }
-    finally { hidden.forEach(([el, v]) => { el.style.visibility = v; }); }
+    try {
+      return document.body ? document.body.innerText || "" : "";
+    } finally {
+      hidden.forEach(([el, v]) => {
+        el.style.visibility = v;
+      });
+    }
   }
 
   function getPlayerProfile(pseudo) {
     const norm = normalizePseudo(pseudo);
-    if (!norm) return { pseudo: "", attackSpeed: null, buildings: {}, lab: {}, updatedAt: 0 };
+    if (!norm) {
+      return {
+        pseudo: "",
+        attackSpeed: null,
+        buildings: {},
+        lab: {},
+        updatedAt: 0
+      };
+    }
     const map = readPlayerProfilesMap();
     const cur = map[norm] || {};
     return {
@@ -718,46 +483,78 @@
     if (!norm) return null;
 
     const map = readPlayerProfilesMap();
-    const prev = map[norm] || { pseudo: cleanName, attackSpeed: null, buildings: {}, lab: {}, updatedAt: 0 };
+    const prev = map[norm] || {
+      pseudo: cleanName,
+      attackSpeed: null,
+      buildings: {},
+      lab: {},
+      updatedAt: 0
+    };
 
     const sameLevels = (a, b) => {
-      const ka = Object.keys(a || {}), kb = Object.keys(b || {});
+      const ka = Object.keys(a || {});
+      const kb = Object.keys(b || {});
       return ka.length === kb.length && ka.every((k) => b[k] &&
         Number(a[k].level) === Number(b[k].level) &&
         (a[k].targetLevel ?? null) === (b[k].targetLevel ?? null) &&
         (a[k].remainingText || "") === (b[k].remainingText || "") &&
         Math.abs(Number(a[k].finishAt || 0) - Number(b[k].finishAt || 0)) < 5000);
     };
-    const nextBuildings = cleanLevelMap({ ...(prev.buildings || {}), ...((patch && patch.buildings) || {}) }, BUILDING_NAMES);
+    const nextBuildings = cleanLevelMap(
+      { ...(prev.buildings || {}), ...((patch && patch.buildings) || {}) },
+      BUILDING_NAMES
+    );
     const nextLab = cleanLevelMap({ ...(prev.lab || {}), ...((patch && patch.lab) || {}) }, LAB_NAMES);
-    const nextVa = patch && patch.attackSpeed !== undefined
-      ? (patch.attackSpeed != null && Number.isFinite(Number(patch.attackSpeed)) ? Number(patch.attackSpeed) : null)
-      : prev.attackSpeed;
-
-    if (map[norm] && sameLevels(prev.buildings, nextBuildings) && sameLevels(prev.lab, nextLab) && (prev.attackSpeed ?? null) === (nextVa ?? null)) {
+    const nextVa =
+      patch && patch.attackSpeed !== undefined
+        ? (patch.attackSpeed != null && Number.isFinite(Number(patch.attackSpeed)) ? Number(patch.attackSpeed) : null)
+        : prev.attackSpeed;
+    if (
+      map[norm] &&
+      sameLevels(prev.buildings, nextBuildings) &&
+      sameLevels(prev.lab, nextLab) &&
+      (prev.attackSpeed ?? null) === (nextVa ?? null)
+    ) {
       return prev;
     }
 
-    const next = { ...prev, pseudo: cleanName, attackSpeed: nextVa, buildings: nextBuildings, lab: nextLab, updatedAt: Date.now() };
+    const next = {
+      ...prev,
+      pseudo: cleanName,
+      attackSpeed:
+        patch && patch.attackSpeed !== undefined
+          ? (patch.attackSpeed != null && Number.isFinite(Number(patch.attackSpeed)) ? Number(patch.attackSpeed) : null)
+          : prev.attackSpeed,
+      buildings: nextBuildings,
+      lab: nextLab,
+      updatedAt: Date.now()
+    };
+
     map[norm] = next;
     writePlayerProfilesMap(map);
 
     if (syncRemote && getKnownAllianceKeys().has(norm)) {
       const curTdc = getPlayerTdc(cleanName);
-      syncWithWorker({
-        kind: "players",
-        alliance: OWN_ALLIANCE_TAG,
-        players: [{
-          name: next.pseudo,
-          pseudo: next.pseudo,
-          ...(curTdc != null && curTdc > 0 ? { tdc: curTdc } : {}),
-          attackSpeed: next.attackSpeed,
-          buildings: next.buildings,
-          lab: next.lab,
-          updatedAt: next.updatedAt
-        }]
-      }, `profile_${norm}`);
+      syncWithWorker(
+        {
+          kind: "players",
+          alliance: OWN_ALLIANCE_TAG,
+          players: [
+            {
+              name: next.pseudo,
+              pseudo: next.pseudo,
+              ...(curTdc != null && curTdc > 0 ? { tdc: curTdc } : {}),
+              attackSpeed: next.attackSpeed,
+              buildings: next.buildings,
+              lab: next.lab,
+              updatedAt: next.updatedAt
+            }
+          ]
+        },
+        `profile_${norm}`
+      );
     }
+
     return next;
   }
 
@@ -773,7 +570,9 @@
       const norm = normalizePseudo(name);
       const map = readPlayerProfilesMap();
       const prev = map[norm] || {};
-      const remoteUpdated = Number(p.updatedAt || 0), localUpdated = Number(prev.updatedAt || 0);
+      const remoteUpdated = Number(p.updatedAt || 0);
+      const localUpdated = Number(prev.updatedAt || 0);
+
       if (remoteUpdated && localUpdated && remoteUpdated < localUpdated) continue;
 
       const patch = {};
@@ -783,14 +582,21 @@
         const vaNum = Number(rawVa);
         if (Number.isFinite(vaNum) && vaNum >= 0) patch.attackSpeed = vaNum;
       }
-      if (p.buildings && typeof p.buildings === "object") patch.buildings = p.buildings;
-      if (p.lab && typeof p.lab === "object") patch.lab = p.lab;
+      if (p.buildings && typeof p.buildings === "object") {
+        patch.buildings = p.buildings;
+      }
+      if (p.lab && typeof p.lab === "object") {
+        patch.lab = p.lab;
+      }
+
       if (Object.keys(patch).length > 0) {
         updatePlayerProfile(name, patch, false);
         changed = true;
       }
     }
-    if (changed) renderGlobalBubble(true);
+    if (changed) {
+      renderGlobalBubble(true);
+    }
   }
 
   function readAllianceTdcMap() {
@@ -798,11 +604,15 @@
       const raw = localStorage.getItem(STORAGE_KEYS.allianceTdc);
       const parsed = JSON.parse(raw || "{}");
       return parsed && typeof parsed === "object" ? parsed : {};
-    } catch (e) { return {}; }
+    } catch (e) {
+      return {};
+    }
   }
 
   function writeAllianceTdcMap(mapObj) {
-    try { localStorage.setItem(STORAGE_KEYS.allianceTdc, JSON.stringify(mapObj)); } catch (e) {}
+    try {
+      localStorage.setItem(STORAGE_KEYS.allianceTdc, JSON.stringify(mapObj));
+    } catch (e) {}
   }
 
   function readAllianceStats() {
@@ -810,24 +620,49 @@
       const raw = localStorage.getItem(STORAGE_KEYS.allianceStats);
       const parsed = JSON.parse(raw || "null");
       return parsed && typeof parsed === "object" ? parsed : null;
-    } catch (e) { return null; }
+    } catch (e) {
+      return null;
+    }
   }
 
   function writeAllianceStats(statsObj) {
     try {
-      if (statsObj && typeof statsObj === "object") localStorage.setItem(STORAGE_KEYS.allianceStats, JSON.stringify(statsObj));
+      if (statsObj && typeof statsObj === "object") {
+        localStorage.setItem(STORAGE_KEYS.allianceStats, JSON.stringify(statsObj));
+      }
     } catch (e) {}
   }
 
   function computeAndStoreAllianceStatsFromMap(mapObj, now = Date.now()) {
     const knownKeys = getKnownAllianceKeys();
     const list = Object.entries(mapObj || {})
-      .filter(([k, v]) => k && !k.startsWith("_") && knownKeys.has(normalizePseudo((v && v.pseudo) || k)) && v && typeof v.tdc === "number" && v.tdc > 0)
-      .map(([, v]) => ({ name: playerDisplayName(v.pseudo), tdc: Math.floor(v.tdc) }))
+      .filter(
+        ([k, v]) =>
+          k &&
+          !k.startsWith("_") &&
+          knownKeys.has(normalizePseudo((v && v.pseudo) || k)) &&
+          v &&
+          typeof v.tdc === "number" &&
+          v.tdc > 0
+      )
+      .map(([, v]) => ({
+        name: playerDisplayName(v.pseudo),
+        tdc: Math.floor(v.tdc)
+      }))
       .sort((a, b) => b.tdc - a.tdc);
+
     if (!list.length) return null;
+
     const totalTdc = list.reduce((sum, p) => sum + p.tdc, 0);
-    const statsPayload = { alliance: OWN_ALLIANCE_TAG, memberCount: list.length, totalTdc, avgTdc: Math.round(totalTdc / list.length), topPlayers: list, updatedAt: now };
+    const avgTdc = Math.round(totalTdc / list.length);
+    const statsPayload = {
+      alliance: OWN_ALLIANCE_TAG,
+      memberCount: list.length,
+      totalTdc,
+      avgTdc,
+      topPlayers: list,
+      updatedAt: now
+    };
     writeAllianceStats(statsPayload);
     return statsPayload;
   }
@@ -835,90 +670,164 @@
   function ingestRemoteStats(rawStats) {
     if (!rawStats || typeof rawStats !== "object") return;
     if (Array.isArray(rawStats.topPlayers)) {
-      rawStats.topPlayers.forEach((p) => { if (p) registerAllianceMemberPseudo(p.name || p.pseudo || p.player); });
+      rawStats.topPlayers.forEach((p) => {
+        if (p) registerAllianceMemberPseudo(p.name || p.pseudo || p.player);
+      });
     }
     const filteredTop = Array.isArray(rawStats.topPlayers)
       ? rawStats.topPlayers.filter((p) => p && isKnownAllianceMemberName(p.name || p.pseudo || p.player))
       : undefined;
-    writeAllianceStats({
+    const normalized = {
       ...rawStats,
       ...(filteredTop !== undefined ? { topPlayers: filteredTop } : {}),
       updatedAt: Number(rawStats.updatedAt) || Date.now()
-    });
+    };
+    writeAllianceStats(normalized);
   }
 
   function isKnownAllianceMemberName(pseudo) {
     const norm = normalizePseudo(pseudo);
-    return !!norm && getKnownAllianceKeys().has(norm);
+    if (!norm) return false;
+    return getKnownAllianceKeys().has(norm);
   }
 
   function cleanAllianceTdcMap() {
-    const map = readAllianceTdcMap(), cleaned = {};
+    const map = readAllianceTdcMap();
+    const cleaned = {};
     let changed = false;
+
     for (const [k, v] of Object.entries(map)) {
-      if (k === "_lastScanAt") { cleaned[k] = v; continue; }
-      if (!v || typeof v !== "object") { changed = true; continue; }
-      const pseudo = String(v.pseudo || k).trim(), norm = normalizePseudo(pseudo);
-      if (isKnownAllianceMemberName(pseudo) && Number(v.tdc) > 0) cleaned[norm] = { ...v, pseudo, tdc: Math.floor(Number(v.tdc)) };
-      else changed = true;
+      if (k === "_lastScanAt") {
+        cleaned[k] = v;
+        continue;
+      }
+      if (!v || typeof v !== "object") {
+        changed = true;
+        continue;
+      }
+      const pseudo = String(v.pseudo || k).trim();
+      const norm = normalizePseudo(pseudo);
+      if (isKnownAllianceMemberName(pseudo) && Number(v.tdc) > 0) {
+        cleaned[norm] = { ...v, pseudo, tdc: Math.floor(Number(v.tdc)) };
+      } else {
+        changed = true;
+      }
     }
-    if (changed) writeAllianceTdcMap(cleaned);
+
+    if (changed) {
+      writeAllianceTdcMap(cleaned);
+    }
     return cleaned;
   }
 
   function ingestRemotePlayersTdc(remotePlayers) {
     if (!Array.isArray(remotePlayers) || !remotePlayers.length) return;
-    const map = readAllianceTdcMap(), now = Date.now();
+    const map = readAllianceTdcMap();
+    const now = Date.now();
     let updated = false;
+
     for (const p of remotePlayers) {
       if (!p || typeof p !== "object") continue;
       const name = String(p.name || p.pseudo || p.player || "").trim();
       if (!isCleanPlayerName(name)) continue;
       registerAllianceMemberPseudo(name);
       if (!isKnownAllianceMemberName(name)) continue;
-      const norm = normalizePseudo(name), num = parseLeadingFrNumber(p.tdc ?? p.terrain ?? p.area ?? 0);
+      const norm = normalizePseudo(name);
+      const rawTdc = p.tdc ?? p.terrain ?? p.area ?? 0;
+      const num = parseLeadingFrNumber(rawTdc);
       if (!norm || !Number.isFinite(num) || num <= 0) continue;
-      const remoteUpdated = Number(p.updatedAt || 0), localEntry = map[norm], localUpdated = Number((localEntry && localEntry.updatedAt) || 0);
+      const remoteUpdated = Number(p.updatedAt || 0);
+      const localEntry = map[norm];
+      const localUpdated = Number((localEntry && localEntry.updatedAt) || 0);
       if (!localEntry || localEntry.source !== "alliance_page" || (remoteUpdated && remoteUpdated > localUpdated)) {
-        map[norm] = { pseudo: name, tdc: Math.floor(num), alliance: OWN_ALLIANCE_TAG, source: localEntry && localEntry.source === "alliance_page" ? "alliance_page" : "worker", updatedAt: remoteUpdated || now };
+        map[norm] = {
+          pseudo: name,
+          tdc: Math.floor(num),
+          alliance: OWN_ALLIANCE_TAG,
+          source: localEntry && localEntry.source === "alliance_page" ? "alliance_page" : "worker",
+          updatedAt: remoteUpdated || now
+        };
         updated = true;
       }
     }
+
     if (updated) {
       writeAllianceTdcMap(map);
       computeAndStoreAllianceStatsFromMap(map, now);
     }
+
     ingestRemotePlayerProfiles(remotePlayers);
   }
 
   function getPlayerTdc(pseudo) {
     const norm = normalizePseudo(pseudo);
     if (!norm) return null;
-    const map = readAllianceTdcMap(), entry = map[norm];
-    if (entry && typeof entry.tdc === "number" && entry.tdc > 0) return Math.floor(entry.tdc);
-    const stats = readAllianceStats(), top = stats && (stats.topPlayers || stats.ranking || stats.items);
+    const map = readAllianceTdcMap();
+    const entry = map[norm];
+    if (entry && typeof entry.tdc === "number" && entry.tdc > 0) {
+      return Math.floor(entry.tdc);
+    }
+    const stats = readAllianceStats();
+    const top = stats && (stats.topPlayers || stats.ranking || stats.items);
     if (Array.isArray(top)) {
       const found = top.find((p) => normalizePseudo(p && (p.name || p.pseudo || p.player)) === norm);
       const val = found ? parseLeadingFrNumber(found.tdc ?? found.terrain ?? found.value) : null;
       if (val && val > 0) return Math.floor(val);
     }
     const fallback = DEFAULT_PLAYERS.find((p) => normalizePseudo(p.name) === norm);
-    return fallback && typeof fallback.tdc === "number" && fallback.tdc > 0 ? Math.floor(fallback.tdc) : null;
+    if (fallback && typeof fallback.tdc === "number" && fallback.tdc > 0) {
+      return Math.floor(fallback.tdc);
+    }
+    return null;
+  }
+
+  function getHuntTdcSummary(huntItem) {
+    const chain = getHuntTdcChain().get(String((huntItem && (huntItem.sig || huntItem.id)) || ""));
+    if (chain && chain.before > 0) {
+      return {
+        hasTdc: true,
+        beforeTdc: chain.before,
+        afterTdc: chain.after,
+        gainedTdc: chain.gain
+      };
+    }
+    const playerPseudo = (huntItem && huntItem.player) || getDevUser();
+    const baseTdc = getPlayerTdc(playerPseudo);
+    if (!baseTdc || baseTdc <= 0) {
+      return { hasTdc: false, beforeTdc: null, afterTdc: null, gainedTdc: 0 };
+    }
+    const gainedTdc = Math.max(0, Number(huntItem && huntItem.area) || 0);
+    const afterTdc = baseTdc + gainedTdc;
+    return {
+      hasTdc: true,
+      beforeTdc: baseTdc,
+      afterTdc,
+      gainedTdc
+    };
   }
 
   function estimateHuntDurationSec(areaVal) {
     const cleanArea = Math.max(0, Number(areaVal) || 0);
     if (cleanArea <= 0) return 0;
-    const validBench = readJsonArray(STORAGE_KEYS.huntBenchmarks).filter((b) => b && Number(b.area) > 0 && Number(b.durationSec) > 0);
+
+    const benchmarks = readJsonArray(STORAGE_KEYS.huntBenchmarks);
+    const validBench = benchmarks.filter((b) => b && Number(b.area) > 0 && Number(b.durationSec) > 0);
     if (validBench.length > 0) {
-      const nearest = validBench.slice().sort((a, b) => Math.abs(Number(a.area) - cleanArea) - Math.abs(Number(b.area) - cleanArea))[0];
+      const nearest = validBench
+        .slice()
+        .sort((a, b) => Math.abs(Number(a.area) - cleanArea) - Math.abs(Number(b.area) - cleanArea))[0];
       return Math.max(60, Math.round((cleanArea / Number(nearest.area)) * Number(nearest.durationSec)));
     }
-    const history = readJsonArray(STORAGE_KEYS.huntHistory).filter((h) => h && Number(h.area) > 0 && Number(h.firstSeenAt || h.detectedAt) > 0 && Number(h.finishedAt || h.arrivalAt) > 0);
+
+    const history = readJsonArray(STORAGE_KEYS.huntHistory).filter(
+      (h) => h && Number(h.area) > 0 && Number(h.firstSeenAt || h.detectedAt) > 0 && Number(h.finishedAt || h.arrivalAt) > 0
+    );
     if (history.length > 0) {
-      const h0 = history[0], dur0 = Math.max(60, Math.round((Number(h0.finishedAt || h0.arrivalAt) - Number(h0.firstSeenAt || h0.detectedAt)) / 1000));
+      const h0 = history[0];
+      const dur0 = Math.max(60, Math.round((Number(h0.finishedAt || h0.arrivalAt) - Number(h0.firstSeenAt || h0.detectedAt)) / 1000));
       return Math.max(60, Math.round((cleanArea / Number(h0.area)) * dur0));
     }
+
     return Math.round(82000 + cleanArea * 4.5);
   }
 
@@ -926,12 +835,21 @@
     if (!attackItem || typeof attackItem !== "object") return 0;
     const direct = Number(attackItem.ants) || 0;
     if (direct > 0) return Math.floor(direct);
+
     if (Array.isArray(attackItem.troops) && attackItem.troops.length) {
-      const fromTroops = attackItem.troops.reduce((sum, t) => sum + (Number(t && t.quantity) || 0), 0);
+      const fromTroops = attackItem.troops.reduce(
+        (sum, t) => sum + (Number(t && t.quantity) || 0),
+        0
+      );
       if (fromTroops > 0) return Math.floor(fromTroops);
     }
-    const m = String(attackItem.rawText || attackItem.arrivalLabel || "").match(/([\d\s\u00a0.,]+)\s+fourmis?\b/i);
-    return m ? Math.floor(parseFrInt(m[1]) || 0) : 0;
+
+    const fallbackText = String(attackItem.rawText || attackItem.arrivalLabel || "");
+    const m = fallbackText.match(/([\d\s\u00a0.,]+)\s+fourmis?\b/i);
+    if (m) {
+      return Math.floor(parseFrInt(m[1]) || 0);
+    }
+    return 0;
   }
 
   function simulateTimeline(nowMs = Date.now(), extraHunts = [], untilMs = Infinity, extraAttacks = []) {
@@ -942,83 +860,460 @@
       if (!running.has(k)) running.set(k, getPlayerTdc(pseudo));
       return running.get(k);
     };
-    const events = [], seen = new Set();
-    getAllAllianceAttacks(nowMs).forEach((a) => events.push({ kind: "attack", at: Number(a.arrivalAt || 0), item: a }));
-    (extraAttacks || []).forEach((a) => events.push({ kind: "attack", at: Number(a.arrivalAt || 0), item: a }));
+
+    const events = [];
+    const seen = new Set();
+
+    getAllAllianceAttacks(nowMs).forEach((a) =>
+      events.push({ kind: "attack", at: Number(a.arrivalAt || 0), item: a })
+    );
+    (extraAttacks || []).forEach((a) =>
+      events.push({ kind: "attack", at: Number(a.arrivalAt || 0), item: a })
+    );
+
     getAllActiveHunts(nowMs).concat(extraHunts || []).forEach((h) => {
       const k = String(h.sig || h.id);
       if (seen.has(k)) return;
       seen.add(k);
       events.push({ kind: "hunt", at: Number(h.arrivalAt || 0), item: h });
     });
-    const eligibleEvents = events.filter((ev) => Number.isFinite(ev.at) && ev.at <= untilMs).sort((x, y) => x.at - y.at);
-    const attacks = new Map(), hunts = new Map();
+
+    const eligibleEvents = events.filter((ev) => Number.isFinite(ev.at) && ev.at <= untilMs);
+    eligibleEvents.sort((x, y) => x.at - y.at);
+
+    const attacks = new Map();
+    const hunts = new Map();
+
     for (const ev of eligibleEvents) {
       if (ev.kind === "attack") {
-        const a = ev.item, ants = Math.max(0, getAttackSentAnts(a)), tBefore = getRun(a.target), aBefore = getRun(a.attacker);
-        let willFail = false, failReason = "", ratioPct = null;
+        const a = ev.item;
+        const ants = Math.max(0, getAttackSentAnts(a));
+        const tBefore = getRun(a.target);
+        const aBefore = getRun(a.attacker);
+
+        let willFail = false;
+        let failReason = "";
+        let ratioPct = null;
+
         if (tBefore != null && tBefore > 0 && aBefore != null && aBefore > 0) {
           ratioPct = Math.round((tBefore / aBefore) * 100);
-          if (tBefore < aBefore * 0.5) { willFail = true; failReason = `cible trop petite (${ratioPct}% < 50%)`; }
-          else if (tBefore > aBefore * 3) { willFail = true; failReason = `cible trop grande (${ratioPct}% > 300%)`; }
+          if (tBefore < aBefore * 0.5) {
+            willFail = true;
+            failReason = `cible trop petite (${ratioPct}% < 50%)`;
+          } else if (tBefore > aBefore * 3) {
+            willFail = true;
+            failReason = `cible trop grande (${ratioPct}% > 300%)`;
+          }
         }
+
         const maxSteal20 = tBefore != null && tBefore > 0 ? Math.floor(tBefore * 0.2) : null;
-        const taken = willFail || !(tBefore > 0) ? 0 : (ants > 0 ? Math.min(ants, maxSteal20) : maxSteal20);
-        const tAfter = tBefore != null ? Math.max(0, tBefore - taken) : null, aAfter = aBefore != null ? aBefore + taken : null;
+        let taken = 0;
+        if (!willFail && tBefore != null && tBefore > 0) {
+          if (ants > 0) {
+            taken = Math.min(ants, maxSteal20);
+          } else {
+            taken = maxSteal20;
+          }
+        }
+
+        const tAfter = tBefore != null ? Math.max(0, tBefore - taken) : null;
+        const aAfter = aBefore != null ? aBefore + taken : null;
+
         if (tBefore != null) running.set(normalizePseudo(a.target), tAfter);
         if (aBefore != null) running.set(normalizePseudo(a.attacker), aAfter);
-        attacks.set(String(a.sig || a.id), { item: a, ants, taken, maxSteal20, willFail, failReason, ratioPct, target: { before: tBefore, after: tAfter }, attacker: { before: aBefore, after: aAfter } });
+
+        attacks.set(String(a.sig || a.id), {
+          item: a,
+          ants,
+          taken,
+          maxSteal20,
+          willFail,
+          failReason,
+          ratioPct,
+          target: { before: tBefore, after: tAfter },
+          attacker: { before: aBefore, after: aAfter }
+        });
       } else {
-        const h = ev.item, gain = Math.max(0, Number(h.area) || 0), before = getRun(h.player), after = before != null ? before + gain : null;
+        const h = ev.item;
+        const gain = Math.max(0, Number(h.area) || 0);
+        const before = getRun(h.player);
+        const after = before != null ? before + gain : null;
         if (before != null) running.set(normalizePseudo(h.player), after);
         hunts.set(String(h.sig || h.id), { item: h, gain, before, after });
       }
     }
+
     return { at: nowMs, attacks, hunts, finalTdc: running };
   }
 
+  function evaluateSafeAttackTake(targetPseudo, attackerPseudo, availableAnts, arrivalAt) {
+    const now = Date.now();
+    const targetKey = normalizePseudo(targetPseudo);
+    const attackerKey = normalizePseudo(attackerPseudo);
+    const ants = Math.max(0, Math.floor(Number(availableAnts) || 0));
+    if (!targetKey || !attackerKey || !ants || !arrivalAt || arrivalAt <= now) {
+      return { ready: false, reason: "Renseigne ton armée et vérifie les données d'attaque." };
+    }
+
+    const directTargetTdc = getPlayerTdc(targetPseudo);
+    const directAttackerTdc = getPlayerTdc(attackerPseudo);
+    const beforeArrival = simulateTimeline(now, [], arrivalAt - 1);
+    const targetAtArrival = beforeArrival.finalTdc.has(targetKey) && beforeArrival.finalTdc.get(targetKey) > 0
+      ? beforeArrival.finalTdc.get(targetKey)
+      : directTargetTdc;
+    const attackerAtArrival = beforeArrival.finalTdc.has(attackerKey) && beforeArrival.finalTdc.get(attackerKey) > 0
+      ? beforeArrival.finalTdc.get(attackerKey)
+      : directAttackerTdc;
+
+    if (!(targetAtArrival > 0) || !(attackerAtArrival > 0)) {
+      return { ready: false, reason: "TDC de la cible ou de l'attaquant indisponible." };
+    }
+
+    if (targetKey === attackerKey) {
+      const maxTake = Math.min(ants, Math.floor(targetAtArrival * 0.2));
+      return {
+        ready: true,
+        maxTake,
+        targetAtArrival,
+        attackerAtArrival,
+        theoreticalMax: maxTake,
+        constrained: false,
+        reason: "Simulation sur ton propre compte (100%)"
+      };
+    }
+
+    const ratio = targetAtArrival / attackerAtArrival;
+    if (ratio < 0.5 || ratio > 3) {
+      return {
+        ready: false,
+        outOfRange: true,
+        ratioPct: Math.round(ratio * 100),
+        reason: `Hors règle 50%–300% à l'arrivée (${Math.round(ratio * 100)}%).`
+      };
+    }
+
+    const theoreticalMax = Math.min(ants, Math.floor(targetAtArrival * 0.2));
+    if (theoreticalMax <= 0) {
+      return { ready: true, maxTake: 0, targetAtArrival, attackerAtArrival, reason: "Prise maximale déjà nulle." };
+    }
+
+    const baseline = simulateTimeline(now);
+    const baselineBySig = baseline.attacks;
+    const isSafe = (take) => {
+      const candidate = {
+        id: "fmz_live_attack_preview",
+        sig: "fmz_live_attack_preview",
+        type: "attack",
+        attacker: playerDisplayName(attackerPseudo),
+        target: playerDisplayName(targetPseudo),
+        ants: take,
+        arrivalAt,
+        active: true
+      };
+      const projected = simulateTimeline(now, [], Infinity, [candidate]);
+      const own = projected.attacks.get("fmz_live_attack_preview");
+      if (!own || own.willFail || own.taken > take) return false;
+
+      for (const [sig, oldEval] of baselineBySig.entries()) {
+        if (Number(oldEval.item && oldEval.item.arrivalAt || 0) < arrivalAt) continue;
+        const nextEval = projected.attacks.get(sig);
+        if (oldEval && !oldEval.willFail && nextEval && nextEval.willFail) return false;
+      }
+      return true;
+    };
+
+    let low = 0;
+    let high = theoreticalMax;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      if (isSafe(mid)) low = mid;
+      else high = mid - 1;
+    }
+
+    return {
+      ready: true,
+      maxTake: low,
+      targetAtArrival,
+      attackerAtArrival,
+      theoreticalMax,
+      constrained: low < theoreticalMax,
+      reason: low < theoreticalMax
+        ? "Limite réduite pour préserver les autres attaques."
+        : "Aucune autre attaque connue n'est compromise."
+    };
+  }
+
+  function getAttackPageTargetPseudo() {
+    if (!IS_ENNEMIE || !document.body) return "";
+    const text = document.body.innerText || "";
+    const match = text.match(/vous\s+allez\s+attaquer\s+([^\n!]+)\s*!/i);
+    return match ? playerDisplayName(match[1].trim()) : "";
+  }
+
+  const ATTACK_UNIT_LABELS = [
+    "jeune soldate naine", "soldate naine", "naine d'elite", "jeune soldate", "soldate", "concierge",
+    "artilleuse", "artilleuse d'elite", "soldate d'elite", "tank", "tueuse", "tueuse d'elite"
+  ];
+
+  function getAttackPageArmyAnts() {
+    const skipTypes = ["hidden", "submit", "button", "checkbox", "radio", "image", "reset"];
+    let total = 0;
+    let rowsFound = 0;
+    document.querySelectorAll("tr").forEach((tr) => {
+      if (tr.closest("#fmz-gb-root, #fmz-gb-left-dock")) return;
+      const first = tr.querySelector("td, th");
+      if (!first || !ATTACK_UNIT_LABELS.includes(foldName(first.textContent))) return;
+      rowsFound += 1;
+      tr.querySelectorAll("input").forEach((el) => {
+        if (el.disabled || skipTypes.includes(String(el.type || "text").toLowerCase())) return;
+        total += Number(String(el.value || "").replace(/\D/g, "")) || 0;
+      });
+    });
+    if (rowsFound > 0) return total;
+
+    const attackButton = Array.from(document.querySelectorAll("button, input[type='submit'], input[type='button']"))
+      .find((el) => /attaquer/i.test(String(el.value || el.textContent || "")));
+    const scope = (attackButton && (attackButton.closest("form") || (attackButton.parentElement && attackButton.parentElement.parentElement))) || document;
+    return Array.from(scope.querySelectorAll("input[type='text'], input[type='number'], input:not([type])"))
+      .filter((el) => !el.disabled && el.offsetParent !== null && !el.closest("#fmz-gb-root"))
+      .reduce((sum, el) => sum + (parseFrInt(el.value) || 0), 0);
+  }
+
+  function getAttackPageArrivalAt(targetPseudo) {
+    const attacker = getDevUser();
+    const va = getPlayerAttackSpeed(attacker);
+    const travel = estimateAttackTravelSeconds(attacker, targetPseudo, va);
+    return travel ? Date.now() + travel.seconds * 1000 : null;
+  }
+
+  function setupAllianceAttackLimitBubble() {
+    if (!IS_ENNEMIE || !document.body) return;
+    const target = getAttackPageTargetPseudo();
+    if (!target || !isKnownAllianceMemberName(target)) {
+      const old = document.getElementById("fmz-alliance-attack-limit");
+      if (old) old.remove();
+      return;
+    }
+
+    let anchor = null;
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      if (/aide\s+sur\s+les\s+attaques/i.test(node.nodeValue || "")) {
+        anchor = node.parentElement;
+        break;
+      }
+    }
+    if (!anchor) return;
+
+    let bubble = document.getElementById("fmz-alliance-attack-limit");
+    if (!bubble) {
+      bubble = document.createElement("span");
+      bubble.id = "fmz-alliance-attack-limit";
+      bubble.style.cssText = "display:inline-block;vertical-align:middle;margin:4px 0 4px 8px;padding:5px 9px;border:1px solid #64748b;border-radius:8px;background:#172033;color:#f8fafc;font-size:12px;line-height:1.35;font-weight:700;box-shadow:0 2px 7px rgba(0,0,0,.18);";
+      anchor.insertAdjacentElement("afterend", bubble);
+    }
+
+    const paint = (state, html, title) => {
+      const th = {
+        ok: ["#34d399", "rgba(6,78,59,.94)"],
+        bad: ["#f87171", "rgba(127,29,29,.94)"],
+        warn: ["#d97706", "#172033"],
+        idle: ["#64748b", "#172033"]
+      }[state];
+      bubble.style.borderColor = th[0];
+      bubble.style.background = th[1];
+      bubble.innerHTML = html;
+      bubble.title = title || "";
+    };
+
+    const update = () => {
+      const ants = getAttackPageArmyAnts();
+      const arrivalAt = getAttackPageArrivalAt(target);
+      const key = [target, ants, arrivalAt ? Math.floor(arrivalAt / 5000) : 0].join("|");
+      if (bubble.dataset.fmzKey === key) return;
+      bubble.dataset.fmzKey = key;
+
+      if (!arrivalAt) {
+        paint("warn", "🎯 VA / coordonnées manquantes<br><span style=\"font-weight:500\">Ouvre le Laboratoire et la page Membres</span>");
+        return;
+      }
+
+      const result = evaluateSafeAttackTake(target, getDevUser(), 1e12, arrivalAt);
+      if (result.outOfRange) {
+        paint(
+          "bad",
+          `✖ L'attaque n'arrivera pas<br><span style="font-weight:500">Cible à ${result.ratioPct} % de ton TDC (règle 50–300 %)</span>`,
+          result.reason
+        );
+        return;
+      }
+      if (!result.ready) {
+        paint("warn", `🎯 Calcul indisponible<br><span style="font-weight:500">${esc(result.reason)}</span>`, result.reason);
+        return;
+      }
+      const max = result.maxTake;
+      if (!(max > 0)) {
+        paint("bad", "✖ Rien à prendre<br><span style=\"font-weight:500\">Prise maximale nulle</span>", result.reason);
+        return;
+      }
+
+      const head = `✔ Arrivera · Flood max = <span style="color:#6ee7b7">${formatNumber(max)} cm²</span> en 1 attaque`;
+      const note = result.constrained ? "Limité pour préserver les autres attaques" : "Autres attaques préservées";
+      if (ants <= 0) {
+        paint("ok", `${head}<br><span style="font-weight:500">${note} · renseigne ton armée pour vérifier</span>`, result.reason);
+      } else if (ants > max) {
+        paint(
+          "ok",
+          `${head}<br><span style="display:inline-block;margin-top:4px;padding:2px 8px;border-radius:6px;background:#7f1d1d;border:1px solid #f87171;color:#fecaca">🚨 Quantité max dépassée : ${formatNumber(ants - max)} fourmis en trop</span>`,
+          result.reason
+        );
+      } else {
+        paint("ok", `${head}<br><span style="font-weight:500">Armée ${formatNumber(ants)} ≤ max · ${note}</span>`, result.reason);
+      }
+    };
+
+    if (!bubble.dataset.fmzBound) {
+      bubble.dataset.fmzBound = "1";
+      const attackButton = Array.from(document.querySelectorAll("button, input[type='submit'], input[type='button']"))
+        .find((el) => /attaquer/i.test(String(el.value || el.textContent || "")));
+      const scope = attackButton ? (attackButton.closest("form") || attackButton.parentElement && attackButton.parentElement.parentElement || document) : document;
+      scope.addEventListener("input", update, true);
+      scope.addEventListener("change", update, true);
+      document.addEventListener("click", () => setTimeout(update, 80), true);
+      const timer = setInterval(() => {
+        if (!document.body.contains(bubble)) {
+          clearInterval(timer);
+          return;
+        }
+        update();
+      }, 1000);
+    }
+    update();
+  }
+
   let tdcChainCache = { at: 0, attacks: new Map(), hunts: new Map(), finalTdc: new Map() };
+
   function getTdcChains() {
     const nowMs = Date.now();
     if (nowMs - tdcChainCache.at < 500) return tdcChainCache;
     tdcChainCache = simulateTimeline(nowMs);
     return tdcChainCache;
   }
-  function getAttackTdcChain() { return getTdcChains().attacks; }
+
+  function getAttackTdcChain() {
+    return getTdcChains().attacks;
+  }
+
+  function getHuntTdcChain() {
+    return getTdcChains().hunts;
+  }
 
   function getAttackEvaluation(attackItem) {
     const chain = getAttackTdcChain().get(String((attackItem && (attackItem.sig || attackItem.id)) || ""));
     if (chain) return chain;
-    const tBefore = getPlayerTdc(attackItem && attackItem.target), aBefore = getPlayerTdc(attackItem && attackItem.attacker), ants = Math.max(0, getAttackSentAnts(attackItem));
-    let willFail = false, failReason = "", ratioPct = null;
+    const tBefore = getPlayerTdc(attackItem && attackItem.target);
+    const aBefore = getPlayerTdc(attackItem && attackItem.attacker);
+    const ants = Math.max(0, getAttackSentAnts(attackItem));
+    let willFail = false;
+    let failReason = "";
+    let ratioPct = null;
     if (tBefore && aBefore) {
       ratioPct = Math.round((tBefore / aBefore) * 100);
-      if (tBefore < aBefore * 0.5) { willFail = true; failReason = `cible trop petite (${ratioPct}% < 50%)`; }
-      else if (tBefore > aBefore * 3) { willFail = true; failReason = `cible trop grande (${ratioPct}% > 300%)`; }
+      if (tBefore < aBefore * 0.5) {
+        willFail = true;
+        failReason = `cible trop petite (${ratioPct}% < 50%)`;
+      } else if (tBefore > aBefore * 3) {
+        willFail = true;
+        failReason = `cible trop grande (${ratioPct}% > 300%)`;
+      }
     }
     const maxSteal20 = tBefore ? Math.floor(tBefore * 0.2) : null;
     const taken = willFail || !tBefore ? 0 : (ants > 0 ? Math.min(ants, maxSteal20) : maxSteal20);
-    return { item: attackItem, ants, taken, maxSteal20, willFail, failReason, ratioPct, target: { before: tBefore, after: tBefore != null ? Math.max(0, tBefore - taken) : null }, attacker: { before: aBefore, after: aBefore != null ? aBefore + taken : null } };
+    return {
+      item: attackItem,
+      ants,
+      taken,
+      maxSteal20,
+      willFail,
+      failReason,
+      ratioPct,
+      target: { before: tBefore, after: tBefore != null ? Math.max(0, tBefore - taken) : null },
+      attacker: { before: aBefore, after: aBefore != null ? aBefore + taken : null }
+    };
   }
 
   function getAttackTdcSummary(attackItem) {
-    const ev = getAttackEvaluation(attackItem), baseTdc = ev.target.before;
-    if (!baseTdc || baseTdc <= 0) return { hasTdc: false, hasAnts: ev.ants > 0, beforeTdc: null, afterTdc: null, sentAnts: ev.ants, taken: 0, maxSteal20: null, willFail: false, failReason: "", ratioPct: ev.ratioPct };
-    return { hasTdc: true, hasAnts: ev.ants > 0, beforeTdc: baseTdc, afterTdc: ev.target.after, sentAnts: ev.ants, taken: ev.taken, maxSteal20: ev.maxSteal20, willFail: ev.willFail, failReason: ev.failReason, ratioPct: ev.ratioPct };
+    const ev = getAttackEvaluation(attackItem);
+    const baseTdc = ev.target.before;
+    if (!baseTdc || baseTdc <= 0) {
+      return {
+        hasTdc: false,
+        hasAnts: ev.ants > 0,
+        beforeTdc: null,
+        afterTdc: null,
+        sentAnts: ev.ants,
+        taken: 0,
+        maxSteal20: null,
+        willFail: false,
+        failReason: "",
+        ratioPct: ev.ratioPct
+      };
+    }
+    return {
+      hasTdc: true,
+      hasAnts: ev.ants > 0,
+      beforeTdc: baseTdc,
+      afterTdc: ev.target.after,
+      sentAnts: ev.ants,
+      taken: ev.taken,
+      maxSteal20: ev.maxSteal20,
+      willFail: ev.willFail,
+      failReason: ev.failReason,
+      ratioPct: ev.ratioPct
+    };
   }
 
   function getAttackerTdcSummary(attackItem) {
-    const ev = getAttackEvaluation(attackItem), baseTdc = ev.attacker.before;
-    if (!baseTdc || baseTdc <= 0) return { hasTdc: false, hasAnts: ev.ants > 0, beforeTdc: null, afterTdc: null, sentAnts: ev.ants, taken: 0, willFail: false, failReason: "", ratioPct: ev.ratioPct };
-    return { hasTdc: true, hasAnts: ev.ants > 0, beforeTdc: baseTdc, afterTdc: ev.attacker.after, sentAnts: ev.ants, taken: ev.taken, willFail: ev.willFail, failReason: ev.failReason, ratioPct: ev.ratioPct };
+    const ev = getAttackEvaluation(attackItem);
+    const baseTdc = ev.attacker.before;
+    if (!baseTdc || baseTdc <= 0) {
+      return {
+        hasTdc: false,
+        hasAnts: ev.ants > 0,
+        beforeTdc: null,
+        afterTdc: null,
+        sentAnts: ev.ants,
+        taken: 0,
+        willFail: false,
+        failReason: "",
+        ratioPct: ev.ratioPct
+      };
+    }
+    return {
+      hasTdc: true,
+      hasAnts: ev.ants > 0,
+      beforeTdc: baseTdc,
+      afterTdc: ev.attacker.after,
+      sentAnts: ev.ants,
+      taken: ev.taken,
+      willFail: ev.willFail,
+      failReason: ev.failReason,
+      ratioPct: ev.ratioPct
+    };
   }
 
   function getPlayerAttackSpeed(pseudo) {
     const norm = normalizePseudo(pseudo);
     if (!norm) return null;
-    const prof = getPlayerProfile(pseudo), labVa = prof.lab && (prof.lab["Vitesse d'attaque"] || prof.lab["Vitesse d’attaque"]);
-    if (labVa && labVa.level != null && Number.isFinite(Number(labVa.level)) && Number(labVa.level) >= 0) return Number(labVa.level);
-    if (prof.attackSpeed != null && Number.isFinite(Number(prof.attackSpeed)) && Number(prof.attackSpeed) >= 0) return Number(prof.attackSpeed);
+    const prof = getPlayerProfile(pseudo);
+    const labVa = prof.lab && (prof.lab["Vitesse d'attaque"] || prof.lab["Vitesse d’attaque"]);
+    if (labVa && labVa.level != null && Number.isFinite(Number(labVa.level)) && Number(labVa.level) >= 0) {
+      return Number(labVa.level);
+    }
+    if (prof.attackSpeed != null && Number.isFinite(Number(prof.attackSpeed)) && Number(prof.attackSpeed) >= 0) {
+      return Number(prof.attackSpeed);
+    }
     const fb = DEFAULT_PLAYERS.find((p) => normalizePseudo(p.name) === norm);
     return fb && typeof fb.va === "number" && fb.va > 0 ? fb.va : null;
   }
@@ -1032,118 +1327,958 @@
   }
 
   function estimateAttackTravelSeconds(attackerPseudo, targetPseudo, attackerVa) {
-    const from = getPlayerCoordinates(attackerPseudo), to = getPlayerCoordinates(targetPseudo), va = Number(attackerVa);
+    const from = getPlayerCoordinates(attackerPseudo);
+    const to = getPlayerCoordinates(targetPseudo);
+    const va = Number(attackerVa);
     if (!from || !to || !Number.isFinite(va) || va < 0) return null;
-    const dx = from.x - to.x, dy = from.y - to.y, distance = Math.sqrt(dx * dx + dy * dy);
+    const dx = from.x - to.x;
+    const dy = from.y - to.y;
+    const distance = Math.sqrt(dx * dx + dy * dy);
     const seconds = (1 - Math.exp(-distance / 350)) * 7.375 * Math.pow(0.9, va) * 86400;
     return Number.isFinite(seconds) && seconds >= 0 ? { distance, seconds: Math.max(1, Math.round(seconds)) } : null;
   }
 
   function evaluateTargetAttackability(targetPseudo, attackerPseudo = getDevUser(), nowMs = Date.now()) {
-    const targetNorm = normalizePseudo(targetPseudo), attackerNorm = normalizePseudo(attackerPseudo), sim = simulateTimeline(nowMs);
-    const baseTargetTdc = getPlayerTdc(targetPseudo), baseAttackerTdc = getPlayerTdc(attackerPseudo);
-    const targetVa = getPlayerAttackSpeed(targetPseudo), attackerVa = getPlayerAttackSpeed(attackerPseudo);
+    const targetNorm = normalizePseudo(targetPseudo);
+    const attackerNorm = normalizePseudo(attackerPseudo);
+    const sim = simulateTimeline(nowMs);
+
+    const baseTargetTdc = getPlayerTdc(targetPseudo);
+    const baseAttackerTdc = getPlayerTdc(attackerPseudo);
+
+    const projTargetTdc = baseTargetTdc;
+    const projAttackerTdc = baseAttackerTdc;
+
+    const targetVa = getPlayerAttackSpeed(targetPseudo);
+    const attackerVa = getPlayerAttackSpeed(attackerPseudo);
     const travel = estimateAttackTravelSeconds(attackerPseudo, targetPseudo, attackerVa);
     const arrivalAt = travel ? nowMs + travel.seconds * 1000 : null;
     const arrivalSim = arrivalAt ? simulateTimeline(nowMs, [], arrivalAt - 1) : null;
-    const arrivalTargetTdc = arrivalSim && arrivalSim.finalTdc.has(targetNorm) && arrivalSim.finalTdc.get(targetNorm) > 0 ? arrivalSim.finalTdc.get(targetNorm) : baseTargetTdc;
-    const arrivalAttackerTdc = arrivalSim && arrivalSim.finalTdc.has(attackerNorm) && arrivalSim.finalTdc.get(attackerNorm) > 0 ? arrivalSim.finalTdc.get(attackerNorm) : baseAttackerTdc;
-    const arrivalRatioPct = arrivalTargetTdc > 0 && arrivalAttackerTdc > 0 ? Math.round((arrivalTargetTdc / arrivalAttackerTdc) * 100) : null;
-    const arrivalAttackable = arrivalRatioPct == null ? null : arrivalTargetTdc >= arrivalAttackerTdc * 0.5 && arrivalTargetTdc <= arrivalAttackerTdc * 3;
-    const currentRatioPct = baseTargetTdc > 0 && baseAttackerTdc > 0 ? Math.round((baseTargetTdc / baseAttackerTdc) * 100) : null;
-    const currentAttackable = currentRatioPct == null ? null : baseTargetTdc >= baseAttackerTdc * 0.5 && baseTargetTdc <= baseAttackerTdc * 3;
-    const safeToAttack = currentAttackable === false || arrivalAttackable === false ? false : (currentAttackable === true && arrivalAttackable === true ? true : null);
-    const futureMovesCount = Array.from(sim.attacks.values()).filter((ev) => normalizePseudo(ev.item && ev.item.target) === targetNorm || normalizePseudo(ev.item && ev.item.attacker) === targetNorm || normalizePseudo(ev.item && ev.item.target) === attackerNorm).length;
-    let reason = baseTargetTdc && baseAttackerTdc ? (currentAttackable ? `Dans la plage 50%–300% (${currentRatioPct}%)${futureMovesCount ? ` après ${futureMovesCount} mouvement(s)` : ""}` : currentRatioPct < 50 ? `Cible trop petite (${currentRatioPct}% < 50%)` : `Cible trop grande (${currentRatioPct}% > 300%)`) : "TDC manquant pour évaluer 50%–300%";
-    if (attackerVa != null) reason += ` · VA attaquant : ${attackerVa}`;
-    return { attackable: currentAttackable, ratioPct: currentRatioPct, safeToAttack, baseTargetTdc, baseAttackerTdc, targetVa, attackerVa, distance: travel ? travel.distance : null, travelSec: travel ? travel.seconds : null, arrivalAt, arrivalAttackable, arrivalRatioPct, arrivalReason: !travel ? "Coordonnées ou VA manquantes" : (arrivalRatioPct == null ? "TDC inconnu à l'arrivée" : `${arrivalRatioPct}% à l'arrivée`), reason };
+    const arrivalTargetTdc = arrivalSim && arrivalSim.finalTdc.has(targetNorm) && arrivalSim.finalTdc.get(targetNorm) > 0
+      ? arrivalSim.finalTdc.get(targetNorm) : baseTargetTdc;
+    const arrivalAttackerTdc = arrivalSim && arrivalSim.finalTdc.has(attackerNorm) && arrivalSim.finalTdc.get(attackerNorm) > 0
+      ? arrivalSim.finalTdc.get(attackerNorm) : baseAttackerTdc;
+    const arrivalRatioPct = arrivalTargetTdc > 0 && arrivalAttackerTdc > 0
+      ? Math.round((arrivalTargetTdc / arrivalAttackerTdc) * 100) : null;
+    const arrivalAttackable = arrivalRatioPct == null ? null
+      : arrivalTargetTdc >= arrivalAttackerTdc * 0.5 && arrivalTargetTdc <= arrivalAttackerTdc * 3;
+    const currentRatioPct = projTargetTdc > 0 && projAttackerTdc > 0
+      ? Math.round((projTargetTdc / projAttackerTdc) * 100) : null;
+    const currentAttackable = currentRatioPct == null ? null
+      : projTargetTdc >= projAttackerTdc * 0.5 && projTargetTdc <= projAttackerTdc * 3;
+    const safeToAttack = currentAttackable === false || arrivalAttackable === false
+      ? false
+      : (currentAttackable === true && arrivalAttackable === true ? true : null);
+    const safeReason = safeToAttack === true
+      ? "À portée maintenant et encore à portée à ton arrivée"
+      : safeToAttack === false
+        ? (currentAttackable === false ? "Hors de portée actuellement" : "Risque d'échec à ton arrivée")
+        : (!travel ? "Coordonnées ou VA manquantes" : "TDC insuffisant pour vérifier la sécurité de l'attaque");
+
+    if (!projTargetTdc || projTargetTdc <= 0 || !projAttackerTdc || projAttackerTdc <= 0) {
+      return {
+        attackable: currentAttackable,
+        ratioPct: currentRatioPct,
+        safeToAttack,
+        safeReason,
+        baseTargetTdc,
+        projTargetTdc,
+        baseAttackerTdc,
+        projAttackerTdc,
+        targetVa,
+        attackerVa,
+        distance: travel ? travel.distance : null,
+        travelSec: travel ? travel.seconds : null,
+        arrivalAt,
+        arrivalAttackable,
+        arrivalRatioPct,
+        arrivalTargetTdc,
+        arrivalAttackerTdc,
+        arrivalReason: !travel ? "Coordonnées ou VA manquantes" : (arrivalRatioPct == null ? "TDC inconnu à l'arrivée" : `${arrivalRatioPct}% à l'arrivée`),
+        reason: "TDC manquant pour évaluer 50%–300%"
+      };
+    }
+
+    const ratioPct = Math.round((projTargetTdc / projAttackerTdc) * 100);
+    const inRange = projTargetTdc >= projAttackerTdc * 0.5 && projTargetTdc <= projAttackerTdc * 3;
+    const futureMovesCount = Array.from(sim.attacks.values()).filter(
+      (ev) =>
+        normalizePseudo(ev.item && ev.item.target) === targetNorm ||
+        normalizePseudo(ev.item && ev.item.attacker) === targetNorm ||
+        normalizePseudo(ev.item && ev.item.target) === attackerNorm
+    ).length;
+
+    let reason = inRange
+      ? `Dans la plage 50%–300% (${ratioPct}%)${futureMovesCount ? ` après ${futureMovesCount} mouvement(s)` : ""}`
+      : ratioPct < 50
+        ? `Cible trop petite (${ratioPct}% < 50%) après mouvements`
+        : `Cible trop grande (${ratioPct}% > 300%) après mouvements`;
+
+    if (attackerVa != null) {
+      reason += ` · VA attaquant : ${attackerVa}`;
+    }
+
+    return {
+      attackable: currentAttackable,
+      ratioPct: currentRatioPct,
+      safeToAttack,
+      safeReason,
+      baseTargetTdc,
+      projTargetTdc,
+      baseAttackerTdc,
+      projAttackerTdc,
+      targetVa,
+      attackerVa,
+      distance: travel ? travel.distance : null,
+      travelSec: travel ? travel.seconds : null,
+      arrivalAt,
+      arrivalAttackable,
+      arrivalRatioPct,
+      arrivalTargetTdc,
+      arrivalAttackerTdc,
+      arrivalReason: !travel ? "Coordonnées ou VA manquantes" : (arrivalRatioPct == null ? "TDC inconnu à l'arrivée" : `${arrivalRatioPct}% à l'arrivée`),
+      reason
+    };
   }
-  function normalizePseudo(raw) { return String(raw || "").replace(/\([^)]*\)/g, "").trim().toLowerCase(); }
-  function samePseudo(a, b) { const x = normalizePseudo(a), y = normalizePseudo(b); return !!x && x === y; }
-  function isCleanPlayerName(raw) { const s = String(raw || "").replace(/\s*\([^)]*\)\s*/g, " ").trim(); if (!s || s.length > 28) return false; if (/\b(?:rang|pseudo|terrain|technologie|fourmili[eè]re|chef|gardien|diplomate|recrue)\b/i.test(s)) return false; if (s.split(/\s+/).length > 2) return false; return true; }
-  function playerDisplayName(raw) { return String(raw || "").replace(/\s*\([^)]*\)\s*/g, " ").replace(/\s+/g, " ").trim(); }
-  function esc(s) { return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
-  function formatNumber(n) { return Number(n || 0).toLocaleString("fr-FR"); }
-  function formatDuration(totalSeconds) { const s = Math.max(0, Math.floor(Number(totalSeconds) || 0)); const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60; return (d ? d + "j " : "") + h + "h " + m + "m " + sec + "s"; }
-  function parseFrInt(str) { const cleaned = String(str || "").replace(/[\s\u00a0.,]/g, ""); if (!/^\d+$/.test(cleaned)) return null; const n = Number(cleaned); return Number.isSafeInteger(n) ? n : null; }
-  function parseLeadingFrNumber(raw) { if (typeof raw === "number") return Number.isFinite(raw) ? raw : null; const s = String(raw || "").trim(); if (!s) return null; const m = s.match(/\d{1,3}(?:[\s\u00a0]\d{3})+|\d+/); return m ? parseFrInt(m[0]) : null; }
-  function computeArrivalTimestamp(remSec, nowMs, existingArrivalTimes = []) { const rawArrival = nowMs + remSec * 1000; let bestExisting = 0, bestDiff = Infinity; for (const t of existingArrivalTimes) { const ts = Number(t || 0); if (ts <= nowMs) continue; const diff = Math.abs(ts - rawArrival); if (diff <= 180000 && diff < bestDiff) { bestDiff = diff; bestExisting = ts; } } return bestExisting || rawArrival; }
-  function parseRemainingSeconds(text) { const match = String(text || "").match(/\b(?:dans|durera\s*:?|termine\s+dans\s*:?|termin[ée]\s+dans\s*:?)\s+(.+?)(?=\s+-\s*(?:Retour|Annuler)\b|\s+Termin[ée]\s+[àa]\b|\s+Arrivée\b|\s+Troupes\s+en\s+attaques?\b|$)/i); if (!match) return null; const src = match[1]; let days = 0, hours = 0, minutes = 0, seconds = 0, found = false; const re = /(\d+)\s*(jours?|j|heures?|h|minutes?|mins?|m|secondes?|secs?|s)\b/gi; let m; while ((m = re.exec(src)) !== null) { const val = Number(m[1]), unit = m[2].toLowerCase(); if (unit === "j" || unit.startsWith("jour")) days = val; else if (unit === "h" || unit.startsWith("heure")) hours = val; else if (unit === "m" || unit === "min" || unit === "mins" || unit.startsWith("minute")) minutes = val; else seconds = val; found = true; } return found ? days * 86400 + hours * 3600 + minutes * 60 + seconds : null; }
-  function parseTroopsList(line) { const after = String(line || "").split(/troupes\s+en\s+(?:chasses?|attaques?)\s*:/i)[1] || ""; return after.split(",").map((part) => { const clean = part.trim().replace(/\.$/, ""); const m = clean.match(/^([\d\s\u00a0.,]+)\s+(.+)$/); if (!m) return null; const quantity = parseFrInt(m[1]), name = m[2].trim(); return quantity !== null && quantity >= 0 && name ? { quantity, name } : null; }).filter(Boolean); }
-  function buildStableSig(parts, fallbackArrivalAt) { return parts.concat("arr:" + Math.round(Number(fallbackArrivalAt || 0) / 60000)).join("#"); }
-  function readJsonArray(key) { try { const p = JSON.parse(localStorage.getItem(key) || "[]"); return Array.isArray(p) ? p : []; } catch (e) { return []; } }
-  function writeJsonArray(key, arr) { try { localStorage.setItem(key, JSON.stringify(arr)); return true; } catch (e) { return false; } }
-  function readCleanTimedArray(key, now = Date.now(), graceMs = 5000) { const rawArr = readJsonArray(key); const cleaned = rawArr.filter((item) => item && Number(item.arrivalAt || 0) > now - graceMs); if (cleaned.length !== rawArr.length) writeJsonArray(key, cleaned); return cleaned; }
+
+  // ---------------------------------------------------------------------------
+  // Connexion / inscription depuis le script
+  // ---------------------------------------------------------------------------
+  function forceSetDevUser(name) {
+    const clean = String(name || "").trim();
+    if (!clean) return;
+    try {
+      localStorage.setItem(STORAGE_KEYS.devUser, clean);
+    } catch (e) {}
+  }
+
+  function resetSyncMemory() {
+    Object.keys(lastSentSig).forEach((k) => delete lastSentSig[k]);
+    lastSyncUpdatedAt = 0;
+    nextRetryAt = 0;
+  }
+
+  function authCaptureInputs() {
+    const el = (id) => document.getElementById(id);
+    if (el("fmz-au-pseudo")) authUi.pseudo = el("fmz-au-pseudo").value;
+    if (el("fmz-au-pass")) authUi.pass = el("fmz-au-pass").value;
+    if (el("fmz-au-pass2")) authUi.pass2 = el("fmz-au-pass2").value;
+    if (el("fmz-au-code")) authUi.code = el("fmz-au-code").value;
+  }
+
+  function buildAuthFabHtml() {
+    if (getStoredToken()) return "";
+    return `<button id="fmz-gb-auth-fab" class="fmz-gb-fab auth" type="button" title="Se connecter ou s'inscrire"><span>🔐 Connexion</span></button>`;
+  }
+
+  function authPanelHtml() {
+    const loggedIn = !!getStoredToken();
+    const head = `<div class="fmz-au-head"><b>🔐 Compte LDDLP</b><button id="fmz-au-close" class="fmz-au-x" type="button" title="Fermer">✕</button></div>`;
+    const msg = authUi.error
+      ? `<div class="fmz-au-msg err">${esc(authUi.error)}</div>`
+      : (authUi.info ? `<div class="fmz-au-msg ok">${esc(authUi.info)}</div>` : "");
+
+    if (loggedIn) {
+      return `
+        <div class="fmz-au-box">
+          ${head}
+          <div class="fmz-au-line">Connecté en tant que <b>${esc(getDevUser())}</b></div>
+          <div class="fmz-au-line">${renderSyncStatusHtml()}</div>
+          ${msg}
+          <button id="fmz-au-logout" class="fmz-au-btn danger" type="button">Se déconnecter</button>
+        </div>`;
+    }
+
+    const isReg = authUi.mode === "register";
+    return `
+      <div class="fmz-au-box">
+        ${head}
+        <div class="fmz-au-tabs">
+          <button id="fmz-au-tab-login" class="fmz-au-tab ${isReg ? "" : "active"}" type="button">Connexion</button>
+          <button id="fmz-au-tab-register" class="fmz-au-tab ${isReg ? "active" : ""}" type="button">Inscription</button>
+        </div>
+        <label class="fmz-au-label" for="fmz-au-pseudo">Pseudo en jeu</label>
+        <input id="fmz-au-pseudo" class="fmz-au-input" type="text" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Ton pseudo Fourmizzz">
+        <label class="fmz-au-label" for="fmz-au-pass">Mot de passe${isReg ? " (4 caractères minimum)" : ""}</label>
+        <input id="fmz-au-pass" class="fmz-au-input" type="password" autocomplete="${isReg ? "new-password" : "current-password"}" placeholder="Mot de passe">
+        ${isReg ? `
+        <label class="fmz-au-label" for="fmz-au-pass2">Confirmer le mot de passe</label>
+        <input id="fmz-au-pass2" class="fmz-au-input" type="password" autocomplete="new-password" placeholder="Retape le mot de passe">
+        <label class="fmz-au-label" for="fmz-au-code">Code d'alliance (si un officier t'en a donné un)</label>
+        <input id="fmz-au-code" class="fmz-au-input" type="text" autocomplete="off" autocapitalize="off" placeholder="Optionnel">
+        ` : ""}
+        ${msg}
+        <button id="fmz-au-submit" class="fmz-au-btn primary" type="button" ${authUi.busy ? "disabled" : ""}>${
+          authUi.busy ? "Patiente…" : (isReg ? "✓ Créer mon compte" : "🔑 Me connecter")
+        }</button>
+        <div class="fmz-au-hint">${
+          isReg
+            ? "Choisis un mot de passe qui n'est pas celui de ton compte Fourmizzz : il est enregistré (chiffré) sur le serveur de l'alliance."
+            : "Pas encore de compte ? Va dans l'onglet Inscription."
+        }</div>
+      </div>`;
+  }
+
+  function renderAuthPanel() {
+    let wrap = document.getElementById("fmz-gb-auth");
+    if (!authUi.open) {
+      if (wrap) wrap.remove();
+      return;
+    }
+    injectGlobalBubbleStyles();
+    if (!wrap) {
+      wrap = document.createElement("div");
+      wrap.id = "fmz-gb-auth";
+      document.body.appendChild(wrap);
+      wrap.addEventListener("click", handleAuthPanelClick);
+      wrap.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && e.target && e.target.classList && e.target.classList.contains("fmz-au-input")) {
+          e.preventDefault();
+          authSubmit();
+        }
+        e.stopPropagation();
+      });
+    }
+    wrap.innerHTML = authPanelHtml();
+    const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v || ""; };
+    setVal("fmz-au-pseudo", authUi.pseudo);
+    setVal("fmz-au-pass", authUi.pass);
+    setVal("fmz-au-pass2", authUi.pass2);
+    setVal("fmz-au-code", authUi.code);
+  }
+
+  function openAuthPanel(mode, errorText, pseudo) {
+    authUi.open = true;
+    if (mode) authUi.mode = mode === "register" ? "register" : "login";
+    authUi.error = errorText || "";
+    authUi.info = "";
+    authUi.busy = false;
+    if (pseudo) authUi.pseudo = pseudo;
+    else if (!authUi.pseudo && hasStoredDevUser()) authUi.pseudo = getDevUser();
+    authUi.pass = "";
+    authUi.pass2 = "";
+    if (document.body) renderAuthPanel();
+    setTimeout(() => {
+      const first = document.getElementById(authUi.pseudo ? "fmz-au-pass" : "fmz-au-pseudo");
+      if (first) first.focus();
+    }, 60);
+  }
+
+  function closeAuthPanel(markDismissed = true) {
+    authUi.open = false;
+    authUi.pass = "";
+    authUi.pass2 = "";
+    if (markDismissed) {
+      try { sessionStorage.setItem("fmz_auth_autoopen_done", "1"); } catch (e) {}
+    }
+    renderAuthPanel();
+  }
+
+  function maybeAutoOpenAuth() {
+    if (authUi.open || getStoredToken()) return;
+    if (!WORKER_CONFIG.enabled) return;
+    try {
+      if (sessionStorage.getItem("fmz_auth_autoopen_done") === "1") return;
+    } catch (e) {}
+    openAuthPanel("login", "");
+  }
+
+  function authErrorText(res, mode) {
+    if (!res) return "Erreur inconnue.";
+    if (res.mode === "network-error") return `${res.error || "Serveur injoignable"}. Vérifie ta connexion, puis réessaie.`;
+    if (res.status === 404) return "Compte introuvable. Va dans l'onglet Inscription.";
+    if (res.status === 401) return "Mot de passe incorrect.";
+    if (res.status === 409) return "Ce pseudo est déjà inscrit : utilise l'onglet Connexion.";
+    if (res.status === 403) return res.error || "Accès refusé.";
+    if (res.status >= 500) return `Erreur du serveur (${res.status}) : ${res.error || "réessaie dans un instant"}.`;
+    return res.error || "Impossible de continuer.";
+  }
+
+  async function authSubmit() {
+    if (authUi.busy) return;
+    authCaptureInputs();
+    const isReg = authUi.mode === "register";
+    const pseudo = String(authUi.pseudo || "").trim();
+    const password = String(authUi.pass || "");
+
+    authUi.error = "";
+    authUi.info = "";
+    if (!pseudo) { authUi.error = "Entre ton pseudo."; renderAuthPanel(); return; }
+    if (pseudo.length > 40) { authUi.error = "Pseudo trop long (40 caractères maximum)."; renderAuthPanel(); return; }
+    if (!password) { authUi.error = "Entre ton mot de passe."; renderAuthPanel(); return; }
+    if (isReg) {
+      if (password.length < 4) { authUi.error = "Mot de passe trop court (4 caractères minimum)."; renderAuthPanel(); return; }
+      if (password !== authUi.pass2) { authUi.error = "Les deux mots de passe ne correspondent pas."; renderAuthPanel(); return; }
+    }
+
+    const baseUrl = String(WORKER_CONFIG.endpoint || "").replace(/\/+$/, "");
+    if (!baseUrl) { authUi.error = "URL du serveur manquante."; renderAuthPanel(); return; }
+
+    authUi.busy = true;
+    renderAuthPanel();
+
+    const body = isReg
+      ? { pseudo, password, code: String(authUi.code || "").trim() }
+      : { mode: "member", pseudo, password };
+    const res = await httpJsonRequest("POST", `${baseUrl}${isReg ? "/api/auth/register" : "/api/auth/login"}`, body);
+    authUi.busy = false;
+
+    if (res.ok && res.data && res.data.token) {
+      const canonical = String((res.data.user && res.data.user.pseudo) || pseudo).trim() || pseudo;
+      // Nouvelle session : on repart d'un état propre, avec le pseudo officiel du serveur
+      resetSyncMemory();
+      forceSetDevUser(canonical);
+      setStoredToken(res.data.token);
+      setStoredPassword(password);
+      selectedPlayerKey = normalizePseudo(canonical);
+      setSyncState("ok", "Connecté");
+      authUi.pass = "";
+      authUi.pass2 = "";
+      authUi.code = "";
+      authUi.error = "";
+      authUi.open = false;
+      renderAuthPanel();
+      showImportedToast(isReg ? `Compte créé (${canonical})` : `Connecté (${canonical})`);
+      renderGlobalBubble(true);
+      pullFromWorker(true).finally(() => renderGlobalBubble(true));
+      return;
+    }
+
+    if (res.status === 409) authUi.mode = "login";
+    if (res.status === 404 && !isReg) authUi.mode = "register";
+    authUi.error = authErrorText(res, authUi.mode);
+    authUi.pass = "";
+    authUi.pass2 = "";
+    renderAuthPanel();
+  }
+
+  function authLogout() {
+    const token = getStoredToken();
+    const baseUrl = String(WORKER_CONFIG.endpoint || "").replace(/\/+$/, "");
+    if (token && baseUrl) {
+      httpJsonRequest("POST", `${baseUrl}/api/auth/logout`, {}, token).catch(() => {});
+    }
+    resetAccountSession();
+    authUi.mode = "login";
+    authUi.error = "";
+    authUi.info = "Tu es déconnecté.";
+    authUi.pseudo = hasStoredDevUser() ? getDevUser() : "";
+    renderAuthPanel();
+    renderGlobalBubble(true);
+  }
+
+  function handleAuthPanelClick(e) {
+    const t = e.target;
+    if (!t || !t.closest) return;
+    if (t.id === "fmz-gb-auth") { closeAuthPanel(true); return; }
+    if (t.closest("#fmz-au-close")) { closeAuthPanel(true); return; }
+    if (t.closest("#fmz-au-tab-login")) { authCaptureInputs(); authUi.mode = "login"; authUi.error = ""; renderAuthPanel(); return; }
+    if (t.closest("#fmz-au-tab-register")) { authCaptureInputs(); authUi.mode = "register"; authUi.error = ""; renderAuthPanel(); return; }
+    if (t.closest("#fmz-au-submit")) { authSubmit(); return; }
+    if (t.closest("#fmz-au-logout")) { authLogout(); return; }
+  }
+
+  function resetAccountSession(newPseudo = "") {
+    setStoredToken("");
+    setStoredPassword("");
+    promptedThisLoad = false;
+    Object.keys(lastSentSig).forEach((k) => delete lastSentSig[k]);
+    lastSyncUpdatedAt = 0;
+    nextRetryAt = 0;
+    if (newPseudo && String(newPseudo).trim()) {
+      try {
+        localStorage.setItem(STORAGE_KEYS.devUser, String(newPseudo).trim());
+      } catch (e) {}
+    }
+    setSyncState("idle", "Déconnecté");
+  }
+
+  function getStoredPassword() {
+    try {
+      const ls = localStorage.getItem(STORAGE_KEYS.workerPass);
+      if (ls && ls.trim()) return ls.trim();
+    } catch (e) {}
+    try {
+      if (typeof GM_getValue === "function") {
+        const gm = GM_getValue(STORAGE_KEYS.workerPass, "");
+        if (typeof gm === "string" && gm.trim()) {
+          try {
+            localStorage.setItem(STORAGE_KEYS.workerPass, gm.trim());
+          } catch (e) {}
+          return gm.trim();
+        }
+      }
+    } catch (e) {}
+    return "";
+  }
+
+  function setStoredPassword(pw) {
+    const clean = String(pw || "").trim();
+    try {
+      if (clean) localStorage.setItem(STORAGE_KEYS.workerPass, clean);
+      else localStorage.removeItem(STORAGE_KEYS.workerPass);
+    } catch (e) {}
+    try {
+      if (typeof GM_setValue === "function") {
+        GM_setValue(STORAGE_KEYS.workerPass, clean);
+      }
+    } catch (e) {}
+    return clean;
+  }
+
+  function getStoredToken() {
+    if (cachedWorkerToken) return cachedWorkerToken;
+    try {
+      const val = (localStorage.getItem(STORAGE_KEYS.authToken) || "").trim();
+      if (val) cachedWorkerToken = val;
+      return val;
+    } catch (e) {
+      return "";
+    }
+  }
+
+  function setStoredToken(token) {
+    const clean = String(token || "").trim();
+    cachedWorkerToken = clean;
+    try {
+      if (clean) localStorage.setItem(STORAGE_KEYS.authToken, clean);
+      else localStorage.removeItem(STORAGE_KEYS.authToken);
+    } catch (e) {}
+    return clean;
+  }
+
+  function isGlobalBubbleOpen() {
+    try {
+      return localStorage.getItem(STORAGE_KEYS.bubbleOpen) === "1";
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function setGlobalBubbleOpen(open) {
+    try {
+      localStorage.setItem(STORAGE_KEYS.bubbleOpen, open ? "1" : "0");
+    } catch (e) {}
+  }
+
+  function isConvoyBubbleOpen() {
+    try {
+      return localStorage.getItem(STORAGE_KEYS.convoyBubbleOpen) === "1";
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function setConvoyBubbleOpen(open) {
+    try {
+      localStorage.setItem(STORAGE_KEYS.convoyBubbleOpen, open ? "1" : "0");
+    } catch (e) {}
+  }
+
+  function isAllianceBubbleOpen() {
+    try {
+      return localStorage.getItem(STORAGE_KEYS.allianceBubbleOpen) === "1";
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function setAllianceBubbleOpen(open) {
+    try {
+      localStorage.setItem(STORAGE_KEYS.allianceBubbleOpen, open ? "1" : "0");
+    } catch (e) {}
+  }
+
+  function isStatsBubbleOpen() {
+    try {
+      return localStorage.getItem(STORAGE_KEYS.statsBubbleOpen) === "1";
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function setStatsBubbleOpen(open) {
+    try {
+      localStorage.setItem(STORAGE_KEYS.statsBubbleOpen, open ? "1" : "0");
+    } catch (e) {}
+  }
+
+  function isPlayersBubbleOpen() {
+    try {
+      return localStorage.getItem(STORAGE_KEYS.playersBubbleOpen) === "1";
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function setPlayersBubbleOpen(open) {
+    try {
+      localStorage.setItem(STORAGE_KEYS.playersBubbleOpen, open ? "1" : "0");
+    } catch (e) {}
+  }
+
+  function getCollapsedSections() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.bubbleSections);
+      const parsed = JSON.parse(raw || "{}");
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  function toggleSectionCollapsed(secKey) {
+    const cur = getCollapsedSections();
+    cur[secKey] = !cur[secKey];
+    try {
+      localStorage.setItem(STORAGE_KEYS.bubbleSections, JSON.stringify(cur));
+    } catch (e) {}
+    return !!cur[secKey];
+  }
+
+  function normalizePseudo(raw) {
+    return String(raw || "")
+      .replace(/\([^)]*\)/g, "")
+      .trim()
+      .toLowerCase();
+  }
+
+  function samePseudo(a, b) {
+    const x = normalizePseudo(a);
+    const y = normalizePseudo(b);
+    return !!x && x === y;
+  }
+
+  function isCleanPlayerName(raw) {
+    const s = String(raw || "").replace(/\s*\([^)]*\)\s*/g, " ").trim();
+    if (!s || s.length > 28) return false;
+    if (/\b(?:rang|pseudo|terrain|technologie|fourmili[eè]re|chef|gardien|diplomate|recrue)\b/i.test(s)) {
+      return false;
+    }
+    if (s.split(/\s+/).length > 2) return false;
+    return true;
+  }
+
+  function playerDisplayName(raw) {
+    return String(raw || "")
+      .replace(/\s*\([^)]*\)\s*/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function esc(s) {
+    return String(s ?? "").replace(/[&<>"']/g, (c) => ({
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&#39;"
+    }[c]));
+  }
+
+  function formatNumber(n) {
+    return Number(n || 0).toLocaleString("fr-FR");
+  }
+
+  function formatDuration(totalSeconds) {
+    const s = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = s % 60;
+    return (d ? d + "j " : "") + h + "h " + m + "m " + sec + "s";
+  }
+
+  function parseFrInt(str) {
+    const cleaned = String(str || "").replace(/[\s\u00a0.,]/g, "");
+    if (!/^\d+$/.test(cleaned)) return null;
+    const n = Number(cleaned);
+    return Number.isSafeInteger(n) ? n : null;
+  }
+
+  function parseLeadingFrNumber(raw) {
+    if (typeof raw === "number") {
+      return Number.isFinite(raw) ? raw : null;
+    }
+    const s = String(raw || "").trim();
+    if (!s) return null;
+    const m = s.match(/\d{1,3}(?:[\s\u00a0]\d{3})+|\d+/);
+    if (!m) return null;
+    return parseFrInt(m[0]);
+  }
+
+  function computeArrivalTimestamp(remSec, nowMs, existingArrivalTimes = []) {
+    const rawArrival = nowMs + remSec * 1000;
+    let bestExisting = 0;
+    let bestDiff = Infinity;
+    for (const t of existingArrivalTimes) {
+      const ts = Number(t || 0);
+      if (ts <= nowMs) continue;
+      const diff = Math.abs(ts - rawArrival);
+      if (diff <= 180000 && diff < bestDiff) {
+        bestDiff = diff;
+        bestExisting = ts;
+      }
+    }
+    return bestExisting || rawArrival;
+  }
+
+  function parseRemainingSeconds(text) {
+    const match = String(text || "").match(
+      /\b(?:dans|durera\s*:?|termine\s+dans\s*:?|termin[ée]\s+dans\s*:?)\s+(.+?)(?=\s+-\s*(?:Retour|Annuler)\b|\s+Termin[ée]\s+[àa]\b|\s+Arrivée\b|\s+Troupes\s+en\s+attaques?\b|$)/i
+    );
+    if (!match) return null;
+    const src = match[1];
+    let days = 0, hours = 0, minutes = 0, seconds = 0, found = false;
+    const re = /(\d+)\s*(jours?|j|heures?|h|minutes?|mins?|m|secondes?|secs?|s)\b/gi;
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      const val = Number(m[1]);
+      const unit = m[2].toLowerCase();
+      if (unit === "j" || unit.startsWith("jour")) days = val;
+      else if (unit === "h" || unit.startsWith("heure")) hours = val;
+      else if (unit === "m" || unit === "min" || unit === "mins" || unit.startsWith("minute")) minutes = val;
+      else seconds = val;
+      found = true;
+    }
+    if (!found) return null;
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds;
+  }
+
+  function parseTroopsList(line) {
+    const after = String(line || "").split(/troupes\s+en\s+(?:chasses?|attaques?)\s*:/i)[1] || "";
+    return after
+      .split(",")
+      .map((part) => {
+        const clean = part.trim().replace(/\.$/, "");
+        const m = clean.match(/^([\d\s\u00a0.,]+)\s+(.+)$/);
+        if (!m) return null;
+        const quantity = parseFrInt(m[1]);
+        const name = m[2].trim();
+        if (quantity === null || quantity < 0 || !name) return null;
+        return { quantity, name };
+      })
+      .filter(Boolean);
+  }
+
+  function buildStableSig(parts, fallbackArrivalAt, arrivalLabel) {
+    const minuteBucket = Math.round(Number(fallbackArrivalAt || 0) / 60000);
+    return parts.concat("arr:" + minuteBucket).join("#");
+  }
+
+  function readJsonArray(key) {
+    try {
+      const raw = localStorage.getItem(key);
+      const parsed = JSON.parse(raw || "[]");
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function writeJsonArray(key, arr) {
+    try {
+      localStorage.setItem(key, JSON.stringify(arr));
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function readCleanTimedArray(key, now = Date.now(), graceMs = 5000) {
+    const rawArr = readJsonArray(key);
+    const cleaned = rawArr.filter((item) => item && Number(item.arrivalAt || 0) > now - graceMs);
+    if (cleaned.length !== rawArr.length) {
+      writeJsonArray(key, cleaned);
+    }
+    return cleaned;
+  }
 
   function httpJsonRequest(method, url, bodyObj, token = "") {
-    const headers = { "Content-Type": "application/json" };
-    if (token) headers["Authorization"] = `Bearer ${token}`;
+    const headers = {
+      "Content-Type": "application/json"
+    };
+    if (token) {
+      headers["Authorization"] = `Bearer ${token}`;
+    }
     const bodyStr = bodyObj !== undefined ? JSON.stringify(bodyObj) : undefined;
+
     if (typeof GM_xmlhttpRequest === "function") {
       return new Promise((resolve) => {
         GM_xmlhttpRequest({
-          method, url, headers, data: bodyStr,
+          method,
+          url,
+          headers,
+          data: bodyStr,
           onload: (res) => {
             let data = {};
-            try { data = JSON.parse(res.responseText || "{}"); } catch (e) {}
+            try {
+              data = JSON.parse(res.responseText || "{}");
+            } catch (e) {}
             const ok = res.status >= 200 && res.status < 300;
-            resolve(ok ? { ok: true, status: res.status, data } : { ok: false, status: res.status, error: data.error || `HTTP ${res.status}`, data });
+            resolve(
+              ok
+                ? { ok: true, status: res.status, data }
+                : { ok: false, status: res.status, error: data.error || `HTTP ${res.status}`, data }
+            );
           },
-          onerror: () => resolve({ ok: false, mode: "network-error", error: "Erreur réseau GM_xmlhttpRequest" })
+          onerror: () => resolve({ ok: false, mode: "network-error", error: "Serveur injoignable" }),
+          ontimeout: () => resolve({ ok: false, mode: "network-error", error: "Le serveur ne répond pas (délai dépassé)" }),
+          onabort: () => resolve({ ok: false, mode: "network-error", error: "Requête interrompue" }),
+          timeout: 20000
         });
       });
     }
-    return fetch(url, { method, headers, body: bodyStr }).then(async (res) => {
-      const data = await res.json().catch(() => ({}));
-      return res.ok ? { ok: true, status: res.status, data } : { ok: false, status: res.status, error: data.error || `HTTP ${res.status}`, data };
-    }).catch((err) => ({ ok: false, mode: "network-error", error: err && err.message ? err.message : String(err) }));
+
+    return fetch(url, { method, headers, body: bodyStr })
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        return res.ok
+          ? { ok: true, status: res.status, data }
+          : { ok: false, status: res.status, error: data.error || `HTTP ${res.status}`, data };
+      })
+      .catch((err) => ({ ok: false, mode: "network-error", error: err && err.message ? err.message : String(err) }));
+  }
+
+  // Reconnexion silencieuse avec le pseudo + mot de passe déjà enregistrés (jeton expiré, par exemple).
+  // La première connexion et l'inscription passent par le panneau « 🔐 » (plus de window.prompt).
+  async function loginToWorker(baseUrl) {
+    const authCfg = (WORKER_CONFIG && WORKER_CONFIG.auth) || {};
+    const mode = String(authCfg.mode || "member").toLowerCase();
+    const pseudo = String(authCfg.pseudo || (hasStoredDevUser() ? getDevUser() : "")).trim();
+    const configPassword = String(authCfg.password || "").trim();
+    const password = configPassword || getStoredPassword();
+
+    if (!pseudo || !password) {
+      return { ok: false, error: "Connexion requise", needsLogin: true };
+    }
+
+    const loginBody = mode === "admin"
+      ? { mode: "admin", pseudo: pseudo || "Administrateur", password }
+      : { mode: "member", pseudo, password };
+
+    const loginRes = await httpJsonRequest("POST", `${baseUrl}/api/auth/login`, loginBody);
+    if (loginRes.ok && loginRes.data && loginRes.data.token) {
+      setStoredToken(loginRes.data.token);
+      setStoredPassword(password);
+      return { ok: true, token: loginRes.data.token };
+    }
+
+    if ((loginRes.status === 401 || loginRes.status === 404) && !configPassword) {
+      // Identifiants refusés (compte supprimé, mot de passe changé, KV vidé…) : on repart de zéro
+      setStoredToken("");
+      setStoredPassword("");
+      openAuthPanel(
+        loginRes.status === 404 ? "register" : "login",
+        loginRes.status === 404
+          ? "Ton compte n'existe plus sur le serveur : inscris-toi à nouveau."
+          : "Mot de passe refusé : reconnecte-toi.",
+        pseudo
+      );
+    }
+
+    return { ok: false, error: loginRes.error || "Connexion au Worker refusée" };
+  }
+
+  async function ensureWorkerToken(baseUrl, forceRefresh = false) {
+    if (!forceRefresh) {
+      const existing = getStoredToken();
+      if (existing) return existing;
+    }
+    if (!loginPromise) {
+      loginPromise = loginToWorker(baseUrl).finally(() => {
+        loginPromise = null;
+      });
+    }
+    const authResult = await loginPromise;
+    return authResult && authResult.ok ? authResult.token : "";
+  }
+
+  function resolveWorkerEndpoint(kind) {
+    if (kind === "hunts" || kind === "attacks" || kind === "movements") return "/api/movements";
+    if (kind === "convoy_requests" || kind === "requests") return "/api/requests";
+    if (kind === "players") return "/api/players";
+    return "/api/state";
+  }
+
+  async function syncWithWorker(payload, dedupKey = null) {
+    if (!WORKER_CONFIG.enabled) {
+      setSyncState("local", "Local seul");
+      return { ok: true, mode: "local-only" };
+    }
+
+    const baseUrl = String(WORKER_CONFIG.endpoint || "").replace(/\/+$/, "");
+    if (!baseUrl) {
+      setSyncState("error", "URL manquante");
+      return { ok: false, mode: "missing-endpoint", error: "URL Worker manquante" };
+    }
+
+    const kind = (payload && payload.kind) || "state";
+    const cacheKey = dedupKey === false ? "" : (dedupKey || kind);
+    let sig = "";
+    if (cacheKey) {
+      try {
+        sig = JSON.stringify(payload);
+      } catch (e) {}
+      if (sig && lastSentSig[cacheKey] === sig) {
+        return { ok: true, mode: "unchanged" };
+      }
+    }
+
+    if (Date.now() < nextRetryAt) {
+      setSyncState("backoff", "Pause synchro");
+      return { ok: false, mode: "backoff", error: "Nouvel essai différé" };
+    }
+
+    setSyncState("syncing", "Envoi…");
+    let token = await ensureWorkerToken(baseUrl, false);
+    if (!token) {
+      nextRetryAt = Date.now() + RETRY_DELAY_MS;
+      setSyncState("error", "Connexion requise");
+      return { ok: false, mode: "auth-failed", error: "Impossible d'obtenir un token Worker" };
+    }
+
+    const path = resolveWorkerEndpoint(kind);
+    let res = await httpJsonRequest("POST", `${baseUrl}${path}`, payload, token);
+
+    if (!res.ok && res.status === 401) {
+      setStoredToken("");
+      token = await ensureWorkerToken(baseUrl, true);
+      if (token) {
+        res = await httpJsonRequest("POST", `${baseUrl}${path}`, payload, token);
+      }
+    }
+
+    if (res.ok) {
+      if (cacheKey && sig) lastSentSig[cacheKey] = sig;
+      setSyncState("ok", "Synchro OK");
+    } else {
+      nextRetryAt = Date.now() + RETRY_DELAY_MS;
+      setSyncState("error", "Erreur synchro");
+    }
+
+    return res;
   }
 
   function archiveFinishedHunts(activeList, now = Date.now()) {
-    const activeIds = new Set((activeList || []).map((h) => String(h.sig || h.id))), prevStored = readJsonArray(STORAGE_KEYS.hunts), history = readJsonArray(STORAGE_KEYS.huntHistory), existingIds = new Set(history.map((item) => String(item.sig || item.id))), myNorm = normalizePseudo(getDevUser());
+    const activeIds = new Set((activeList || []).map((h) => String(h.sig || h.id)));
+    const prevStored = readJsonArray(STORAGE_KEYS.hunts);
+    const history = readJsonArray(STORAGE_KEYS.huntHistory);
+    const existingIds = new Set(history.map((item) => String(item.sig || item.id)));
+    const myNorm = normalizePseudo(getDevUser());
     let added = false;
+
     for (const h of prevStored) {
       if (!h) continue;
       const id = String(h.sig || h.id);
       if (Number(h.arrivalAt || 0) <= now && !activeIds.has(id) && !existingIds.has(id)) {
-        history.unshift({ ...h, finishedAt: Number(h.arrivalAt) || now });
-        existingIds.add(id); added = true;
-        if (normalizePseudo(h.player) === myNorm) spawnCelebrationBurst("hunt", `🏹 Chasse terminée${h.area ? ` (+${formatNumber(h.area)} cm²)` : ""}`);
+        history.unshift({
+          ...h,
+          finishedAt: Number(h.arrivalAt) || now
+        });
+        existingIds.add(id);
+        added = true;
+        if (normalizePseudo(h.player) === myNorm) {
+          const areaLabel = h.area ? ` (+${formatNumber(h.area)} cm²)` : "";
+          spawnCelebrationBurst("hunt", `🏹 Chasse terminée${areaLabel}`);
+        }
       }
     }
-    if (added) writeJsonArray(STORAGE_KEYS.huntHistory, history.slice(0, 25));
+
+    if (added) {
+      writeJsonArray(STORAGE_KEYS.huntHistory, history.slice(0, 25));
+    }
   }
 
   function checkFinishedConvoysCelebration(now = Date.now()) {
-    const rawMov = readJsonArray(STORAGE_KEYS.movements), activeMov = [], myNorm = normalizePseudo(getDevUser());
+    const rawMov = readJsonArray(STORAGE_KEYS.movements);
+    const activeMov = [];
+    const myNorm = normalizePseudo(getDevUser());
     let finishedMine = null;
+
     for (const m of rawMov) {
       if (!m) continue;
       if (Number(m.arrivalAt || 0) <= now - 5000) {
-        if (m.type === "convoy" && (normalizePseudo((m.from && m.from.name) || m.createdBy || "") === myNorm || normalizePseudo((m.to && m.to.name) || "") === myNorm)) finishedMine = m;
-      } else activeMov.push(m);
+        if (m.type === "convoy") {
+          const fromN = normalizePseudo((m.from && m.from.name) || m.createdBy || "");
+          const toN = normalizePseudo((m.to && m.to.name) || "");
+          if (fromN === myNorm || toN === myNorm) {
+            finishedMine = m;
+          }
+        }
+      } else {
+        activeMov.push(m);
+      }
     }
-    if (activeMov.length !== rawMov.length) writeJsonArray(STORAGE_KEYS.movements, activeMov);
+
+    if (activeMov.length !== rawMov.length) {
+      writeJsonArray(STORAGE_KEYS.movements, activeMov);
+    }
+
     if (finishedMine) {
-      const peer = normalizePseudo((finishedMine.to && finishedMine.to.name) || "") === myNorm ? playerDisplayName((finishedMine.from && finishedMine.from.name) || "Alliance") : playerDisplayName((finishedMine.to && finishedMine.to.name) || "Alliance");
+      const peer = normalizePseudo((finishedMine.to && finishedMine.to.name) || "") === myNorm
+        ? playerDisplayName((finishedMine.from && finishedMine.from.name) || "Alliance")
+        : playerDisplayName((finishedMine.to && finishedMine.to.name) || "Alliance");
       spawnCelebrationBurst("convoy", `🚚 Convoi livré (${peer})`);
     }
   }
 
   function recordHuntBenchmark(huntItem, now = Date.now()) {
     if (!huntItem || !huntItem.area || huntItem.area <= 0) return;
-    const totalDurationSec = Math.max(1, Math.round((Number(huntItem.arrivalAt || now) - Number(huntItem.firstSeenAt || huntItem.detectedAt || now)) / 1000));
-    const benchmarks = readJsonArray(STORAGE_KEYS.huntBenchmarks), areaKey = Number(huntItem.area), existingIdx = benchmarks.findIndex((b) => Number(b.area) === areaKey);
-    const entry = { area: areaKey, durationSec: totalDurationSec, player: huntItem.player || getDevUser(), updatedAt: now };
-    if (existingIdx >= 0) benchmarks[existingIdx] = { ...benchmarks[existingIdx], durationSec: Math.max(Number(benchmarks[existingIdx].durationSec || 0), totalDurationSec), updatedAt: now };
-    else benchmarks.unshift(entry);
-    writeJsonArray(STORAGE_KEYS.huntBenchmarks, benchmarks.sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0)).slice(0, 12));
+    const totalDurationSec = Math.max(
+      1,
+      Math.round((Number(huntItem.arrivalAt || now) - Number(huntItem.firstSeenAt || huntItem.detectedAt || now)) / 1000)
+    );
+    const benchmarks = readJsonArray(STORAGE_KEYS.huntBenchmarks);
+    const areaKey = Number(huntItem.area);
+    const existingIdx = benchmarks.findIndex((b) => Number(b.area) === areaKey);
+
+    const entry = {
+      area: areaKey,
+      durationSec: totalDurationSec,
+      player: huntItem.player || getDevUser(),
+      updatedAt: now
+    };
+
+    if (existingIdx >= 0) {
+      const prev = benchmarks[existingIdx];
+      benchmarks[existingIdx] = {
+        ...prev,
+        durationSec: Math.max(Number(prev.durationSec || 0), totalDurationSec),
+        updatedAt: now
+      };
+    } else {
+      benchmarks.unshift(entry);
+    }
+
+    const sorted = benchmarks
+      .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0))
+      .slice(0, 12);
+    writeJsonArray(STORAGE_KEYS.huntBenchmarks, sorted);
   }
 
   function mergeRemoteHunts(remoteHunts) {
-    const now = Date.now(), myNorm = normalizePseudo(getDevUser());
-    const mineLocal = readCleanTimedArray(STORAGE_KEYS.hunts, now).filter((h) => normalizePseudo(h.player) === myNorm);
-    const othersRemote = remoteHunts.filter((m) => normalizePseudo(m.from && m.from.name) !== myNorm && Number(m.arrivalAt) > now).map((m) => ({ id: String(m.id), sig: String(m.id), type: "hunt", player: (m.from && m.from.name) || "Joueur", area: Number(m.area) || 0, troops: [], arrivalLabel: m.arrivalLabel || "", firstSeenAt: Number(m.startAt) || now, detectedAt: Number(m.startAt) || now, arrivalAt: Number(m.arrivalAt), active: true }));
+    const now = Date.now();
+    const myNorm = normalizePseudo(getDevUser());
+    const localList = readCleanTimedArray(STORAGE_KEYS.hunts, now);
+    const mineLocal = localList.filter((h) => normalizePseudo(h.player) === myNorm);
+
+    const othersRemote = remoteHunts
+      .filter((m) => normalizePseudo(m.from && m.from.name) !== myNorm && Number(m.arrivalAt) > now)
+      .map((m) => ({
+        id: String(m.id),
+        sig: String(m.id),
+        type: "hunt",
+        player: (m.from && m.from.name) || "Joueur",
+        area: Number(m.area) || 0,
+        troops: [],
+        arrivalLabel: m.arrivalLabel || "",
+        firstSeenAt: Number(m.startAt) || now,
+        detectedAt: Number(m.startAt) || now,
+        arrivalAt: Number(m.arrivalAt),
+        active: true
+      }));
+
     const merged = mineLocal.concat(othersRemote);
     archiveFinishedHunts(merged, now);
     writeJsonArray(STORAGE_KEYS.hunts, merged);
@@ -1151,42 +2286,99 @@
   }
 
   function mergeRemoteAttacks(remoteAttacks) {
-    const now = Date.now(), myNorm = normalizePseudo(getDevUser());
-    const mineLocal = readCleanTimedArray(STORAGE_KEYS.attacks, now).filter((a) => normalizePseudo(a.attacker) === myNorm);
-    const othersRemote = remoteAttacks.filter((m) => normalizePseudo(m.from && m.from.name) !== myNorm && Number(m.arrivalAt) > now).map((m) => {
-      const targetName = (m.to && m.to.name) || "", troops = Array.isArray(m.troops) ? m.troops : [];
-      return { id: String(m.id), sig: String(m.id), type: "attack", attacker: (m.from && m.from.name) || "Inconnu", target: targetName, targetPseudo: normalizePseudo(targetName), targetKind: m.targetKind || "", troops, ants: Number(m.ants) || troops.reduce((s, t) => s + (Number(t.quantity) || 0), 0), arrivalLabel: m.arrivalLabel || "", detectedAt: Number(m.startAt) || now, arrivalAt: Number(m.arrivalAt), active: true };
-    });
+    const now = Date.now();
+    const myNorm = normalizePseudo(getDevUser());
+    const localList = readCleanTimedArray(STORAGE_KEYS.attacks, now);
+    const mineLocal = localList.filter((a) => normalizePseudo(a.attacker) === myNorm);
+
+    const othersRemote = remoteAttacks
+      .filter((m) => normalizePseudo(m.from && m.from.name) !== myNorm && Number(m.arrivalAt) > now)
+      .map((m) => {
+        const targetName = (m.to && m.to.name) || "";
+        const troops = Array.isArray(m.troops) ? m.troops : [];
+        const totalAnts = Number(m.ants) || troops.reduce((s, t) => s + (Number(t.quantity) || 0), 0);
+        return {
+          id: String(m.id),
+          sig: String(m.id),
+          type: "attack",
+          attacker: (m.from && m.from.name) || "Inconnu",
+          target: targetName,
+          targetPseudo: normalizePseudo(targetName),
+          targetKind: m.targetKind || "",
+          troops,
+          ants: totalAnts,
+          arrivalLabel: m.arrivalLabel || "",
+          detectedAt: Number(m.startAt) || now,
+          arrivalAt: Number(m.arrivalAt),
+          active: true
+        };
+      });
+
     const merged = mineLocal.concat(othersRemote);
     writeJsonArray(STORAGE_KEYS.attacks, merged);
     return merged;
   }
 
-  function convoyPartiesKey(m) { return `${normalizePseudo((m.from && m.from.name) || m.createdBy || "")}|${normalizePseudo((m.to && m.to.name) || "")}|${Number(m.wood || 0)}|${Number(m.apples || 0)}`; }
-  function isSameConvoy(a, b) { return convoyPartiesKey(a) === convoyPartiesKey(b) && Math.abs(Number(a.arrivalAt || 0) - Number(b.arrivalAt || 0)) <= 180000; }
-  function convoyDedupeKey(m) { return `${normalizePseudo((m.from && m.from.name) || m.createdBy || "")}|${normalizePseudo((m.to && m.to.name) || "")}|${Number(m.wood || 0)}|${Number(m.apples || 0)}|${Math.round(Number(m.arrivalAt || 0) / 60000)}`; }
+  function convoyPartiesKey(m) {
+    const fromN = normalizePseudo((m.from && m.from.name) || m.createdBy || "");
+    const toN = normalizePseudo((m.to && m.to.name) || "");
+    return `${fromN}|${toN}|${Number(m.wood || 0)}|${Number(m.apples || 0)}`;
+  }
+
+  function isSameConvoy(a, b) {
+    return (
+      convoyPartiesKey(a) === convoyPartiesKey(b) &&
+      Math.abs(Number(a.arrivalAt || 0) - Number(b.arrivalAt || 0)) <= 180000
+    );
+  }
+
+  function convoyDedupeKey(m) {
+    const fromN = normalizePseudo((m.from && m.from.name) || m.createdBy || "");
+    const toN = normalizePseudo((m.to && m.to.name) || "");
+    const wood = Number(m.wood || 0);
+    const apples = Number(m.apples || 0);
+    const arrMin = Math.round(Number(m.arrivalAt || 0) / 60000);
+    return `${fromN}|${toN}|${wood}|${apples}|${arrMin}`;
+  }
 
   function mergeRemoteConvoys(remoteConvoys) {
     const now = Date.now();
     checkFinishedConvoysCelebration(now);
+    const localList = readCleanTimedArray(STORAGE_KEYS.movements, now);
     const merged = [];
-    for (const m of readCleanTimedArray(STORAGE_KEYS.movements, now)) if (m && Number(m.arrivalAt) > now && !merged.some((x) => isSameConvoy(x, m))) merged.push(m);
-    for (const m of remoteConvoys) if (m && m.id !== undefined && Number(m.arrivalAt) > now && !merged.some((x) => isSameConvoy(x, m))) merged.push(m);
+
+    for (const m of localList) {
+      if (!m || Number(m.arrivalAt) <= now) continue;
+      if (!merged.some((x) => isSameConvoy(x, m))) merged.push(m);
+    }
+
+    for (const m of remoteConvoys) {
+      if (!m || m.id === undefined || Number(m.arrivalAt) <= now) continue;
+      if (!merged.some((x) => isSameConvoy(x, m))) merged.push(m);
+    }
+
     writeJsonArray(STORAGE_KEYS.movements, merged);
     return merged;
   }
 
-  let presenceByKey = {}, presenceFetchedAt = 0, presenceWriteMs = 30 * 60 * 1000;
+  let presenceByKey = {};
+  let presenceFetchedAt = 0;
+  let presenceWriteMs = 10 * 60 * 1000;
+
   async function pullPresence(baseUrl, token) {
     if (Date.now() - presenceFetchedAt < 60000) return;
     presenceFetchedAt = Date.now();
     const res = await httpJsonRequest("GET", `${baseUrl}/api/presence`, undefined, token);
     if (!res.ok || !res.data || res.data.ok !== true) return;
     const map = {};
-    Object.values(res.data.players || {}).forEach((v) => { if (v && v.name) map[normalizePseudo(v.name)] = Number(v.at) || 0; });
+    Object.values(res.data.players || {}).forEach((v) => {
+      if (v && v.name) map[normalizePseudo(v.name)] = Number(v.at) || 0;
+    });
     presenceByKey = map;
     if (Number(res.data.writeMs) > 0) presenceWriteMs = Number(res.data.writeMs);
-    try { renderGlobalBubble(false); } catch (e) {}
+    try {
+      renderGlobalBubble(false);
+    } catch (e) {}
   }
 
   function presenceInfo(name) {
@@ -1200,44 +2392,87 @@
     const min = Math.round(ago / 60000);
     if (min < 60) return { online: false, text: `il y a ${Math.max(5, Math.round(min / 5) * 5)} min` };
     const h = Math.floor(min / 60);
-    return h < 24 ? { online: false, text: `il y a ${h} h` } : { online: false, text: `il y a ${Math.floor(h / 24)} j` };
+    if (h < 24) return { online: false, text: `il y a ${h} h` };
+    return { online: false, text: `il y a ${Math.floor(h / 24)} j` };
   }
 
   function presenceHtml(name) {
     const p = presenceInfo(name);
-    return p ? `<span class="fmz-gb-presence${p.online ? " on" : ""}" title="Vu actif avec le script">${p.online ? "● " : ""}${esc(p.text)}</span>` : "";
+    if (!p) return "";
+    return `<span class="fmz-gb-presence${p.online ? " on" : ""}" title="Vu actif avec le script (précision ~10 min)">${p.online ? "● " : ""}${esc(p.text)}</span>`;
   }
 
   async function pullFromWorker(force = false) {
-    if (!WORKER_CONFIG.enabled) { setSyncState("local", "Local seul"); return false; }
+    if (!WORKER_CONFIG.enabled) {
+      setSyncState("local", "Local seul");
+      return false;
+    }
     const baseUrl = String(WORKER_CONFIG.endpoint || "").replace(/\/+$/, "");
-    if (!baseUrl) { setSyncState("error", "URL manquante"); return false; }
-    if (force) nextRetryAt = 0;
+    if (!baseUrl) {
+      setSyncState("error", "URL manquante");
+      return false;
+    }
+    if (force) {
+      nextRetryAt = 0;
+    }
     if (!claimSyncLeader(force)) return false;
-    if (!force && Date.now() < nextRetryAt) { setSyncState("backoff", "Pause synchro"); return false; }
+    if (!force && Date.now() < nextRetryAt) {
+      setSyncState("backoff", "Pause synchro");
+      return false;
+    }
 
     setSyncState("syncing", "Synchro…");
     let token = await ensureWorkerToken(baseUrl, false);
-    if (!token) { nextRetryAt = Date.now() + RETRY_DELAY_MS; return false; }
+    if (!token) {
+      nextRetryAt = Date.now() + RETRY_DELAY_MS;
+      setSyncState("error", "Connexion requise");
+      return false;
+    }
 
     const syncQs = ["scope=active"];
     if (!force && lastSyncUpdatedAt) syncQs.push(`since=${lastSyncUpdatedAt}`);
     const syncUrl = `${baseUrl}/api/sync?${syncQs.join("&")}`;
     let res = await httpJsonRequest("GET", syncUrl, undefined, token);
-    if (!res.ok && res.status === 401) { setStoredToken(""); token = await ensureWorkerToken(baseUrl, true); if (token) res = await httpJsonRequest("GET", syncUrl, undefined, token); }
-    if (!res.ok) { nextRetryAt = Date.now() + RETRY_DELAY_MS; setSyncState("error", "Erreur synchro"); return false; }
+
+    if (!res.ok && res.status === 401) {
+      setStoredToken("");
+      token = await ensureWorkerToken(baseUrl, true);
+      if (token) {
+        res = await httpJsonRequest("GET", syncUrl, undefined, token);
+      }
+    }
+
+    if (!res.ok) {
+      nextRetryAt = Date.now() + RETRY_DELAY_MS;
+      setSyncState("error", "Erreur synchro");
+      return false;
+    }
 
     setSyncState("ok", "Synchro OK");
     const data = res.data || {};
-    if (typeof data.updatedAt === "number") lastSyncUpdatedAt = data.updatedAt;
+
+    if (typeof data.updatedAt === "number") {
+      lastSyncUpdatedAt = data.updatedAt;
+    }
+
     pullPresence(baseUrl, token).catch(() => {});
+
     if (data.unchanged) return false;
 
-    if (Array.isArray(data.players)) ingestRemotePlayersTdc(data.players);
-    else if (data.state && Array.isArray(data.state.players)) ingestRemotePlayersTdc(data.state.players);
+    if (Array.isArray(data.players)) {
+      ingestRemotePlayersTdc(data.players);
+    } else if (data.state && Array.isArray(data.state.players)) {
+      ingestRemotePlayersTdc(data.state.players);
+    }
 
-    const rawStats = data.stats || data.statistics || (data.state && (data.state.stats || data.state.statistics)) || null;
-    if (rawStats && typeof rawStats === "object") ingestRemoteStats(rawStats);
+    const rawStats =
+      data.stats ||
+      data.statistics ||
+      (data.state && (data.state.stats || data.state.statistics)) ||
+      null;
+    if (rawStats && typeof rawStats === "object") {
+      ingestRemoteStats(rawStats);
+    }
 
     const allMovements = Array.isArray(data.movements) ? data.movements : [];
     mergeRemoteHunts(allMovements.filter((m) => m && m.type === "hunt"));
@@ -1245,9 +2480,15 @@
     mergeRemoteConvoys(allMovements.filter((m) => m && m.type === "convoy"));
 
     if (Array.isArray(data.requests)) {
-      const remoteReqs = data.requests.map((r) => ({ ...r, deliveries: Array.isArray(r.deliveries) ? r.deliveries : [] }));
+      const remoteReqs = data.requests.map((r) => ({
+        ...r,
+        deliveries: Array.isArray(r.deliveries) ? r.deliveries : []
+      }));
       const remoteIds = new Set(remoteReqs.map((r) => String(r.id)));
-      const pendingReqs = convoyRequests.filter((r) => r && r._pending && !remoteIds.has(String(r.id)) && r.status !== "done" && Date.now() - Number(r.createdAt || 0) < 10 * 60 * 1000);
+      const pendingReqs = convoyRequests.filter(
+        (r) => r && r._pending && !remoteIds.has(String(r.id)) && r.status !== "done" &&
+          Date.now() - Number(r.createdAt || 0) < 10 * 60 * 1000
+      );
       pendingReqs.forEach((r) => syncWithWorker({ kind: "requests", action: "create", request: r }, false));
       convoyRequests = remoteReqs.concat(pendingReqs);
       writeJsonArray(STORAGE_KEYS.convoyRequests, convoyRequests);
@@ -1260,51 +2501,94 @@
     if (!PATH.includes("alliance.php")) return false;
     const bodyText = document.body ? document.body.innerText || "" : "";
     const hasMembersTitle = /membres/i.test(bodyText) || SEARCH.includes("membres") || HREF.includes("membres");
-    return hasMembersTitle && /\bpseudo\b|\bjoueur\b|\bmembre\b/i.test(bodyText) && /\bterrain\b|\btdc\b|\bcm(?:²|2)\b|\bsuperficie\b/i.test(bodyText);
+    if (!hasMembersTitle) return false;
+    return /\bpseudo\b|\bjoueur\b|\bmembre\b/i.test(bodyText) && /\bterrain\b|\btdc\b|\bcm(?:²|2)\b|\bsuperficie\b/i.test(bodyText);
   }
 
   function scrapeAllianceMembersTdc(forceScan = false) {
     if (!document.body || !isMembersPageView()) return 0;
+
     const isMembersTable = (tbl) => {
       const rows = Array.from(tbl.rows || []);
       if (rows.length < 2) return false;
-      const head = Array.from(rows[0].cells || []).map((c) => (c.innerText || "").replace(/\s+/g, " ").trim().toLowerCase());
-      return head.some((h) => h.includes("pseudo") || h.includes("joueur") || h.includes("membre")) && head.some((h) => h.includes("terrain") || h.includes("tdc") || h.includes("cm²") || h.includes("cm2") || h.includes("superficie"));
+      const head = Array.from(rows[0].cells || []).map((c) =>
+        (c.innerText || "").replace(/\s+/g, " ").trim().toLowerCase()
+      );
+      const hasPseudo = head.some((h) => h.includes("pseudo") || h.includes("joueur") || h.includes("membre"));
+      const hasTerrain = head.some((h) => h.includes("terrain") || h.includes("tdc") || h.includes("cm²") || h.includes("cm2") || h.includes("superficie"));
+      return hasPseudo && hasTerrain;
     };
-    const tables = Array.from(document.querySelectorAll("table")).filter((tbl) => !(tbl.closest && (tbl.closest("#fmz-gb-root") || tbl.closest("#fmz-gb-left-dock"))) && isMembersTable(tbl));
+    // Seuls les tableaux de membres comptent (les autres tableaux de la page peuvent changer en continu)
+    const tables = Array.from(document.querySelectorAll("table")).filter(
+      (tbl) => !(tbl.closest && (tbl.closest("#fmz-gb-root") || tbl.closest("#fmz-gb-left-dock"))) && isMembersTable(tbl)
+    );
     if (!tables.length) return 0;
     const currentSig = tables.map((t) => (t.innerText || "").trim()).join("||");
-    if (!forceScan && currentSig && currentSig === lastMembersTableSig) return 0;
+    if (!forceScan && currentSig && currentSig === lastMembersTableSig) {
+      return 0;
+    }
     lastMembersTableSig = currentSig;
 
-    const map = cleanAllianceTdcMap(), now = Date.now();
+    const map = cleanAllianceTdcMap();
+    const now = Date.now();
     let count = 0;
+
     for (const tbl of tables) {
       const rows = Array.from(tbl.rows || []);
       if (rows.length < 2) continue;
-      let pseudoColIdx = -1, terrainColIdx = -1;
-      Array.from(rows[0].cells || []).forEach((c, idx) => {
-        const h = (c.innerText || "").replace(/\s+/g, " ").trim().toLowerCase();
-        if ((h.includes("pseudo") || h.includes("joueur") || h.includes("membre")) && pseudoColIdx === -1) pseudoColIdx = idx;
-        if ((h.includes("terrain") || h.includes("tdc") || h.includes("cm²") || h.includes("cm2") || h.includes("superficie")) && terrainColIdx === -1) terrainColIdx = idx;
+
+      let pseudoColIdx = -1;
+      let terrainColIdx = -1;
+
+      const headerCells = Array.from(rows[0].cells || []).map((c) =>
+        (c.innerText || "").replace(/\s+/g, " ").trim().toLowerCase()
+      );
+      headerCells.forEach((h, idx) => {
+        if (h.includes("pseudo") || h.includes("joueur") || h.includes("membre")) {
+          if (pseudoColIdx === -1) pseudoColIdx = idx;
+        }
+        if (h.includes("terrain") || h.includes("tdc") || h.includes("cm²") || h.includes("cm2") || h.includes("superficie")) {
+          if (terrainColIdx === -1) terrainColIdx = idx;
+        }
       });
+
       if (pseudoColIdx === -1 || terrainColIdx === -1) continue;
+
       for (let i = 1; i < rows.length; i++) {
         const cells = Array.from(rows[i].cells || []);
         if (cells.length <= Math.max(pseudoColIdx, terrainColIdx)) continue;
+
         const rawPseudo = (cells[pseudoColIdx].innerText || "").replace(/\s+/g, " ").trim();
-        const tdcVal = parseLeadingFrNumber((cells[terrainColIdx].innerText || "").replace(/\s+/g, " ").trim());
+        const rawTerrain = (cells[terrainColIdx].innerText || "").replace(/\s+/g, " ").trim();
+
         const norm = normalizePseudo(rawPseudo);
-        if (!norm || !Number.isFinite(tdcVal) || tdcVal <= 0 || !isCleanPlayerName(rawPseudo)) continue;
+        const tdcVal = parseLeadingFrNumber(rawTerrain);
+        if (!norm || !Number.isFinite(tdcVal) || tdcVal <= 0) continue;
+
+        if (!isCleanPlayerName(rawPseudo)) continue;
         registerAllianceMemberPseudo(rawPseudo);
-        map[norm] = { pseudo: rawPseudo, tdc: Math.floor(tdcVal), alliance: OWN_ALLIANCE_TAG, source: "alliance_page", updatedAt: now };
+
+        map[norm] = {
+          pseudo: rawPseudo,
+          tdc: Math.floor(tdcVal),
+          alliance: OWN_ALLIANCE_TAG,
+          source: "alliance_page",
+          updatedAt: now
+        };
         count++;
       }
     }
 
-    const dataSig = Object.entries(map).filter(([k, v]) => k && !k.startsWith("_") && v && v.source === "alliance_page" && v.updatedAt === now).map(([k, v]) => `${k}:${v.tdc}`).sort().join("|");
+    // Empreinte des données réellement lues (pseudo + TDC), indépendante de la mise en page
+    const dataSig = Object.entries(map)
+      .filter(([k, v]) => k && !k.startsWith("_") && v && v.source === "alliance_page" && v.updatedAt === now)
+      .map(([k, v]) => `${k}:${v.tdc}`)
+      .sort()
+      .join("|");
     const dataUnchanged = !!dataSig && dataSig === lastMembersDataSig;
-    if (dataUnchanged && !forceScan && now - lastMembersImportAt < 120000) return 0;
+    if (dataUnchanged && !forceScan && now - lastMembersImportAt < 120000) {
+      return 0;
+    }
     lastMembersDataSig = dataSig;
     lastMembersImportAt = now;
 
@@ -1312,23 +2596,46 @@
       map._lastScanAt = now;
       writeAllianceTdcMap(map);
       const statsPayload = computeAndStoreAllianceStatsFromMap(map, now);
-      const profilesMap = readPlayerProfilesMap(), knownKeys = getKnownAllianceKeys();
-      const playersList = Object.entries(map).filter(([k, v]) => k && !k.startsWith("_") && knownKeys.has(k) && v && v.tdc > 0).map(([k, v]) => {
-        const prof = profilesMap[k] || {};
-        return { name: playerDisplayName(v.pseudo), pseudo: playerDisplayName(v.pseudo), tdc: Math.floor(v.tdc), alliance: OWN_ALLIANCE_TAG, attackSpeed: prof.attackSpeed ?? null, buildings: cleanLevelMap(prof.buildings, BUILDING_NAMES), lab: cleanLevelMap(prof.lab, LAB_NAMES), updatedAt: prof.updatedAt || now };
-      });
+      const profilesMap = readPlayerProfilesMap();
+      const knownKeys = getKnownAllianceKeys();
+      const playersList = Object.entries(map)
+        .filter(([k, v]) => k && !k.startsWith("_") && knownKeys.has(k) && v && v.tdc > 0)
+        .map(([k, v]) => {
+          const prof = profilesMap[k] || {};
+          return {
+            name: playerDisplayName(v.pseudo),
+            pseudo: playerDisplayName(v.pseudo),
+            tdc: Math.floor(v.tdc),
+            alliance: OWN_ALLIANCE_TAG,
+            attackSpeed: prof.attackSpeed ?? null,
+            buildings: cleanLevelMap(prof.buildings, BUILDING_NAMES),
+            lab: cleanLevelMap(prof.lab, LAB_NAMES),
+            updatedAt: prof.updatedAt || now
+          };
+        });
       syncWithWorker({ kind: "players", alliance: OWN_ALLIANCE_TAG, players: playersList }, "lddlp_players");
-      if (statsPayload) syncWithWorker({ kind: "stats", alliance: OWN_ALLIANCE_TAG, stats: statsPayload }, "lddlp_stats");
+      if (statsPayload) {
+        syncWithWorker({ kind: "stats", alliance: OWN_ALLIANCE_TAG, stats: statsPayload }, "lddlp_stats");
+      }
       if (!dataUnchanged || forceScan) showImportedToast(`Membres importés (${count})`);
     }
     return count;
   }
 
   function parseLevelEntryFromLine(lineText) {
-    const m = String(lineText || "").replace(/\s+/g, " ").trim().match(/^(.+?)\s+niveau\s+(\d+)(?:\s*(?:->|→|➔|➜)\s*(\d+))?/i);
+    const clean = String(lineText || "").replace(/\s+/g, " ").trim();
+    if (!clean) return null;
+    const m = clean.match(/^(.+?)\s+niveau\s+(\d+)(?:\s*(?:->|→|➔|➜)\s*(\d+))?/i);
     if (!m) return null;
-    const rawName = m[1].replace(/\s+/g, " ").trim(), level = parseInt(m[2], 10), targetLevel = m[3] ? parseInt(m[3], 10) : null;
-    return rawName && Number.isFinite(level) ? { name: rawName, level, targetLevel: targetLevel && Number.isFinite(targetLevel) ? targetLevel : null } : null;
+    const rawName = m[1].replace(/\s+/g, " ").trim();
+    const level = parseInt(m[2], 10);
+    const targetLevel = m[3] ? parseInt(m[3], 10) : null;
+    if (!rawName || !Number.isFinite(level)) return null;
+    return {
+      name: rawName,
+      level,
+      targetLevel: targetLevel && Number.isFinite(targetLevel) ? targetLevel : null
+    };
   }
 
   function extractActiveTimersFromLines(lines, now = Date.now()) {
@@ -1336,10 +2643,15 @@
     for (let i = 0; i < lines.length; i++) {
       const combined = `${lines[i]} ${lines[i + 1] || ""}`;
       if (/se\s+termine\s+dans\s*:/i.test(combined)) {
-        const nameMatch = combined.match(/^[-*\s]*([A-Za-zÀ-ÿ0-9'’\s-]+?)\s+\d+\s+se\s+termine\s+dans\s*:/i) || combined.match(/^[-*\s]*([A-Za-zÀ-ÿ0-9'’\s-]+?)\s+se\s+termine\s+dans\s*:/i);
+        const nameMatch = combined.match(/^[-*\s]*([A-Za-zÀ-ÿ0-9'’\s-]+?)\s+\d+\s+se\s+termine\s+dans\s*:/i) ||
+          combined.match(/^[-*\s]*([A-Za-zÀ-ÿ0-9'’\s-]+?)\s+se\s+termine\s+dans\s*:/i);
         const remSec = parseRemainingSeconds(combined);
         const rawDurMatch = combined.match(/se\s+termine\s+dans\s*:\s*([^-\r\n]+?)(?=\s*-\s*Annuler|\s+Termin[ée]|$)/i);
-        timers.push({ rawName: nameMatch ? nameMatch[1].trim() : "", remainingText: rawDurMatch ? rawDurMatch[1].trim() : (remSec ? formatDuration(remSec) : ""), finishAt: remSec && remSec > 0 ? now + remSec * 1000 : 0 });
+        timers.push({
+          rawName: nameMatch ? nameMatch[1].trim() : "",
+          remainingText: rawDurMatch ? rawDurMatch[1].trim() : (remSec ? formatDuration(remSec) : ""),
+          finishAt: remSec && remSec > 0 ? now + remSec * 1000 : 0
+        });
       }
     }
     return timers;
@@ -1349,96 +2661,226 @@
     const canon = canonicalLevelName(entryName, list);
     if (!canon) return { remainingText: "", finishAt: 0 };
     const canonFold = foldName(canon);
-    const found = timers.find((t) => { if (!t.rawName) return false; const tFold = foldName(t.rawName); return tFold === canonFold || canonFold.startsWith(tFold) || tFold.startsWith(canonFold); });
+    const found = timers.find((t) => {
+      if (!t.rawName) return false;
+      const tFold = foldName(t.rawName);
+      return tFold === canonFold || canonFold.startsWith(tFold) || tFold.startsWith(canonFold);
+    });
     if (found) return { remainingText: found.remainingText, finishAt: found.finishAt };
-    return targetLevel != null && timers.length === 1 ? { remainingText: timers[0].remainingText, finishAt: timers[0].finishAt } : { remainingText: "", finishAt: 0 };
+    if (targetLevel != null && timers.length === 1) {
+      return { remainingText: timers[0].remainingText, finishAt: timers[0].finishAt };
+    }
+    return { remainingText: "", finishAt: 0 };
   }
 
   function scrapeConstructionPage(forceScan = false) {
     if (!IS_CONSTRUCTION || !document.body) return 0;
-    const now = Date.now(), text = readPageTextWithoutOwnUi(), sig = text.replace(/\s+/g, " ").trim();
+    const now = Date.now();
+    const text = readPageTextWithoutOwnUi();
+    const sig = text.replace(/\s+/g, " ").trim();
     if (!forceScan && sig && sig === lastConstructionSig) return 0;
     lastConstructionSig = sig;
-    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean), timers = extractActiveTimersFromLines(lines, now), buildings = {};
+
+    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const timers = extractActiveTimersFromLines(lines, now);
+    const buildings = {};
+
     for (let i = 0; i < lines.length; i++) {
-      const entry = parseLevelEntryFromLine(lines[i]) || (i + 1 < lines.length ? parseLevelEntryFromLine(`${lines[i]} ${lines[i + 1]}`) : null);
+      let entry = parseLevelEntryFromLine(lines[i]);
+      if (!entry && i + 1 < lines.length) {
+        entry = parseLevelEntryFromLine(`${lines[i]} ${lines[i + 1]}`);
+      }
       if (!entry) continue;
       const bName = canonicalLevelName(entry.name, BUILDING_NAMES);
       if (!bName) continue;
       const timerInfo = entry.targetLevel != null ? matchTimerToEntry(bName, entry.targetLevel, timers, BUILDING_NAMES) : { remainingText: "", finishAt: 0 };
-      buildings[bName] = { level: entry.level, targetLevel: entry.targetLevel, remainingText: timerInfo.remainingText, finishAt: timerInfo.finishAt, updatedAt: now };
+      buildings[bName] = {
+        level: entry.level,
+        targetLevel: entry.targetLevel,
+        remainingText: timerInfo.remainingText,
+        finishAt: timerInfo.finishAt,
+        updatedAt: now
+      };
     }
+
     const count = Object.keys(buildings).length;
-    if (count > 0) updatePlayerProfile(getDevUser(), { buildings }, true);
+    if (count > 0) {
+      updatePlayerProfile(getDevUser(), { buildings }, true);
+    }
     return count;
   }
 
   function scrapeLaboratoirePage(forceScan = false) {
     if (!IS_LABORATOIRE || !document.body) return 0;
-    const now = Date.now(), text = readPageTextWithoutOwnUi(), sig = text.replace(/\s+/g, " ").trim();
+    const now = Date.now();
+    const text = readPageTextWithoutOwnUi();
+    const sig = text.replace(/\s+/g, " ").trim();
     if (!forceScan && sig && sig === lastLaboSig) return 0;
     lastLaboSig = sig;
-    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean), timers = extractActiveTimersFromLines(lines, now), lab = {};
+
+    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const timers = extractActiveTimersFromLines(lines, now);
+    const lab = {};
     let detectedVa = null;
+
     for (let i = 0; i < lines.length; i++) {
-      const entry = parseLevelEntryFromLine(lines[i]) || (i + 1 < lines.length ? parseLevelEntryFromLine(`${lines[i]} ${lines[i + 1]}`) : null);
+      let entry = parseLevelEntryFromLine(lines[i]);
+      if (!entry && i + 1 < lines.length) {
+        entry = parseLevelEntryFromLine(`${lines[i]} ${lines[i + 1]}`);
+      }
       if (!entry) continue;
       const labName = canonicalLevelName(entry.name, LAB_NAMES);
       if (!labName) continue;
       const timerInfo = entry.targetLevel != null ? matchTimerToEntry(labName, entry.targetLevel, timers, LAB_NAMES) : { remainingText: "", finishAt: 0 };
-      lab[labName] = { level: entry.level, targetLevel: entry.targetLevel, remainingText: timerInfo.remainingText, finishAt: timerInfo.finishAt, updatedAt: now };
-      if (labName === "Vitesse d'attaque") detectedVa = entry.level;
+      lab[labName] = {
+        level: entry.level,
+        targetLevel: entry.targetLevel,
+        remainingText: timerInfo.remainingText,
+        finishAt: timerInfo.finishAt,
+        updatedAt: now
+      };
+      if (labName === "Vitesse d'attaque") {
+        detectedVa = entry.level;
+      }
     }
+
     const count = Object.keys(lab).length;
-    if (count > 0 || detectedVa != null) updatePlayerProfile(getDevUser(), { lab, ...(detectedVa != null ? { attackSpeed: detectedVa } : {}) }, true);
+    if (count > 0 || detectedVa != null) {
+      const patch = { lab };
+      if (detectedVa != null) {
+        patch.attackSpeed = detectedVa;
+      }
+      updatePlayerProfile(getDevUser(), patch, true);
+    }
     return count;
   }
 
   function extractHuntsFromPage() {
-    const now = Date.now(), playerName = getDevUser(), existingArrivals = readCleanTimedArray(STORAGE_KEYS.hunts, now).map((h) => h && h.arrivalAt);
-    const lines = (document.body ? document.body.innerText : "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const now = Date.now();
+    const playerName = getDevUser();
+    const existingArrivals = readCleanTimedArray(STORAGE_KEYS.hunts, now).map((h) => h && h.arrivalAt);
+    const fullText = document.body ? document.body.innerText : "";
+    const lines = fullText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+
     const blocks = [];
     let current = null;
+
     for (const line of lines) {
-      if (/^-?\s*vos\s+chasseuses?\s+vont\s+conqu[eé]rir\b/i.test(line)) { if (current) blocks.push(current); current = [line.replace(/^-+\s*/, "")]; }
-      else if (current) { if (/^(?:attaque\(s\)\s+en\s+cours|vos\s+arm[ée]es?|convois?)/i.test(line)) { blocks.push(current); current = null; } else current.push(line); }
+      if (/^-?\s*vos\s+chasseuses?\s+vont\s+conqu[eé]rir\b/i.test(line)) {
+        if (current) blocks.push(current);
+        current = [line.replace(/^-+\s*/, "")];
+      } else if (current) {
+        if (/^(?:attaque\(s\)\s+en\s+cours|vos\s+arm[ée]es?|convois?)/i.test(line)) {
+          blocks.push(current);
+          current = null;
+        } else {
+          current.push(line);
+        }
+      }
     }
     if (current) blocks.push(current);
+
     const detected = [];
     blocks.forEach((blk, idx) => {
-      const head = blk[0], remSec = parseRemainingSeconds(head);
+      const head = blk[0];
+      const remSec = parseRemainingSeconds(head);
       if (remSec === null || remSec <= 0) return;
+
       const areaMatch = head.match(/conqu[eé]rir\s+([\d\s\u00a0.,]+)\s*cm(?:²|2)/i);
       const area = areaMatch ? parseLeadingFrNumber(areaMatch[1]) : null;
       const arrivalMatch = blk.join(" ").match(/arriv[ée]e?\s+((?:demain\s+)?à\s+\d{1,2}h\d{2})/i);
       const arrivalLabel = arrivalMatch ? arrivalMatch[1] : "";
+
       const arrivalAt = computeArrivalTimestamp(remSec, now, existingArrivals);
-      const sig = buildStableSig([normalizePseudo(playerName), area || 0], arrivalAt);
-      detected.push({ id: "hunt_" + sig + "_" + idx, sig, type: "hunt", player: playerName, area, troops: [], arrivalLabel, firstSeenAt: now, detectedAt: now, arrivalAt, active: true });
+      const sig = buildStableSig(
+        [
+          normalizePseudo(playerName),
+          area || 0
+        ],
+        arrivalAt,
+        arrivalLabel
+      );
+
+      detected.push({
+        id: "hunt_" + sig + "_" + idx,
+        sig,
+        type: "hunt",
+        player: playerName,
+        area,
+        troops: [],
+        arrivalLabel,
+        firstSeenAt: now,
+        detectedAt: now,
+        arrivalAt,
+        active: true
+      });
     });
+
     return detected;
   }
 
   function reconcileHunts() {
-    const now = Date.now(), playerName = getDevUser(), normPlayer = normalizePseudo(playerName), currentScan = extractHuntsFromPage(), seenSigs = new Set(currentScan.map((h) => h.sig));
-    let stored = readCleanTimedArray(STORAGE_KEYS.hunts, now).filter((h) => normalizePseudo(h.player) !== normPlayer ? true : (!h.active || h.arrivalAt <= now ? false : ((IS_RESSOURCES || currentScan.length > 0) ? seenSigs.has(h.sig) : true)));
+    const now = Date.now();
+    const playerName = getDevUser();
+    const normPlayer = normalizePseudo(playerName);
+    const currentScan = extractHuntsFromPage();
+    const seenSigs = new Set(currentScan.map((h) => h.sig));
+
+    let stored = readCleanTimedArray(STORAGE_KEYS.hunts, now);
+
+    const canPruneHunts = IS_RESSOURCES || currentScan.length > 0;
+    stored = stored.filter((h) => {
+      if (normalizePseudo(h.player) !== normPlayer) return true;
+      if (!h.active || h.arrivalAt <= now) return false;
+      return canPruneHunts ? seenSigs.has(h.sig) : true;
+    });
+
     const bySig = new Map(stored.map((h) => [h.sig, h]));
     for (const item of currentScan) {
       const prev = bySig.get(item.sig);
-      const mergedItem = prev ? { ...prev, area: item.area ?? prev.area, troops: [], arrivalLabel: item.arrivalLabel || prev.arrivalLabel, firstSeenAt: Number(prev.firstSeenAt || prev.detectedAt || item.firstSeenAt || now), arrivalAt: Math.abs(prev.arrivalAt - item.arrivalAt) < 180000 ? prev.arrivalAt : item.arrivalAt, active: true } : item;
-      bySig.set(item.sig, mergedItem);
-      recordHuntBenchmark(mergedItem, now);
+      if (prev) {
+        const diff = Math.abs(prev.arrivalAt - item.arrivalAt);
+        const mergedItem = {
+          ...prev,
+          area: item.area ?? prev.area,
+          troops: [],
+          arrivalLabel: item.arrivalLabel || prev.arrivalLabel,
+          firstSeenAt: Number(prev.firstSeenAt || prev.detectedAt || item.firstSeenAt || now),
+          arrivalAt: diff < 180000 ? prev.arrivalAt : item.arrivalAt,
+          active: true
+        };
+        bySig.set(item.sig, mergedItem);
+        recordHuntBenchmark(mergedItem, now);
+      } else {
+        bySig.set(item.sig, item);
+        recordHuntBenchmark(item, now);
+      }
     }
+
     const nextHunts = Array.from(bySig.values());
     archiveFinishedHunts(nextHunts, now);
     writeJsonArray(STORAGE_KEYS.hunts, nextHunts);
-    const myHunts = nextHunts.filter((h) => normalizePseudo(h.player) === normPlayer).map((h) => ({ id: h.id, sig: h.sig, type: "hunt", player: h.player, area: h.area || 0, arrivalLabel: h.arrivalLabel || "", firstSeenAt: h.firstSeenAt, detectedAt: h.detectedAt, arrivalAt: h.arrivalAt, active: true }));
-    syncWithWorker({ kind: "hunts", player: playerName, hunts: myHunts }, `hunts_${normPlayer}`);
+    const myHunts = nextHunts
+      .filter((h) => normalizePseudo(h.player) === normPlayer)
+      .map((h) => ({
+        id: h.id,
+        sig: h.sig,
+        type: "hunt",
+        player: h.player,
+        area: h.area || 0,
+        arrivalLabel: h.arrivalLabel || "",
+        firstSeenAt: h.firstSeenAt,
+        detectedAt: h.detectedAt,
+        arrivalAt: h.arrivalAt,
+        active: true
+      }));
+    syncWithWorker({ kind: "hunts", player: playerName, hunts: myHunts });
     return nextHunts;
   }
 
   function findHuntAreaInput() {
-    const inputs = Array.from(document.querySelectorAll("input[type='text'], input[type='number'], input:not([type])")).filter((el) => !(el.closest && (el.closest("#fmz-gb-root") || el.closest("#fmz-gb-left-dock"))));
+    const inputs = Array.from(document.querySelectorAll("input[type='text'], input[type='number'], input:not([type])"))
+      .filter((el) => !(el.closest && (el.closest("#fmz-gb-root") || el.closest("#fmz-gb-left-dock"))));
     for (const inp of inputs) {
       const ctx = ((inp.parentElement && inp.parentElement.innerText) || "") + " " + (inp.name || "") + " " + (inp.id || "");
       if (/cm(?:²|2)|terrain|superficie/i.test(ctx)) return inp;
@@ -1450,21 +2892,35 @@
     if (!IS_ACQUERIR_TERRAIN || !document.body) return;
     const areaInp = findHuntAreaInput();
     if (!areaInp) return;
+
     let previewBox = document.getElementById("fmz-hunt-live-preview");
     if (!previewBox) {
       previewBox = document.createElement("div");
       previewBox.id = "fmz-hunt-live-preview";
-      previewBox.style.cssText = "margin-top:8px;padding:8px 10px;background:rgba(11,18,32,.9);color:#f0f9ff;border:1px solid rgba(56,189,248,.35);border-radius:10px;font-size:12px;line-height:1.45;font-variant-numeric:tabular-nums;";
+      previewBox.style.cssText =
+        "margin-top:8px;padding:8px 10px;background:rgba(11,18,32,.9);color:#f0f9ff;border:1px solid rgba(56,189,248,.35);border-radius:10px;font-size:12px;line-height:1.45;font-variant-numeric:tabular-nums;";
       areaInp.insertAdjacentElement("afterend", previewBox);
       areaInp.addEventListener("input", updateAcquerirTerrainPreview);
       areaInp.addEventListener("change", updateAcquerirTerrainPreview);
     }
-    const areaVal = parseFrInt(areaInp.value) || 0, baseTdc = getPlayerTdc(getDevUser());
+
+    const areaVal = parseFrInt(areaInp.value) || 0;
+    const baseTdc = getPlayerTdc(getDevUser());
+
     if (areaVal <= 0) {
-      previewBox.innerHTML = `🎯 <b>Aperçu chasse :</b> saisis un terrain à conquérir pour voir le <b>TDC après chasse</b> et la <b>durée estimée</b>${baseTdc ? ` (TDC actuel : <b>${formatNumber(baseTdc)} cm²</b>)` : ""}.`;
+      previewBox.innerHTML =
+        `🎯 <b>Aperçu chasse :</b> saisis un terrain à conquérir pour voir le <b>TDC après chasse</b> et la <b>durée estimée</b>` +
+        (baseTdc ? ` (TDC actuel : <b>${formatNumber(baseTdc)} cm²</b>)` : "") +
+        `.`;
       return;
     }
-    previewBox.innerHTML = `🎯 <b>Aperçu chasse (+${formatNumber(areaVal)} cm²) :</b><br>• TDC : ${baseTdc ? `<b>${formatNumber(baseTdc)} → <span style="color:#6ee7b7">${formatNumber(baseTdc + areaVal)}</span> cm²</b>` : `<i>TDC actuel inconnu (ouvre Membres)</i>`}<br>• Durée estimée : <b>${formatDuration(estimateHuntDurationSec(areaVal))}</b>`;
+
+    const afterTdc = baseTdc ? baseTdc + areaVal : null;
+    const estSec = estimateHuntDurationSec(areaVal);
+    previewBox.innerHTML =
+      `🎯 <b>Aperçu chasse (+${formatNumber(areaVal)} cm²) :</b><br>` +
+      `• TDC : ${baseTdc ? `<b>${formatNumber(baseTdc)} → <span style="color:#6ee7b7">${formatNumber(afterTdc)}</span> cm²</b>` : `<i>TDC actuel inconnu (ouvre Membres)</i>`}<br>` +
+      `• Durée estimée : <b>${formatDuration(estSec)}</b>`;
   }
 
   function setupAcquerirTerrainGuard() {
@@ -1472,155 +2928,481 @@
     updateAcquerirTerrainPreview();
     if (document.body.dataset.fmzHuntGuardBound === "1") return;
     document.body.dataset.fmzHuntGuardBound = "1";
-    document.addEventListener("click", (e) => {
-      const btn = e.target && e.target.closest ? e.target.closest("input[type='submit'], button") : null;
-      if (!btn || (btn.closest && (btn.closest("#fmz-gb-root") || btn.closest("#fmz-gb-left-dock")))) return;
-      if (!/lancer\s+la\s+chasse/i.test(((btn.value || btn.innerText || "")).trim())) return;
-      const areaInp = findHuntAreaInput(), areaVal = areaInp ? (parseFrInt(areaInp.value) || 0) : 0;
-      if (areaVal <= 0) return;
-      const now = Date.now(), playerName = getDevUser(), playerNorm = normalizePseudo(playerName);
-      const durLine = (document.body ? document.body.innerText : "").split(/\r?\n/).find((l) => /cette\s+chasse\s+durera/i.test(l));
-      const durSec = (durLine && parseRemainingSeconds(durLine)) || estimateHuntDurationSec(areaVal) || 60;
-      const simHunt = { id: "sim_hunt_" + now, sig: "sim_hunt_" + now, type: "hunt", player: playerName, area: areaVal, arrivalAt: now + durSec * 1000 };
-      const beforeSim = simulateTimeline(now, []), afterSim = simulateTimeline(now, [simHunt]), newlyFailing = [];
+
+    const readPlannedHuntDurationSec = (areaVal) => {
+      const bodyText = document.body ? document.body.innerText : "";
+      const durLine = bodyText.split(/\r?\n/).find((l) => /cette\s+chasse\s+durera/i.test(l));
+      const parsedSec = durLine ? parseRemainingSeconds(durLine) : null;
+      if (parsedSec && parsedSec > 0) return parsedSec;
+      return estimateHuntDurationSec(areaVal) || 60;
+    };
+
+    const checkHuntImpact = (areaVal) => {
+      const now = Date.now();
+      const playerName = getDevUser();
+      const playerNorm = normalizePseudo(playerName);
+      const durSec = readPlannedHuntDurationSec(areaVal);
+      const simHunt = {
+        id: "sim_hunt_" + now,
+        sig: "sim_hunt_" + now,
+        type: "hunt",
+        player: playerName,
+        area: areaVal,
+        arrivalAt: now + durSec * 1000
+      };
+
+      const beforeSim = simulateTimeline(now, []);
+      const afterSim = simulateTimeline(now, [simHunt]);
+
+      const newlyFailing = [];
       for (const [atkId, afterEv] of afterSim.attacks.entries()) {
-        if (!afterEv.willFail || (beforeSim.attacks.get(atkId) && beforeSim.attacks.get(atkId).willFail)) continue;
+        if (!afterEv.willFail) continue;
+        const beforeEv = beforeSim.attacks.get(atkId);
+        if (beforeEv && beforeEv.willFail) continue;
+
         const atk = afterEv.item;
-        if (normalizePseudo(atk.attacker) === playerNorm || normalizePseudo(atk.target) === playerNorm) newlyFailing.push(`• ${playerDisplayName(atk.attacker)} → ${playerDisplayName(atk.target)} (${afterEv.failReason})`);
+        const involvesMe =
+          normalizePseudo(atk.attacker) === playerNorm ||
+          normalizePseudo(atk.target) === playerNorm;
+        if (!involvesMe) continue;
+
+        newlyFailing.push(
+          `• ${playerDisplayName(atk.attacker)} → ${playerDisplayName(atk.target)} (${afterEv.failReason}, TDC ${formatNumber(afterEv.attacker.before)} vs ${formatNumber(afterEv.target.before)} cm²)`
+        );
       }
-      if (newlyFailing.length && !window.confirm(`⚠️ Attention : lancer cette chasse de +${formatNumber(areaVal)} cm² va faire échouer ${newlyFailing.length} attaque(s) en cours :\n\n${newlyFailing.join("\n")}\n\nVeux-tu quand même lancer la chasse ?`)) {
-        e.preventDefault(); e.stopPropagation();
+
+      return newlyFailing;
+    };
+
+    const handleLaunchAttempt = (e) => {
+      const areaInp = findHuntAreaInput();
+      const areaVal = areaInp ? (parseFrInt(areaInp.value) || 0) : 0;
+      if (areaVal <= 0) return;
+
+      const failingAttacks = checkHuntImpact(areaVal);
+      if (!failingAttacks.length) return;
+
+      const msg =
+        `⚠️ Attention : lancer cette chasse de +${formatNumber(areaVal)} cm² va faire échouer ${failingAttacks.length} attaque(s) en cours (règle 50%–300% du TDC) :\n\n` +
+        failingAttacks.join("\n") +
+        `\n\nVeux-tu quand même lancer la chasse ?`;
+
+      if (!window.confirm(msg)) {
+        e.preventDefault();
+        e.stopPropagation();
         if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
       }
-    }, true);
+    };
+
+    document.addEventListener(
+      "click",
+      (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest("input[type='submit'], button") : null;
+        if (!btn) return;
+        if (btn.closest && (btn.closest("#fmz-gb-root") || btn.closest("#fmz-gb-left-dock"))) return;
+        const label = ((btn.value || btn.innerText || "")).trim();
+        if (/lancer\s+la\s+chasse/i.test(label)) {
+          handleLaunchAttempt(e);
+        }
+      },
+      true
+    );
   }
-  function getIncomingAttacksForCurrentUser() { const now = Date.now(), meNorm = normalizePseudo(getDevUser()); return meNorm ? readCleanTimedArray(STORAGE_KEYS.attacks, now).filter((a) => a && a.arrivalAt > now && normalizePseudo(a.target) === meNorm).sort((a, b) => Number(a.arrivalAt || 0) - Number(b.arrivalAt || 0)) : []; }
-  function getOutgoingAttacksForCurrentUser(now = Date.now()) { const meNorm = normalizePseudo(getDevUser()); return meNorm ? getAllAllianceAttacks(now).filter((a) => normalizePseudo(a.attacker) === meNorm) : []; }
-  function getAllAllianceAttacks(now = Date.now()) { const seen = new Set(); return readCleanTimedArray(STORAGE_KEYS.attacks, now).filter((a) => { if (!a || Number(a.arrivalAt || 0) <= now) return false; const k = String(a.sig || a.id); if (seen.has(k)) return false; seen.add(k); return true; }).sort((a, b) => Number(a.arrivalAt || 0) - Number(b.arrivalAt || 0)); }
-  function getAllActiveHunts(now = Date.now()) { return readCleanTimedArray(STORAGE_KEYS.hunts, now).filter((h) => h && Number(h.arrivalAt || 0) > now).sort((a, b) => Number(a.arrivalAt || 0) - Number(b.arrivalAt || 0)); }
+
+  function getIncomingAttacksForCurrentUser() {
+    const now = Date.now();
+    const meNorm = normalizePseudo(getDevUser());
+    if (!meNorm) return [];
+
+    return readCleanTimedArray(STORAGE_KEYS.attacks, now)
+      .filter((a) => a && a.arrivalAt > now && normalizePseudo(a.target) === meNorm)
+      .sort((a, b) => Number(a.arrivalAt || 0) - Number(b.arrivalAt || 0));
+  }
+
+  function getOutgoingAttacksForCurrentUser(now = Date.now()) {
+    const meNorm = normalizePseudo(getDevUser());
+    if (!meNorm) return [];
+
+    return getAllAllianceAttacks(now).filter((a) => normalizePseudo(a.attacker) === meNorm);
+  }
+
+  function getAllAllianceAttacks(now = Date.now()) {
+    const seen = new Set();
+    return readCleanTimedArray(STORAGE_KEYS.attacks, now)
+      .filter((a) => {
+        if (!a || Number(a.arrivalAt || 0) <= now) return false;
+        const k = String(a.sig || a.id);
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      })
+      .sort((a, b) => Number(a.arrivalAt || 0) - Number(b.arrivalAt || 0));
+  }
+
+  function getAllActiveHunts(now = Date.now()) {
+    return readCleanTimedArray(STORAGE_KEYS.hunts, now)
+      .filter((h) => h && Number(h.arrivalAt || 0) > now)
+      .sort((a, b) => Number(a.arrivalAt || 0) - Number(b.arrivalAt || 0));
+  }
 
   let convoyRequests = readJsonArray(STORAGE_KEYS.convoyRequests);
-  convoyRequests.forEach((r) => { if (!Array.isArray(r.deliveries)) r.deliveries = []; });
+  convoyRequests.forEach((r) => {
+    if (!Array.isArray(r.deliveries)) r.deliveries = [];
+  });
   let convoyLog = readJsonArray(STORAGE_KEYS.convoyLog);
   const convoyDrafts = {};
   let lastCommerceMessage = "";
+  let accountDrawerOpen = false;
 
-  function saveConvoyRequestsLocal() { writeJsonArray(STORAGE_KEYS.convoyRequests, convoyRequests); }
-  function saveConvoyLog() { writeJsonArray(STORAGE_KEYS.convoyLog, convoyLog.slice(-50)); }
+  function saveConvoyRequestsLocal() {
+    writeJsonArray(STORAGE_KEYS.convoyRequests, convoyRequests);
+  }
+
+  function saveConvoyLog() {
+    writeJsonArray(STORAGE_KEYS.convoyLog, convoyLog.slice(-50));
+  }
 
   function getConvoySummaryForUser(userName, now = Date.now()) {
     const meNorm = normalizePseudo(userName);
     if (!meNorm) return { incoming: [], outgoing: [] };
+
+    const activeMovements = readCleanTimedArray(STORAGE_KEYS.movements, now).filter(
+      (m) => m && m.type === "convoy" && Number(m.arrivalAt || 0) > now
+    );
+
     const byKey = new Map();
-    for (const m of readCleanTimedArray(STORAGE_KEYS.movements, now).filter((m) => m && m.type === "convoy" && Number(m.arrivalAt || 0) > now)) {
-      const fromName = playerDisplayName((m.from && m.from.name) || m.createdBy || "Joueur"), toName = playerDisplayName((m.to && m.to.name) || "Destinataire"), wood = Number(m.wood) || 0, apples = Number(m.apples) || 0, arrivalAt = Number(m.arrivalAt);
+    for (const m of activeMovements) {
+      const fromName = playerDisplayName((m.from && m.from.name) || m.createdBy || "Joueur");
+      const toName = playerDisplayName((m.to && m.to.name) || "Destinataire");
+      const wood = Number(m.wood) || 0;
+      const apples = Number(m.apples) || 0;
+      const arrivalAt = Number(m.arrivalAt);
       const key = `${normalizePseudo(fromName)}|${normalizePseudo(toName)}|${wood}|${apples}|${Math.round(arrivalAt / 60000)}`;
-      if (!byKey.has(key)) byKey.set(key, { id: String(m.id || key), fromName, toName, wood, apples, arrivalAt });
+      if (!byKey.has(key)) {
+        byKey.set(key, {
+          id: String(m.id || key),
+          fromName,
+          toName,
+          wood,
+          apples,
+          arrivalAt
+        });
+      }
     }
+
     for (const r of convoyRequests) {
       if (!r || !Array.isArray(r.deliveries)) continue;
       for (const d of r.deliveries) {
         const arrAt = Number(d && d.arrivalAt || 0);
         if (!arrAt || arrAt <= now) continue;
-        const fromName = playerDisplayName(d.by || d.loggedBy || "Joueur"), toName = playerDisplayName(r.player || "Destinataire"), wood = Number(d.wood) || 0, apples = Number(d.apples) || 0;
+        const fromName = playerDisplayName(d.by || d.loggedBy || "Joueur");
+        const toName = playerDisplayName(r.player || "Destinataire");
+        const wood = Number(d.wood) || 0;
+        const apples = Number(d.apples) || 0;
         const key = `${normalizePseudo(fromName)}|${normalizePseudo(toName)}|${wood}|${apples}|${Math.round(arrAt / 60000)}`;
-        if (!byKey.has(key)) byKey.set(key, { id: d.movementId ? String(d.movementId) : key, fromName, toName, wood, apples, arrivalAt: arrAt });
+        if (!byKey.has(key)) {
+          byKey.set(key, {
+            id: d.movementId ? String(d.movementId) : key,
+            fromName,
+            toName,
+            wood,
+            apples,
+            arrivalAt: arrAt
+          });
+        }
       }
     }
-    const all = Array.from(byKey.values()).sort((a, b) => a.arrivalAt - b.arrivalAt);
-    return { incoming: all.filter((c) => normalizePseudo(c.toName) === meNorm), outgoing: all.filter((c) => normalizePseudo(c.fromName) === meNorm) };
-  }
 
-  let importToastTimer = null, lastArmeeSnapshotKey = "", lastCommerceSnapshotKey = "";
+    const all = Array.from(byKey.values()).sort((a, b) => a.arrivalAt - b.arrivalAt);
+    return {
+      incoming: all.filter((c) => normalizePseudo(c.toName) === meNorm),
+      outgoing: all.filter((c) => normalizePseudo(c.fromName) === meNorm)
+    };
+  }
+  let importToastTimer = null;
+  let lastArmeeSnapshotKey = "";
+  let lastCommerceSnapshotKey = "";
+
   function ensureImportToastContainer() {
     if (!document.body) return null;
     injectGlobalBubbleStyles();
+
     let wrap = document.getElementById("fmz-armee-badge-wrap");
-    if (!wrap) { wrap = document.createElement("div"); wrap.id = "fmz-armee-badge-wrap"; wrap.innerHTML = `<div id="fmz-armee-bubble" role="status" aria-live="polite"></div>`; document.body.appendChild(wrap); }
-    else if (!document.body.contains(wrap)) document.body.appendChild(wrap);
+    if (!wrap) {
+      wrap = document.createElement("div");
+      wrap.id = "fmz-armee-badge-wrap";
+      wrap.innerHTML = `<div id="fmz-armee-bubble" role="status" aria-live="polite"></div>`;
+      document.body.appendChild(wrap);
+    } else if (!document.body.contains(wrap)) {
+      document.body.appendChild(wrap);
+    }
     return wrap;
   }
+
   function showImportedToast(message = "Données importées") {
     ensureImportToastContainer();
     const bubble = document.getElementById("fmz-armee-bubble");
     if (!bubble) return;
     bubble.innerHTML = `<span class="fmz-toast-check">✓</span><span>${esc(message)}</span>`;
-    bubble.classList.remove("show"); void bubble.offsetWidth; bubble.classList.add("show");
+    bubble.classList.remove("show");
+    void bubble.offsetWidth;
+    bubble.classList.add("show");
     if (importToastTimer) clearTimeout(importToastTimer);
-    importToastTimer = setTimeout(() => bubble.classList.remove("show"), 3000);
+    importToastTimer = setTimeout(() => {
+      bubble.classList.remove("show");
+    }, 3000);
+  }
+
+  function showArmeeImportedBubble(message = "Attaques importées") {
+    showImportedToast(message);
   }
 
   function extractAttacksFromArmeePage() {
-    const now = Date.now(), attackerName = getDevUser(), existingArrivals = readCleanTimedArray(STORAGE_KEYS.attacks, now).map((a) => a && a.arrivalAt);
-    const lines = (document.body ? document.body.innerText : "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const now = Date.now();
+    const attackerName = getDevUser();
+    const existingArrivals = readCleanTimedArray(STORAGE_KEYS.attacks, now).map((a) => a && a.arrivalAt);
+    const fullText = document.body ? document.body.innerText : "";
+    const lines = fullText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+
     const blocks = [];
     let current = null;
+
     for (const line of lines) {
-      if (/^-?\s*vous\s+allez\s+attaquer\s+/i.test(line)) { if (current) blocks.push(current); current = [line.replace(/^-+\s*/, "")]; }
-      else if (current) { if (/^(?:troupes\s+en\s+attaques?\s*:|arriv[ée]e?\s+(?:demain\s+)?à\s+)/i.test(line)) current.push(line); else if (/^-?\s*vous\s+(?:allez|chassez|convoquez)/i.test(line)) { blocks.push(current); current = null; } }
+      if (/^-?\s*vous\s+allez\s+attaquer\s+/i.test(line)) {
+        if (current) blocks.push(current);
+        current = [line.replace(/^-+\s*/, "")];
+      } else if (current) {
+        if (/^(?:troupes\s+en\s+attaques?\s*:|arriv[ée]e?\s+(?:demain\s+)?à\s+)/i.test(line)) {
+          current.push(line);
+        } else if (/^-?\s*vous\s+(?:allez|chassez|convoquez)/i.test(line)) {
+          blocks.push(current);
+          current = null;
+        }
+      }
     }
     if (current) blocks.push(current);
+
     const parsed = [];
     blocks.forEach((blk, idx) => {
-      const head = blk[0], remSec = parseRemainingSeconds(head);
+      const head = blk[0];
+      const remSec = parseRemainingSeconds(head);
       if (remSec === null || remSec <= 0) return;
+
       const targetMatch = head.match(/vous\s+allez\s+attaquer\s+(.+?)\s+dans\s+/i);
       const rawTargetFull = targetMatch ? targetMatch[1].trim() : "";
       const kindMatch = rawTargetFull.match(/\((Terrain de chasse|Fourmilière|Fourmiliere|Dôme|Dome)\)\s*$/i);
       const targetKind = kindMatch ? kindMatch[1] : "";
-      const targetRaw = playerDisplayName(kindMatch ? rawTargetFull.slice(0, kindMatch.index).trim() : rawTargetFull);
+      const targetRaw = playerDisplayName(
+        kindMatch ? rawTargetFull.slice(0, kindMatch.index).trim() : rawTargetFull
+      );
       const targetPseudo = normalizePseudo(targetRaw);
+
       if (!targetPseudo) return;
+
       const troopLine = blk.find((l) => /troupes\s+en\s+attaques?\s*:/i.test(l)) || "";
       const troops = parseTroopsList(troopLine);
       let totalAnts = troops.reduce((sum, t) => sum + (Number(t.quantity) || 0), 0);
-      if (totalAnts <= 0) { const antMatch = blk.join(" ").match(/([\d\s\u00a0.,]+)\s+fourmis?\b/i); if (antMatch) totalAnts = parseFrInt(antMatch[1]) || 0; }
+      if (totalAnts <= 0) {
+        const antMatch = blk.join(" ").match(/([\d\s\u00a0.,]+)\s+fourmis?\b/i);
+        if (antMatch) {
+          totalAnts = parseFrInt(antMatch[1]) || 0;
+        }
+      }
+
       const arrivalLine = blk.find((l) => /arriv[ée]e?\s+(?:demain\s+)?à\s+/i.test(l)) || "";
       const arrivalMatch = arrivalLine.match(/arriv[ée]e?\s+((?:demain\s+)?à\s+\d{1,2}h\d{2})/i);
       const arrivalLabel = arrivalMatch ? arrivalMatch[1] : "";
+
       const arrivalAt = computeArrivalTimestamp(remSec, now, existingArrivals);
-      const sig = buildStableSig([normalizePseudo(attackerName), targetPseudo, totalAnts, troops.map((t) => `${t.quantity}:${t.name.toLowerCase()}`).join("|")], arrivalAt);
-      parsed.push({ id: "atk_" + sig + "_" + idx, sig, type: "attack", attacker: playerDisplayName(attackerName), target: targetRaw, targetPseudo, targetKind, troops, ants: totalAnts, arrivalLabel, rawText: blk.join(" "), detectedAt: now, arrivalAt, active: true });
+      const sig = buildStableSig(
+        [
+          normalizePseudo(attackerName),
+          targetPseudo,
+          totalAnts,
+          troops.map((t) => `${t.quantity}:${t.name.toLowerCase()}`).join("|")
+        ],
+        arrivalAt,
+        arrivalLabel
+      );
+
+      parsed.push({
+        id: "atk_" + sig + "_" + idx,
+        sig,
+        type: "attack",
+        attacker: playerDisplayName(attackerName),
+        target: targetRaw,
+        targetPseudo,
+        targetKind,
+        troops,
+        ants: totalAnts,
+        arrivalLabel,
+        rawText: blk.join(" "),
+        detectedAt: now,
+        arrivalAt,
+        active: true
+      });
     });
+
     return parsed;
   }
 
   function reconcileArmeeAttacks() {
-    const now = Date.now(), attackerName = getDevUser(), normAttacker = normalizePseudo(attackerName), currentScan = extractAttacksFromArmeePage(), seenSigs = new Set(currentScan.map((a) => a.sig));
-    let stored = readCleanTimedArray(STORAGE_KEYS.attacks, now).filter((a) => normalizePseudo(a.attacker) !== normAttacker ? true : (!a.active || a.arrivalAt <= now ? false : ((IS_ARMEE || currentScan.length > 0) ? seenSigs.has(a.sig) : true)));
+    const now = Date.now();
+    const attackerName = getDevUser();
+    const normAttacker = normalizePseudo(attackerName);
+    const currentScan = extractAttacksFromArmeePage();
+    const seenSigs = new Set(currentScan.map((a) => a.sig));
+
+    let stored = readCleanTimedArray(STORAGE_KEYS.attacks, now);
+
+    // Sur ennemie.php (page de lancement), la liste des attaques en cours n'est pas affichée :
+    // on ne supprime donc jamais d'attaque connue depuis cette page.
+    const canPruneAttacks = IS_ARMEE || currentScan.length > 0;
+    stored = stored.filter((a) => {
+      if (normalizePseudo(a.attacker) !== normAttacker) return true;
+      if (!a.active || a.arrivalAt <= now) return false;
+      return canPruneAttacks ? seenSigs.has(a.sig) : true;
+    });
+
     const bySig = new Map(stored.map((a) => [a.sig, a]));
     let addedOrUpdatedCount = 0;
+
     for (const item of currentScan) {
       const prev = bySig.get(item.sig);
-      if (prev) bySig.set(item.sig, { ...prev, attacker: playerDisplayName(attackerName), target: item.target, targetPseudo: item.targetPseudo, targetKind: item.targetKind || prev.targetKind, troops: item.troops.length ? item.troops : prev.troops, ants: item.ants || prev.ants, arrivalLabel: item.arrivalLabel || prev.arrivalLabel, rawText: item.rawText || prev.rawText || "", arrivalAt: Math.abs(prev.arrivalAt - item.arrivalAt) < 180000 ? prev.arrivalAt : item.arrivalAt, active: true });
-      else { bySig.set(item.sig, item); addedOrUpdatedCount++; }
+      if (prev) {
+        const diff = Math.abs(prev.arrivalAt - item.arrivalAt);
+        bySig.set(item.sig, {
+          ...prev,
+          attacker: playerDisplayName(attackerName),
+          target: item.target,
+          targetPseudo: item.targetPseudo,
+          targetKind: item.targetKind || prev.targetKind,
+          troops: item.troops.length ? item.troops : prev.troops,
+          ants: item.ants || prev.ants,
+          arrivalLabel: item.arrivalLabel || prev.arrivalLabel,
+          rawText: item.rawText || prev.rawText || "",
+          arrivalAt: diff < 180000 ? prev.arrivalAt : item.arrivalAt,
+          active: true
+        });
+      } else {
+        bySig.set(item.sig, item);
+        addedOrUpdatedCount++;
+      }
     }
+
     const nextAttacks = Array.from(bySig.values());
     writeJsonArray(STORAGE_KEYS.attacks, nextAttacks);
-    syncWithWorker({ kind: "attacks", attacker: attackerName, attacks: nextAttacks.filter((a) => normalizePseudo(a.attacker) === normAttacker) }, `attacks_${normAttacker}`);
+    const myAttacks = nextAttacks.filter((a) => normalizePseudo(a.attacker) === normAttacker);
+    syncWithWorker({ kind: "attacks", attacker: attackerName, attacks: myAttacks });
+
     const snapshotKey = currentScan.map((a) => a.sig).sort().join("||");
-    if (currentScan.length > 0 && (addedOrUpdatedCount > 0 || snapshotKey !== lastArmeeSnapshotKey)) lastArmeeSnapshotKey = snapshotKey;
-    else if (currentScan.length === 0) lastArmeeSnapshotKey = "";
+    if (currentScan.length > 0 && (addedOrUpdatedCount > 0 || snapshotKey !== lastArmeeSnapshotKey)) {
+      lastArmeeSnapshotKey = snapshotKey;
+    } else if (currentScan.length === 0) {
+      lastArmeeSnapshotKey = "";
+    }
+
     return nextAttacks;
   }
 
-  function removeLegacyRessourcesPanel() { const p = document.getElementById("fmz-panel"); if (p) p.remove(); const s = document.getElementById("fmz-script-style"); if (s) s.remove(); }
-  function findPlayerByPseudo(name) { const n = normalizePseudo(name); return DEFAULT_PLAYERS.find((p) => normalizePseudo(p.name) === n) || null; }
-  function reqDelivered(r) { return (r.deliveries || []).reduce((t, d) => ({ wood: t.wood + Math.max(0, Number(d && d.wood) || 0), apples: t.apples + Math.max(0, Number(d && d.apples) || 0) }), { wood: 0, apples: 0 }); }
-  function reqRemaining(r) { const del = reqDelivered(r); return { wood: Math.max(0, (Number(r && r.wood) || 0) - del.wood), apples: Math.max(0, (Number(r && r.apples) || 0) - del.apples) }; }
-  function isPartialRequest(r) { const del = reqDelivered(r); return r.status !== "done" && (del.wood > 0 || del.apples > 0); }
-  function getActiveDeliveryArrivalAt(r, now = Date.now()) { const futureTimes = (r.deliveries || []).map((d) => Number(d && d.arrivalAt || 0)).filter((t) => Number.isFinite(t) && t > now); return futureTimes.length ? Math.min(...futureTimes) : 0; }
-  function getOngoingDirectConvoys(now = Date.now()) { const byKey = new Map(); for (const m of readCleanTimedArray(STORAGE_KEYS.movements, now).filter((m) => m && m.type === "convoy" && Number(m.arrivalAt || 0) > now)) { const k = convoyDedupeKey(m); if (!byKey.has(k)) byKey.set(k, m); } return Array.from(byKey.values()); }
-  function isOwnRequest(r, currentUser) { return samePseudo(r && r.player, currentUser) || samePseudo(r && r.createdBy, currentUser); }
-  function clampNonNegativeInt(raw) { const n = Math.floor(Number(raw || 0)); return Number.isFinite(n) && n > 0 ? n : 0; }
-  function resourceTokenFromImg(img) { const s = `${img.getAttribute("src") || ""} ${img.alt || ""} ${img.title || ""} ${img.className || ""}`.toLowerCase(); return /pomme|apple|food|nourri/.test(s) ? "🍎" : (/bois|wood|mat[eé]riau/.test(s) ? "🪵" : ""); }
-  function readBodyTextWithResourceIcons() { const swaps = []; try { document.body.querySelectorAll("img").forEach((img) => { if (!img.parentNode || (img.closest && img.closest("#fmz-gb-root, #fmz-gb-left-dock"))) return; const tok = resourceTokenFromImg(img); if (!tok) return; const t = document.createTextNode(` ${tok} `); img.parentNode.replaceChild(t, img); swaps.push([t, img]); }); return document.body.innerText || ""; } finally { swaps.forEach(([t, img]) => { if (t.parentNode) t.parentNode.replaceChild(img, t); }); } }
+  function removeLegacyRessourcesPanel() {
+    const oldPanel = document.getElementById("fmz-panel");
+    if (oldPanel) oldPanel.remove();
+    const oldStyle = document.getElementById("fmz-script-style");
+    if (oldStyle) oldStyle.remove();
+  }
+
+  function findPlayerByPseudo(name) {
+    const n = normalizePseudo(name);
+    return DEFAULT_PLAYERS.find((p) => normalizePseudo(p.name) === n) || null;
+  }
+
+  function reqDelivered(r) {
+    return (r.deliveries || []).reduce(
+      (t, d) => ({
+        wood: t.wood + Math.max(0, Number(d && d.wood) || 0),
+        apples: t.apples + Math.max(0, Number(d && d.apples) || 0)
+      }),
+      { wood: 0, apples: 0 }
+    );
+  }
+
+  function reqRemaining(r) {
+    const del = reqDelivered(r);
+    return {
+      wood: Math.max(0, (Number(r && r.wood) || 0) - del.wood),
+      apples: Math.max(0, (Number(r && r.apples) || 0) - del.apples)
+    };
+  }
+
+  function isPartialRequest(r) {
+    const del = reqDelivered(r);
+    return r.status !== "done" && (del.wood > 0 || del.apples > 0);
+  }
+
+  function getActiveDeliveryArrivalAt(r, now = Date.now()) {
+    const futureTimes = (r.deliveries || [])
+      .map((d) => Number(d && d.arrivalAt || 0))
+      .filter((t) => Number.isFinite(t) && t > now);
+    if (!futureTimes.length) return 0;
+    return Math.min(...futureTimes);
+  }
+
+  function getOngoingDirectConvoys(now = Date.now()) {
+    const raw = readCleanTimedArray(STORAGE_KEYS.movements, now).filter(
+      (m) => m && m.type === "convoy" && Number(m.arrivalAt || 0) > now
+    );
+    const byKey = new Map();
+    for (const m of raw) {
+      const k = convoyDedupeKey(m);
+      if (!byKey.has(k)) byKey.set(k, m);
+    }
+    return Array.from(byKey.values());
+  }
+
+  function isOwnRequest(r, currentUser) {
+    return samePseudo(r && r.player, currentUser) || samePseudo(r && r.createdBy, currentUser);
+  }
+
+  function clampNonNegativeInt(raw) {
+    const n = Math.floor(Number(raw || 0));
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+
+  function resourceTokenFromImg(img) {
+    const s = `${img.getAttribute("src") || ""} ${img.alt || ""} ${img.title || ""} ${img.className || ""}`.toLowerCase();
+    if (/pomme|apple|food|nourri/.test(s)) return "🍎";
+    if (/bois|wood|mat[eé]riau/.test(s)) return "🪵";
+    return "";
+  }
+
+  function readBodyTextWithResourceIcons() {
+    const swaps = [];
+    try {
+      document.body.querySelectorAll("img").forEach((img) => {
+        if (!img.parentNode || (img.closest && img.closest("#fmz-gb-root, #fmz-gb-left-dock"))) return;
+        const tok = resourceTokenFromImg(img);
+        if (!tok) return;
+        const t = document.createTextNode(` ${tok} `);
+        img.parentNode.replaceChild(t, img);
+        swaps.push([t, img]);
+      });
+      return document.body.innerText || "";
+    } finally {
+      swaps.forEach(([t, img]) => {
+        if (t.parentNode) t.parentNode.replaceChild(img, t);
+      });
+    }
+  }
 
   function extractResourceAmounts(lineText, containerEl = null) {
     const text = String(lineText || "");
-    let wood = 0, apples = 0;
+    let wood = 0;
+    let apples = 0;
+
     const pairRe = /(\d{1,3}(?:[\s\u00a0]\d{3})+|\d+)\s*(🍎|🪵|pommes?\b|nourriture\b|bois\b|mat[ée]riaux?\b)/gi;
-    let pm, foundPair = false;
+    let pm;
+    let foundPair = false;
     while ((pm = pairRe.exec(text)) !== null) {
       const n = parseLeadingFrNumber(pm[1]);
       if (n === null) continue;
@@ -1629,125 +3411,445 @@
       else wood = Math.max(wood, Math.floor(n));
     }
     if (foundPair) return { wood, apples };
-    for (const re of [/([\d\s\u00a0.,]+)\s*(?:🪵|bois\b|mat[ée]riaux?\b)/gi, /(?:🪵|bois\b|mat[ée]riaux?)\s*[:x×-]?\s*([\d\s\u00a0.,]+)/gi]) { let m; while ((m = re.exec(text)) !== null) { const n = parseLeadingFrNumber(m[1]); if (n !== null && n > wood) wood = Math.floor(n); } }
-    for (const re of [/([\d\s\u00a0.,]+)\s*(?:🍎|pommes?\b|nourriture\b)/gi, /(?:🍎|pommes?\b|nourriture)\s*[:x×-]?\s*([\d\s\u00a0.,]+)/gi]) { let m; while ((m = re.exec(text)) !== null) { const n = parseLeadingFrNumber(m[1]); if (n !== null && n > apples) apples = Math.floor(n); } }
-    if (wood === 0 && apples === 0 && containerEl) {
-      for (const img of Array.from(containerEl.querySelectorAll("img"))) {
-        const src = String(img.getAttribute("src") || img.alt || "").toLowerCase(), qty = parseLeadingFrNumber((img.nextSibling && img.nextSibling.textContent) || "") ?? parseLeadingFrNumber((img.previousSibling && img.previousSibling.textContent) || "");
-        if (qty !== null && qty > 0) { if (src.includes("bois") || src.includes("wood")) wood += Math.floor(qty); else if (src.includes("pomme") || src.includes("apple") || src.includes("food")) apples += Math.floor(qty); }
+
+    const woodPatterns = [
+      /([\d\s\u00a0.,]+)\s*(?:🪵|bois\b|mat[ée]riaux?\b)/gi,
+      /(?:🪵|bois\b|mat[ée]riaux?)\s*[:x×-]?\s*([\d\s\u00a0.,]+)/gi
+    ];
+    const applePatterns = [
+      /([\d\s\u00a0.,]+)\s*(?:🍎|pommes?\b|nourriture\b)/gi,
+      /(?:🍎|pommes?\b|nourriture)\s*[:x×-]?\s*([\d\s\u00a0.,]+)/gi
+    ];
+
+    for (const re of woodPatterns) {
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        const n = parseLeadingFrNumber(m[1]);
+        if (n !== null && n > wood) wood = Math.floor(n);
       }
     }
-    if (wood === 0 && apples === 0) {
-      const allNums = Array.from(text.matchAll(/\d{1,3}(?:[\s\u00a0]\d{3})+|\d+/g)).map((m) => parseLeadingFrNumber(m[0])).filter((n) => n !== null);
-      const nums = allNums.filter((n) => n > 0);
-      if (allNums.length >= 2) { apples = Math.floor(allNums[0]); wood = Math.floor(allNums[1]); }
-      else if (nums.length === 1) { const lower = text.toLowerCase(), idxApple = lower.search(/pomme|🍎/), idxWood = lower.search(/bois|🪵/); if (idxApple !== -1 && (idxWood === -1 || idxApple < idxWood)) apples = Math.floor(nums[0]); else wood = Math.floor(nums[0]); }
+
+    for (const re of applePatterns) {
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        const n = parseLeadingFrNumber(m[1]);
+        if (n !== null && n > apples) apples = Math.floor(n);
+      }
     }
+
+    if (wood === 0 && apples === 0 && containerEl) {
+      const imgs = Array.from(containerEl.querySelectorAll("img"));
+      for (const img of imgs) {
+        const src = String(img.getAttribute("src") || img.alt || "").toLowerCase();
+        const nextText = (img.nextSibling && img.nextSibling.textContent) || "";
+        const prevText = (img.previousSibling && img.previousSibling.textContent) || "";
+        const qty = parseLeadingFrNumber(nextText) ?? parseLeadingFrNumber(prevText);
+        if (qty !== null && qty > 0) {
+          if (src.includes("bois") || src.includes("wood")) {
+            wood += Math.floor(qty);
+          } else if (src.includes("pomme") || src.includes("apple") || src.includes("food")) {
+            apples += Math.floor(qty);
+          }
+        }
+      }
+    }
+
+    if (wood === 0 && apples === 0) {
+      const allNums = Array.from(text.matchAll(/\d{1,3}(?:[\s\u00a0]\d{3})+|\d+/g))
+        .map((m) => parseLeadingFrNumber(m[0]))
+        .filter((n) => n !== null);
+      const nums = allNums.filter((n) => n > 0);
+      if (allNums.length >= 2) {
+        apples = Math.floor(allNums[0]);
+        wood = Math.floor(allNums[1]);
+      } else if (nums.length === 1) {
+        const lower = text.toLowerCase();
+        const idxApple = lower.search(/pomme|🍎/);
+        const idxWood = lower.search(/bois|🪵/);
+        if (idxApple !== -1 && (idxWood === -1 || idxApple < idxWood)) {
+          apples = Math.floor(nums[0]);
+        } else {
+          wood = Math.floor(nums[0]);
+        }
+      }
+    }
+
     return { wood, apples };
   }
 
-  function queuePendingCommerceFill(payload) { if (!payload) return; try { localStorage.setItem(STORAGE_KEYS.pendingCommerceFill, JSON.stringify({ recipient: String(payload.recipient || ""), apples: clampNonNegativeInt(payload.apples), wood: clampNonNegativeInt(payload.wood), expiresAt: Date.now() + 3 * 60 * 1000 })); } catch (e) {} }
-  function queuePendingConvoyMatch(payload) { if (!payload || !payload.requestId) return; try { localStorage.setItem(STORAGE_KEYS.pendingConvoyMatch, JSON.stringify({ requestId: String(payload.requestId), recipient: String(payload.recipient || ""), wood: clampNonNegativeInt(payload.wood), apples: clampNonNegativeInt(payload.apples), createdAt: Date.now(), expiresAt: Date.now() + 10 * 60 * 1000 })); } catch (e) {} }
-  function consumePendingConvoyMatch(recipientNorm) { try { const raw = localStorage.getItem(STORAGE_KEYS.pendingConvoyMatch) || ""; if (!raw) return null; const item = JSON.parse(raw); if (!item || Number(item.expiresAt || 0) < Date.now() || (recipientNorm && normalizePseudo(item.recipient) !== recipientNorm)) { if (Number(item && item.expiresAt || 0) < Date.now()) localStorage.removeItem(STORAGE_KEYS.pendingConvoyMatch); return null; } localStorage.removeItem(STORAGE_KEYS.pendingConvoyMatch); return item; } catch (e) { return null; } }
+  function queuePendingCommerceFill(payload) {
+    if (!payload) return;
+    try {
+      localStorage.setItem(
+        STORAGE_KEYS.pendingCommerceFill,
+        JSON.stringify({
+          recipient: String(payload.recipient || ""),
+          apples: clampNonNegativeInt(payload.apples),
+          wood: clampNonNegativeInt(payload.wood),
+          expiresAt: Date.now() + 3 * 60 * 1000
+        })
+      );
+    } catch (e) {}
+  }
+
+  function queuePendingConvoyMatch(payload) {
+    if (!payload || !payload.requestId) return;
+    try {
+      localStorage.setItem(
+        STORAGE_KEYS.pendingConvoyMatch,
+        JSON.stringify({
+          requestId: String(payload.requestId),
+          recipient: String(payload.recipient || ""),
+          wood: clampNonNegativeInt(payload.wood),
+          apples: clampNonNegativeInt(payload.apples),
+          createdAt: Date.now(),
+          expiresAt: Date.now() + 10 * 60 * 1000
+        })
+      );
+    } catch (e) {}
+  }
+
+  function consumePendingConvoyMatch(recipientNorm) {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.pendingConvoyMatch) || "";
+      if (!raw) return null;
+      const item = JSON.parse(raw);
+      if (!item || Number(item.expiresAt || 0) < Date.now()) {
+        localStorage.removeItem(STORAGE_KEYS.pendingConvoyMatch);
+        return null;
+      }
+      if (recipientNorm && normalizePseudo(item.recipient) !== recipientNorm) {
+        return null;
+      }
+      localStorage.removeItem(STORAGE_KEYS.pendingConvoyMatch);
+      return item;
+    } catch (e) {
+      return null;
+    }
+  }
 
   function fillCommerceFormFields({ recipient, apples, wood }) {
     if (!IS_COMMERCE) return { filledCount: 0, totalVisibleFields: 0 };
-    const isVisibleField = (el) => { if (!el || (el.closest && (el.closest("#fmz-gb-root") || el.closest("#fmz-gb-left-dock")))) return false; const type = String(el.type || "").toLowerCase(); if (["hidden", "submit", "button", "checkbox", "radio", "reset", "file", "image"].includes(type)) return false; const rect = el.getBoundingClientRect(); return rect.width > 0 && rect.height > 0; };
-    const dispatchChange = (el) => { if (!el) return; el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true })); };
-    const writeField = (el, val) => { if (!el || val === undefined || val === null || val === "") return false; const strVal = String(val); if (el.tagName === "SELECT") { const target = strVal.trim().toLowerCase(), opt = Array.from(el.options).find((o) => String(o.value || "").trim().toLowerCase() === target || String(o.textContent || "").trim().toLowerCase().includes(target)); if (opt) { el.value = opt.value; dispatchChange(el); return true; } return false; } el.focus(); el.value = strVal; dispatchChange(el); return true; };
+
+    const isVisibleField = (el) => {
+      if (!el || (el.closest && (el.closest("#fmz-gb-root") || el.closest("#fmz-gb-left-dock")))) return false;
+      const type = String(el.type || "").toLowerCase();
+      if (["hidden", "submit", "button", "checkbox", "radio", "reset", "file", "image"].includes(type)) {
+        return false;
+      }
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+
+    const dispatchChange = (el) => {
+      if (!el) return;
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    };
+
+    const writeField = (el, val) => {
+      if (!el || val === undefined || val === null || val === "") return false;
+      const strVal = String(val);
+      if (el.tagName === "SELECT") {
+        const target = strVal.trim().toLowerCase();
+        const opt = Array.from(el.options).find(
+          (o) =>
+            String(o.value || "").trim().toLowerCase() === target ||
+            String(o.textContent || "").trim().toLowerCase().includes(target)
+        );
+        if (opt) {
+          el.value = opt.value;
+          dispatchChange(el);
+          return true;
+        }
+        return false;
+      }
+      el.focus();
+      el.value = strVal;
+      dispatchChange(el);
+      return true;
+    };
+
     const fields = Array.from(document.querySelectorAll("input, select")).filter(isVisibleField);
+    const recipientEl = fields[1] || null;
+    const applesEl = fields[2] || null;
+    const woodEl = fields[3] || null;
+
     let filledCount = 0;
-    if (recipient && writeField(fields[1] || null, recipient)) filledCount++;
-    if (Number(apples) > 0 && writeField(fields[2] || null, Math.floor(Number(apples)))) filledCount++;
-    if (Number(wood) > 0 && writeField(fields[3] || null, Math.floor(Number(wood)))) filledCount++;
-    return { filledCount, totalVisibleFields: fields.length };
+    if (recipient && writeField(recipientEl, recipient)) filledCount++;
+    if (Number(apples) > 0 && writeField(applesEl, Math.floor(Number(apples)))) filledCount++;
+    if (Number(wood) > 0 && writeField(woodEl, Math.floor(Number(wood)))) filledCount++;
+
+    return {
+      filledCount,
+      totalVisibleFields: fields.length
+    };
   }
 
   function consumePendingCommerceFillIfNeeded() {
     if (!IS_COMMERCE) return;
     let raw = "";
-    try { raw = localStorage.getItem(STORAGE_KEYS.pendingCommerceFill) || ""; } catch (e) {}
+    try {
+      raw = localStorage.getItem(STORAGE_KEYS.pendingCommerceFill) || "";
+    } catch (e) {}
     if (!raw) return;
+
     let data = null;
-    try { data = JSON.parse(raw); } catch (e) {}
-    try { localStorage.removeItem(STORAGE_KEYS.pendingCommerceFill); } catch (e) {}
+    try {
+      data = JSON.parse(raw);
+    } catch (e) {}
+
+    try {
+      localStorage.removeItem(STORAGE_KEYS.pendingCommerceFill);
+    } catch (e) {}
+
     if (!data || Number(data.expiresAt || 0) < Date.now()) return;
-    const tryFill = () => { const res = fillCommerceFormFields(data); if (res && res.filledCount > 0) { lastCommerceMessage = `✓ Champs pré-remplis pour ${data.recipient || "destinataire"} (🪵 ${formatNumber(data.wood)} · 🍎 ${formatNumber(data.apples)}).`; showImportedToast(`Formulaire pré-rempli (${data.recipient || "destinataire"})`); renderGlobalBubble(); } };
-    tryFill(); setTimeout(tryFill, 250);
+
+    const tryFill = () => {
+      const res = fillCommerceFormFields(data);
+      if (res && res.filledCount > 0) {
+        lastCommerceMessage = `✓ Champs pré-remplis pour ${data.recipient || "destinataire"} (🪵 ${formatNumber(data.wood)} · 🍎 ${formatNumber(data.apples)}).`;
+        showImportedToast(`Formulaire pré-rempli (${data.recipient || "destinataire"})`);
+        renderGlobalBubble();
+      }
+    };
+
+    tryFill();
+    setTimeout(tryFill, 250);
   }
 
   function extractOngoingConvoysFromCommercePage() {
     if (!IS_COMMERCE || !document.body) return [];
-    const now = Date.now(), senderName = getDevUser(), existingArrivals = readCleanTimedArray(STORAGE_KEYS.movements, now).filter((m) => m && m.type === "convoy").map((m) => m.arrivalAt);
-    const lines = readBodyTextWithResourceIcons().split(/\r?\n/).map((l) => l.trim()).filter(Boolean), parsed = [], seenKeys = new Set();
+    const now = Date.now();
+    const senderName = getDevUser();
+    const existingArrivals = readCleanTimedArray(STORAGE_KEYS.movements, now)
+      .filter((m) => m && m.type === "convoy")
+      .map((m) => m.arrivalAt);
+
+    const fullText = readBodyTextWithResourceIcons();
+    const lines = fullText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const parsed = [];
+    const seenKeys = new Set();
+
     for (let i = 0; i < lines.length; i++) {
       let line = lines[i].replace(/^-+\s*/, "");
       if (!/(?:vous\s+allez\s+livrer|vous\s+allez\s+recevoir|convoi\s+vers|livraison\s+(?:vers|à|a))/i.test(line)) continue;
-      if (!/\bdans\s+/i.test(line) && i + 1 < lines.length && /\bdans\s+/i.test(lines[i + 1])) line = `${line} ${lines[i + 1].trim()}`;
+
+      if (!/\bdans\s+/i.test(line) && i + 1 < lines.length && /\bdans\s+/i.test(lines[i + 1])) {
+        line = `${line} ${lines[i + 1].trim()}`;
+      }
+
       const remSec = parseRemainingSeconds(line);
       if (remSec === null || remSec <= 0) continue;
-      const isIncoming = /vous\s+allez\s+recevoir/i.test(line), m = line.match(/(?:vous\s+allez\s+(?:livrer|recevoir)|livraison)\s+(.+?)\s+(?:à|a|vers|de|par)\s+([^\s]+(?:\s+[^\s]+)*?)\s+dans\s+/i);
+
+      const isIncoming = /vous\s+allez\s+recevoir/i.test(line);
+      const m = line.match(
+        /(?:vous\s+allez\s+(?:livrer|recevoir)|livraison)\s+(.+?)\s+(?:à|a|vers|de|par)\s+([^\s]+(?:\s+[^\s]+)*?)\s+dans\s+/i
+      );
       if (!m) continue;
-      const peerRaw = playerDisplayName(m[2].trim()), peerNorm = normalizePseudo(peerRaw);
+
+      const resPart = m[1];
+      const peerRaw = playerDisplayName(m[2].trim());
+      const peerNorm = normalizePseudo(peerRaw);
       if (!peerNorm) continue;
-      const fromName = isIncoming ? peerRaw : senderName, toName = isIncoming ? senderName : peerRaw;
-      const { wood, apples } = extractResourceAmounts(m[1]);
+
+      const fromName = isIncoming ? peerRaw : senderName;
+      const toName = isIncoming ? senderName : peerRaw;
+      const fromNorm = normalizePseudo(fromName);
+      const toNorm = normalizePseudo(toName);
+
+      const { wood, apples } = extractResourceAmounts(resPart);
       if (apples <= 0 && wood <= 0) continue;
-      const arrivalAt = computeArrivalTimestamp(remSec, now, existingArrivals), minuteBucket = Math.round(arrivalAt / 60000);
-      const dedupeKey = `${normalizePseudo(fromName)}|${normalizePseudo(toName)}|${wood}|${apples}|${minuteBucket}`;
+
+      const arrivalAt = computeArrivalTimestamp(remSec, now, existingArrivals);
+      const minuteBucket = Math.round(arrivalAt / 60000);
+      const dedupeKey = `${fromNorm}|${toNorm}|${wood}|${apples}|${minuteBucket}`;
       if (seenKeys.has(dedupeKey)) continue;
       seenKeys.add(dedupeKey);
-      parsed.push({ id: `cv_${normalizePseudo(fromName)}_${normalizePseudo(toName)}_${apples}_${wood}_${minuteBucket}`, type: "convoy", from: findPlayerByPseudo(fromName) || { name: fromName, x: 0, y: 0, va: 0 }, to: findPlayerByPseudo(toName) || { name: toName, x: 0, y: 0, va: 0 }, duration: remSec, startAt: now, arrivalAt, wood, apples, createdBy: fromName });
+
+      const id = `cv_${fromNorm}_${toNorm}_${apples}_${wood}_${minuteBucket}`;
+
+      parsed.push({
+        id,
+        type: "convoy",
+        from: findPlayerByPseudo(fromName) || { name: fromName, x: 0, y: 0, va: 0 },
+        to: findPlayerByPseudo(toName) || { name: toName, x: 0, y: 0, va: 0 },
+        duration: remSec,
+        startAt: now,
+        arrivalAt,
+        wood,
+        apples,
+        createdBy: fromName
+      });
     }
+
     return parsed;
   }
 
   function reconcileCommerceConvoys() {
     if (!IS_COMMERCE) return;
-    const now = Date.now(), senderName = getDevUser(), detected = extractOngoingConvoysFromCommercePage();
-    if (!detected.length) { lastCommerceSnapshotKey = ""; return; }
-    const dedupedMovements = readCleanTimedArray(STORAGE_KEYS.movements, now).slice(), newlyDetected = [];
+    const now = Date.now();
+    const senderName = getDevUser();
+    const detected = extractOngoingConvoysFromCommercePage();
+    if (!detected.length) {
+      lastCommerceSnapshotKey = "";
+      return;
+    }
+
+    const movements = readCleanTimedArray(STORAGE_KEYS.movements, now);
+    const dedupedMovements = movements.slice();
+    const newlyDetected = [];
+
     for (const cv of detected) {
       const idx = dedupedMovements.findIndex((m) => isSameConvoy(m, cv));
-      if (idx >= 0) { const prevSame = dedupedMovements[idx]; cv.id = prevSame.id; cv.arrivalAt = prevSame.arrivalAt; cv.requestId = prevSame.requestId || ""; dedupedMovements[idx] = { ...prevSame, ...cv }; }
-      else { dedupedMovements.push(cv); newlyDetected.push(cv); }
+      if (idx >= 0) {
+        const prevSame = dedupedMovements[idx];
+        cv.id = prevSame.id;
+        cv.arrivalAt = prevSame.arrivalAt;
+        cv.requestId = prevSame.requestId || "";
+        dedupedMovements[idx] = { ...prevSame, ...cv };
+      } else {
+        dedupedMovements.push(cv);
+        newlyDetected.push(cv);
+      }
     }
+
     writeJsonArray(STORAGE_KEYS.movements, dedupedMovements);
+
     let requestsChanged = false;
     for (const cv of newlyDetected) {
-      const fromName = (cv.from && cv.from.name) || cv.createdBy || senderName, destName = (cv.to && cv.to.name) || "", pendingMatch = consumePendingConvoyMatch(normalizePseudo(destName));
-      let matchingReq = (pendingMatch && pendingMatch.requestId) ? convoyRequests.find((r) => r && r.id === pendingMatch.requestId && r.status !== "done" && !isOwnRequest(r, fromName)) : null;
+      const fromName = (cv.from && cv.from.name) || cv.createdBy || senderName;
+      const fromNorm = normalizePseudo(fromName);
+      const destName = (cv.to && cv.to.name) || "";
+      const destNorm = normalizePseudo(destName);
+      const pendingMatch = consumePendingConvoyMatch(destNorm);
+
+      let matchingReq = null;
+      if (pendingMatch && pendingMatch.requestId) {
+        matchingReq = convoyRequests.find(
+          (r) => r && r.id === pendingMatch.requestId && r.status !== "done" && !isOwnRequest(r, fromName)
+        );
+      }
+
       if (!matchingReq) {
-        matchingReq = convoyRequests.filter((r) => r && r.status !== "done" && normalizePseudo(r.player) === normalizePseudo(destName) && !isOwnRequest(r, fromName)).sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0)).find((r) => { const rem = reqRemaining(r); return (cv.wood > 0 || cv.apples > 0) && (cv.wood > 0 ? rem.wood > 0 : true) && (cv.apples > 0 ? rem.apples > 0 : true); });
+        matchingReq = convoyRequests
+          .filter((r) => r && r.status !== "done" && normalizePseudo(r.player) === destNorm && !isOwnRequest(r, fromName))
+          .sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0))
+          .find((r) => {
+            const rem = reqRemaining(r);
+            const hasResource = cv.wood > 0 || cv.apples > 0;
+            const okWood = cv.wood > 0 ? rem.wood > 0 : true;
+            const okApples = cv.apples > 0 ? rem.apples > 0 : true;
+            return hasResource && okWood && okApples;
+          });
       }
+
       if (matchingReq) {
-        const remBefore = reqRemaining(matchingReq), appliedWood = cv.wood > 0 ? Math.min(remBefore.wood, cv.wood) : 0, appliedApples = cv.apples > 0 ? Math.min(remBefore.apples, cv.apples) : 0;
+        const remBefore = reqRemaining(matchingReq);
+        const appliedWood = cv.wood > 0 ? Math.min(remBefore.wood, cv.wood) : 0;
+        const appliedApples = cv.apples > 0 ? Math.min(remBefore.apples, cv.apples) : 0;
+
         cv.requestId = matchingReq.id;
-        const delivery = { by: fromName, loggedBy: senderName, wood: appliedWood > 0 ? appliedWood : cv.wood, apples: appliedApples > 0 ? appliedApples : cv.apples, at: now, arrivalAt: cv.arrivalAt, movementId: cv.id };
-        if (!matchingReq.deliveries.some((d) => d && (String(d.movementId || "") === String(delivery.movementId || "") || (normalizePseudo(d.by) === normalizePseudo(delivery.by) && Number(d.wood || 0) === Number(delivery.wood || 0) && Number(d.apples || 0) === Number(delivery.apples || 0) && Math.abs(Number(d.arrivalAt || 0) - Number(delivery.arrivalAt || 0)) <= 180000)))) {
-          matchingReq.deliveries.push(delivery);
-          const leftAfter = reqRemaining(matchingReq);
-          if (leftAfter.wood <= 0 && leftAfter.apples <= 0) { matchingReq.status = "done"; matchingReq.doneAt = now; }
-          delete convoyDrafts[matchingReq.id]; requestsChanged = true;
-          syncWithWorker({ kind: "requests", action: "deliver", id: matchingReq.id, status: matchingReq.status, delivery }, false);
+        const delivery = {
+          by: fromName,
+          loggedBy: senderName,
+          wood: appliedWood > 0 ? appliedWood : cv.wood,
+          apples: appliedApples > 0 ? appliedApples : cv.apples,
+          at: now,
+          arrivalAt: cv.arrivalAt,
+          movementId: cv.id
+        };
+        const dupDelivery = matchingReq.deliveries.some(
+          (d) =>
+            d &&
+            (String(d.movementId || "") === String(delivery.movementId || "") ||
+              (normalizePseudo(d.by) === normalizePseudo(delivery.by) &&
+                Number(d.wood || 0) === Number(delivery.wood || 0) &&
+                Number(d.apples || 0) === Number(delivery.apples || 0) &&
+                Math.abs(Number(d.arrivalAt || 0) - Number(delivery.arrivalAt || 0)) <= 180000))
+        );
+        if (dupDelivery) continue;
+        matchingReq.deliveries.push(delivery);
+
+        const leftAfter = reqRemaining(matchingReq);
+        if (leftAfter.wood <= 0 && leftAfter.apples <= 0) {
+          matchingReq.status = "done";
+          matchingReq.doneAt = now;
         }
+        delete convoyDrafts[matchingReq.id];
+        requestsChanged = true;
+        syncWithWorker(
+          {
+            kind: "requests",
+            action: "deliver",
+            id: matchingReq.id,
+            status: matchingReq.status,
+            delivery
+          },
+          false
+        );
       }
-      if (!convoyLog.some((item) => normalizePseudo(item.from) === normalizePseudo(fromName) && normalizePseudo(item.to) === normalizePseudo(destName) && Number(item.wood || 0) === Number(cv.wood || 0) && Number(item.apples || 0) === Number(cv.apples || 0) && Math.abs(Number(item.arrivalAt || 0) - Number(cv.arrivalAt || 0)) <= 180000)) {
-        convoyLog.push({ from: fromName, to: destName || "Destinataire", wood: cv.wood, apples: cv.apples, requestId: cv.requestId || "", arrivalAt: cv.arrivalAt });
+
+      const alreadyLogged = convoyLog.some(
+        (item) =>
+          normalizePseudo(item.from) === fromNorm &&
+          normalizePseudo(item.to) === destNorm &&
+          Number(item.wood || 0) === Number(cv.wood || 0) &&
+          Number(item.apples || 0) === Number(cv.apples || 0) &&
+          Math.abs(Number(item.arrivalAt || 0) - Number(cv.arrivalAt || 0)) <= 180000
+      );
+      if (!alreadyLogged) {
+        convoyLog.push({
+          from: fromName,
+          to: destName || "Destinataire",
+          wood: cv.wood,
+          apples: cv.apples,
+          requestId: cv.requestId || "",
+          arrivalAt: cv.arrivalAt
+        });
       }
       syncWithWorker({ kind: "movements", action: "create", movement: cv }, `convoy_${cv.id}`);
     }
-    if (newlyDetected.length > 0) { saveConvoyLog(); if (requestsChanged) saveConvoyRequestsLocal(); lastCommerceMessage = `✓ ${newlyDetected.length} convoi(s) importé(s) depuis la page Commerce.`; }
+
+    if (newlyDetected.length > 0) {
+      saveConvoyLog();
+      if (requestsChanged) {
+        saveConvoyRequestsLocal();
+      }
+      lastCommerceMessage = `✓ ${newlyDetected.length} convoi(s) importé(s) depuis la page Commerce.`;
+    }
+
     const snapshotKey = detected.map((c) => convoyDedupeKey(c)).sort().join("||");
-    if (newlyDetected.length > 0 || snapshotKey !== lastCommerceSnapshotKey) lastCommerceSnapshotKey = snapshotKey;
+    if (newlyDetected.length > 0 || snapshotKey !== lastCommerceSnapshotKey) {
+      lastCommerceSnapshotKey = snapshotKey;
+    }
   }
 
   function createConvoyRequest({ wood, apples, note }) {
-    const cleanWood = clampNonNegativeInt(wood), cleanApples = clampNonNegativeInt(apples), cleanNote = String(note || "").trim();
-    if (cleanWood <= 0 && cleanApples <= 0) return { ok: false, message: "⚠️ Indique du bois et/ou des pommes." };
-    if (!cleanNote) return { ok: false, message: "⚠️ Le motif est obligatoire." };
-    const devUser = getDevUser(), newReq = { id: Date.now() + "_" + Math.floor(Math.random() * 1e6), player: devUser, wood: cleanWood, apples: cleanApples, note: cleanNote, status: "open", deliveries: [], createdAt: Date.now(), createdBy: devUser, _pending: true };
-    convoyRequests.push(newReq); saveConvoyRequestsLocal();
+    const cleanWood = clampNonNegativeInt(wood);
+    const cleanApples = clampNonNegativeInt(apples);
+    const cleanNote = String(note || "").trim();
+    if (cleanWood <= 0 && cleanApples <= 0) {
+      return { ok: false, message: "⚠️ Indique du bois et/ou des pommes." };
+    }
+    if (!cleanNote) {
+      return { ok: false, message: "⚠️ Le motif est obligatoire." };
+    }
+    const devUser = getDevUser();
+    const newReq = {
+      id: Date.now() + "_" + Math.floor(Math.random() * 1e6),
+      player: devUser,
+      wood: cleanWood,
+      apples: cleanApples,
+      note: cleanNote,
+      status: "open",
+      deliveries: [],
+      createdAt: Date.now(),
+      createdBy: devUser,
+      _pending: true
+    };
+    convoyRequests.push(newReq);
+    saveConvoyRequestsLocal();
     syncWithWorker({ kind: "requests", action: "create", request: newReq }, false);
     showImportedToast("Demande de convoi envoyée");
     return { ok: true, message: "✓ Demande de convoi enregistrée." };
@@ -1756,23 +3858,68 @@
   function prepareConvoyDelivery({ requestId, rawWood, rawApples, redirectToCommerce = false }) {
     const r = convoyRequests.find((item) => item.id === requestId);
     if (!r) return { ok: false, message: "⚠️ Demande introuvable." };
+
     const devUser = getDevUser();
-    if (isOwnRequest(r, devUser)) return { ok: false, message: "🔒 Vous ne pouvez pas livrer votre propre demande." };
-    const rem = reqRemaining(r), wVal = clampNonNegativeInt(rawWood), aVal = clampNonNegativeInt(rawApples);
-    if (wVal > rem.wood || aVal > rem.apples) return { ok: false, message: `⚠️ Max restant : 🪵 ${formatNumber(rem.wood)} · 🍎 ${formatNumber(rem.apples)}.` };
-    const wood = Math.min(rem.wood, wVal), apples = Math.min(rem.apples, aVal);
-    if (wood <= 0 && apples <= 0) return { ok: false, message: "⚠️ Indique une quantité supérieure à 0." };
-    queuePendingConvoyMatch({ requestId: r.id, recipient: r.player, wood, apples });
-    if (IS_COMMERCE) { fillCommerceFormFields({ recipient: r.player, apples, wood }); showImportedToast(`Champs remplis pour ${r.player}`); return { ok: true, message: `✓ Champs pré-remplis pour ${r.player}. Valide l'envoi sur Fourmizzz pour clôturer la demande.` }; }
-    if (redirectToCommerce) { queuePendingCommerceFill({ recipient: r.player, apples, wood }); window.location.href = "/commerce.php"; return { ok: true, redirected: true, message: "🚚 Redirection vers Commerce…" }; }
-    return { ok: true, message: `✓ Convoi préparé vers ${r.player}.` };
+    if (isOwnRequest(r, devUser)) {
+      return { ok: false, message: "🔒 Vous ne pouvez pas livrer votre propre demande." };
+    }
+
+    const rem = reqRemaining(r);
+    const wVal = clampNonNegativeInt(rawWood);
+    const aVal = clampNonNegativeInt(rawApples);
+
+    if (wVal > rem.wood || aVal > rem.apples) {
+      return {
+        ok: false,
+        message: `⚠️ Max restant : 🪵 ${formatNumber(rem.wood)} · 🍎 ${formatNumber(rem.apples)}.`
+      };
+    }
+
+    const wood = Math.min(rem.wood, wVal);
+    const apples = Math.min(rem.apples, aVal);
+
+    if (wood <= 0 && apples <= 0) {
+      return { ok: false, message: "⚠️ Indique une quantité supérieure à 0." };
+    }
+
+    const destName = r.player;
+    queuePendingConvoyMatch({ requestId: r.id, recipient: destName, wood, apples });
+
+    if (IS_COMMERCE) {
+      fillCommerceFormFields({ recipient: destName, apples, wood });
+      showImportedToast(`Champs remplis pour ${destName}`);
+      return {
+        ok: true,
+        message: `✓ Champs pré-remplis pour ${destName}. Valide l'envoi sur Fourmizzz pour clôturer la demande.`
+      };
+    }
+
+    if (redirectToCommerce) {
+      queuePendingCommerceFill({ recipient: destName, apples, wood });
+      window.location.href = "/commerce.php";
+      return { ok: true, redirected: true, message: "🚚 Redirection vers Commerce…" };
+    }
+
+    return {
+      ok: true,
+      message: `✓ Convoi préparé vers ${destName}.`
+    };
   }
 
   function formatTdcChangeBadge(label, beforeVal, afterVal, deltaVal) {
-    if (beforeVal == null || beforeVal <= 0) return `<span class="fmz-gb-tdc-delta fmz-gb-tdc-flat">${esc(label)} : ?</span>`;
-    const cleanAfter = afterVal != null ? afterVal : beforeVal, rawDelta = deltaVal !== undefined && deltaVal !== null ? deltaVal : (cleanAfter - beforeVal);
-    if (rawDelta === 0 || beforeVal === cleanAfter) return `<span class="fmz-gb-tdc-delta fmz-gb-tdc-flat">${esc(label)} : ${formatNumber(beforeVal)} (0)</span>`;
-    return `<span class="fmz-gb-tdc-delta ${rawDelta > 0 ? "fmz-gb-tdc-up" : "fmz-gb-tdc-down"}">${esc(label)} : ${formatNumber(beforeVal)} → ${formatNumber(cleanAfter)} (${rawDelta > 0 ? "+" : "-"}${formatNumber(Math.abs(rawDelta))})</span>`;
+    if (beforeVal == null || beforeVal <= 0) {
+      return `<span class="fmz-gb-tdc-delta fmz-gb-tdc-flat">${esc(label)} : ?</span>`;
+    }
+    const cleanAfter = afterVal != null ? afterVal : beforeVal;
+    const rawDelta = deltaVal !== undefined && deltaVal !== null ? deltaVal : (cleanAfter - beforeVal);
+    if (rawDelta === 0 || beforeVal === cleanAfter) {
+      return `<span class="fmz-gb-tdc-delta fmz-gb-tdc-flat">${esc(label)} : ${formatNumber(beforeVal)} (0)</span>`;
+    }
+    const isGain = rawDelta > 0;
+    const cls = isGain ? "fmz-gb-tdc-up" : "fmz-gb-tdc-down";
+    const sign = isGain ? "+" : "-";
+    const diffAbs = Math.abs(rawDelta);
+    return `<span class="fmz-gb-tdc-delta ${cls}">${esc(label)} : ${formatNumber(beforeVal)} → ${formatNumber(cleanAfter)} (${sign}${formatNumber(diffAbs)})</span>`;
   }
 
   function injectGlobalBubbleStyles() {
@@ -1781,85 +3928,346 @@
     const style = document.createElement("style");
     style.id = "fmz-global-bubble-style";
     style.textContent = `
-      @keyframes fmzUpdateBlink { 0%, 100% { background:rgba(153,27,27,.95); border-color:#f87171; color:#ffffff; } 50% { background:rgba(220,38,38,.98); border-color:#fecaca; color:#ffffff; } }
-      @keyframes fmzHudEnter { from { opacity:0; } to { opacity:1; } }
-      @keyframes fmzSyncBreathe { 0%, 100% { opacity:1; } 50% { opacity:.45; } }
-      @keyframes fmzToastIn { 0% { opacity:0; } 100% { opacity:1; } }
-      @keyframes fmzBurstFloat { 0% { opacity:0; transform:translate3d(0, 6px, 0); } 18% { opacity:1; transform:translate3d(calc(var(--dx) * .25), -10px, 0); } 100% { opacity:0; transform:translate3d(var(--dx), var(--dy), 0); } }
-      @keyframes fmzBurstBanner { 0% { opacity:0; transform:translate3d(0, 6px, 0); } 18% { opacity:1; transform:translate3d(0, 0, 0); } 82% { opacity:1; transform:translate3d(0, -6px, 0); } 100% { opacity:0; transform:translate3d(0, -12px, 0); } }
-      #fmz-celebration-layer{ position:fixed;inset:0;pointer-events:none;z-index:10030;overflow:hidden; }
-      .fmz-burst-particle{ position:fixed;font-size:16px;line-height:1;will-change:transform,opacity;animation:fmzBurstFloat 1.35s ease-out forwards; }
-      .fmz-burst-label{ position:fixed;padding:5px 11px;border-radius:999px;font-size:11px;font-weight:800;white-space:nowrap;will-change:transform,opacity;box-shadow:0 6px 16px rgba(0,0,0,.55);animation:fmzBurstBanner 1.8s ease forwards; }
-      .fmz-burst-label.hunt{ background:rgba(120,53,15,.94);border:1px solid rgba(251,191,36,.75);color:#fef3c7; }
-      .fmz-burst-label.convoy{ background:rgba(6,78,59,.94);border:1px solid rgba(52,211,153,.75);color:#d1fae5; }
-      #fmz-armee-badge-wrap{ position:fixed;right:12px;bottom:58px;z-index:10001;display:flex;align-items:center;gap:8px;font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;pointer-events:none; }
-      #fmz-armee-bubble{ display:inline-flex;align-items:center;gap:6px;background:rgba(6,78,59,.94);border:1px solid rgba(52,211,153,.7);color:#ecfdf5;padding:6px 12px;border-radius:999px;font-size:12px;font-weight:700;box-shadow:0 6px 16px rgba(0,0,0,.5);opacity:0;transition:opacity .2s ease;white-space:nowrap; }
-      #fmz-armee-bubble.show{ opacity:1;animation:fmzToastIn .2s ease; }
-      .fmz-toast-check{ display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;border-radius:999px;background:rgba(52,211,153,.24);color:#6ee7b7;font-size:11px;font-weight:900; }
-      #fmz-gb-left-dock{ position:fixed;left:12px;bottom:14px;z-index:10000;display:flex;flex-direction:column;align-items:flex-start;gap:6px;font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;font-size:12px;color:#e2e8f0;font-variant-numeric:tabular-nums; }
-      #fmz-gb-root{ position:fixed;right:12px;bottom:14px;z-index:10000;display:flex;flex-direction:column;align-items:flex-end;gap:8px;font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;font-size:12px;color:#e2e8f0;font-variant-numeric:tabular-nums; }
-      #fmz-gb-root, #fmz-gb-left-dock{ -webkit-text-size-adjust:100% !important;text-size-adjust:100% !important; }
-      @media (max-width:430px){ #fmz-gb-left-dock{left:8px} #fmz-gb-root{right:8px} .fmz-gb-dock{gap:4px;flex-wrap:nowrap} .fmz-gb-fab{padding:6px 8px;font-size:11px;gap:4px} .fmz-gb-pill{padding:1px 6px;font-size:10px} }
+      @keyframes fmzUpdateBlink {
+        0%, 100% {
+          background:rgba(153,27,27,.95);
+          border-color:#f87171;
+          color:#ffffff;
+        }
+        50% {
+          background:rgba(220,38,38,.98);
+          border-color:#fecaca;
+          color:#ffffff;
+        }
+      }
+      @keyframes fmzHudEnter {
+        from { opacity:0; }
+        to { opacity:1; }
+      }
+      @keyframes fmzSyncBreathe {
+        0%, 100% { opacity:1; }
+        50% { opacity:.45; }
+      }
+      @keyframes fmzToastIn {
+        0% { opacity:0; }
+        100% { opacity:1; }
+      }
+      @keyframes fmzBurstFloat {
+        0% { opacity:0; transform:translate3d(0, 6px, 0); }
+        18% { opacity:1; transform:translate3d(calc(var(--dx) * .25), -10px, 0); }
+        100% { opacity:0; transform:translate3d(var(--dx), var(--dy), 0); }
+      }
+      @keyframes fmzBurstBanner {
+        0% { opacity:0; transform:translate3d(0, 6px, 0); }
+        18% { opacity:1; transform:translate3d(0, 0, 0); }
+        82% { opacity:1; transform:translate3d(0, -6px, 0); }
+        100% { opacity:0; transform:translate3d(0, -12px, 0); }
+      }
+      #fmz-celebration-layer{
+        position:fixed;inset:0;pointer-events:none;z-index:10030;overflow:hidden;
+      }
+      .fmz-burst-particle{
+        position:fixed;font-size:16px;line-height:1;
+        will-change:transform,opacity;
+        animation:fmzBurstFloat 1.35s ease-out forwards;
+      }
+      .fmz-burst-label{
+        position:fixed;padding:5px 11px;border-radius:999px;font-size:11px;font-weight:800;
+        white-space:nowrap;will-change:transform,opacity;
+        box-shadow:0 6px 16px rgba(0,0,0,.55);
+        animation:fmzBurstBanner 1.8s ease forwards;
+      }
+      .fmz-burst-label.hunt{
+        background:rgba(120,53,15,.94);border:1px solid rgba(251,191,36,.75);color:#fef3c7;
+      }
+      .fmz-burst-label.convoy{
+        background:rgba(6,78,59,.94);border:1px solid rgba(52,211,153,.75);color:#d1fae5;
+      }
+      #fmz-armee-badge-wrap{
+        position:fixed;right:12px;bottom:58px;z-index:10001;
+        display:flex;align-items:center;gap:8px;
+        font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;pointer-events:none;
+      }
+      #fmz-armee-bubble{
+        display:inline-flex;align-items:center;gap:6px;
+        background:rgba(6,78,59,.94);border:1px solid rgba(52,211,153,.7);color:#ecfdf5;
+        padding:6px 12px;border-radius:999px;font-size:12px;font-weight:700;
+        box-shadow:0 6px 16px rgba(0,0,0,.5);
+        opacity:0;
+        transition:opacity .2s ease;
+        white-space:nowrap;
+      }
+      #fmz-armee-bubble.show{
+        opacity:1;
+        animation:fmzToastIn .2s ease;
+      }
+      .fmz-toast-check{
+        display:inline-flex;align-items:center;justify-content:center;
+        width:16px;height:16px;border-radius:999px;
+        background:rgba(52,211,153,.24);color:#6ee7b7;font-size:11px;font-weight:900;
+      }
+      #fmz-gb-left-dock{
+        position:fixed;left:12px;bottom:14px;z-index:10000;
+        display:flex;flex-direction:column;align-items:flex-start;gap:6px;
+        font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;
+        font-size:12px;color:#e2e8f0;font-variant-numeric:tabular-nums;
+      }
+      #fmz-gb-root{
+        position:fixed;right:12px;bottom:14px;z-index:10000;
+        display:flex;flex-direction:column;align-items:flex-end;gap:8px;
+        font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;
+        font-size:12px;color:#e2e8f0;font-variant-numeric:tabular-nums;
+      }
+      #fmz-gb-root.has-armee-badge #fmz-gb-card{margin-bottom:44px}
+      #fmz-gb-root, #fmz-gb-left-dock{
+        -webkit-text-size-adjust:100% !important;text-size-adjust:100% !important;
+      }
+      #fmz-gb-root #fmz-gb-card *, #fmz-gb-left-dock #fmz-gb-card *{
+        -webkit-text-size-adjust:100% !important;text-size-adjust:100% !important;
+      }
+      @media (max-width:430px){
+        #fmz-gb-left-dock{left:8px}
+        #fmz-gb-root{right:8px}
+        .fmz-gb-dock{gap:4px;flex-wrap:nowrap}
+        .fmz-gb-fab{padding:6px 8px;font-size:11px;gap:4px}
+        .fmz-gb-pill{padding:1px 6px;font-size:10px}
+      }
       #fmz-gb-root *, #fmz-gb-left-dock *{box-sizing:border-box}
       .fmz-gb-dock{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end}
-      .fmz-gb-fab{ display:inline-flex;align-items:center;gap:6px;text-decoration:none;background:rgba(15,23,42,.95);color:#e2e8f0;border:1px solid rgba(56,189,248,.35);box-shadow:0 4px 12px rgba(0,0,0,.45);border-radius:999px;padding:7px 11px;cursor:pointer;font-weight:700;font-size:12px;user-select:none;transition:background-color .14s ease,border-color .14s ease,color .14s ease; }
-      .fmz-gb-fab:hover{ background:rgba(30,41,59,.98);border-color:rgba(34,211,238,.7);color:#ffffff; }
-      .fmz-gb-fab.alert{ background:rgba(127,29,29,.95);border-color:rgba(248,113,113,.75);color:#fff; }
-      .fmz-gb-fab.convoy.active, .fmz-gb-fab.alliance.active, .fmz-gb-fab.stats.active, .fmz-gb-fab.players.active{ background:rgba(14,116,144,.85);border-color:#22d3ee;color:#ecfeff; }
-      .fmz-gb-fab.update{ background:rgba(6,95,70,.92);border-color:rgba(52,211,153,.55);color:#d1fae5; }
-      .fmz-gb-fab.update.needs-update{ animation:fmzUpdateBlink 1.2s infinite ease-in-out; }
-      .fmz-gb-pill{ display:inline-block;background:rgba(2,6,23,.85);border:1px solid rgba(56,189,248,.35);border-radius:999px;padding:1px 7px;font-size:11px;color:#67e8f9;font-weight:700; }
-      .fmz-gb-fab.alert .fmz-gb-pill{ background:rgba(69,10,10,.9);border-color:rgba(252,165,165,.6);color:#fecaca; }
-      #fmz-gb-card, .fmz-gb-card{ width:min(372px, calc(100vw - 24px));max-height:calc(100vh - 125px);overflow-y:auto;background:rgba(13,20,36,.97) !important;color:#e2e8f0 !important;opacity:1 !important;border:1px solid rgba(56,189,248,.35);border-radius:14px;padding:11px;box-shadow:0 12px 28px rgba(0,0,0,.68); }
-      #fmz-gb-card.fmz-hud-enter{ animation:fmzHudEnter .16s ease-out; }
-      #fmz-gb-card.fmz-player-page{ position:fixed;top:64px;left:12px;right:12px;bottom:auto;width:auto;max-height:calc(100vh - 126px);overflow-y:auto;margin:0 !important;z-index:10020;border-radius:16px;padding:14px; }
-      .fmz-gb-head{ display:flex;justify-content:space-between;align-items:center;gap:6px;padding-bottom:8px;margin-bottom:8px;border-bottom:1px solid rgba(56,189,248,.22); }
+      .fmz-gb-fab{
+        display:inline-flex;align-items:center;gap:6px;text-decoration:none;
+        background:rgba(15,23,42,.95);
+        color:#e2e8f0;border:1px solid rgba(56,189,248,.35);
+        box-shadow:0 4px 12px rgba(0,0,0,.45);
+        border-radius:999px;padding:7px 11px;cursor:pointer;
+        font-weight:700;font-size:12px;user-select:none;
+        transition:background-color .14s ease,border-color .14s ease,color .14s ease;
+      }
+      .fmz-gb-fab:hover{
+        background:rgba(30,41,59,.98);
+        border-color:rgba(34,211,238,.7);
+        color:#ffffff;
+      }
+      .fmz-gb-fab.alert{
+        background:rgba(127,29,29,.95);
+        border-color:rgba(248,113,113,.75);color:#fff;
+      }
+      .fmz-gb-fab.convoy.active, .fmz-gb-fab.alliance.active, .fmz-gb-fab.stats.active, .fmz-gb-fab.players.active{
+        background:rgba(14,116,144,.85);
+        border-color:#22d3ee;color:#ecfeff;
+      }
+      .fmz-gb-fab.update{
+        background:rgba(6,95,70,.92);
+        border-color:rgba(52,211,153,.55);color:#d1fae5;
+      }
+      .fmz-gb-fab.update:hover{border-color:#34d399;color:#fff}
+      .fmz-gb-fab.update.needs-update{
+        animation:fmzUpdateBlink 1.2s infinite ease-in-out;
+      }
+      .fmz-gb-pill{
+        display:inline-block;
+        background:rgba(2,6,23,.85);border:1px solid rgba(56,189,248,.35);border-radius:999px;
+        padding:1px 7px;font-size:11px;color:#67e8f9;font-weight:700;
+      }
+      .fmz-gb-fab.alert .fmz-gb-pill{
+        background:rgba(69,10,10,.9);border-color:rgba(252,165,165,.6);color:#fecaca;
+      }
+      #fmz-gb-card, .fmz-gb-card{
+        width:min(372px, calc(100vw - 24px));
+        max-height:calc(100vh - 125px);
+        overflow-y:auto;
+        background:rgba(13,20,36,.97) !important;
+        color:#e2e8f0 !important;
+        opacity:1 !important;
+        border:1px solid rgba(56,189,248,.35);
+        border-radius:14px;
+        padding:11px;
+        box-shadow:0 12px 28px rgba(0,0,0,.68);
+      }
+      #fmz-gb-auth{
+        position:fixed;inset:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;
+        background:rgba(2,6,23,.62);padding:14px;box-sizing:border-box;
+        -webkit-text-size-adjust:100%;text-size-adjust:100%;
+      }
+      #fmz-gb-auth .fmz-au-box{
+        width:100%;max-width:360px;max-height:calc(100vh - 28px);max-height:calc(100dvh - 28px);overflow-y:auto;
+        background:#0b1220;color:#e2e8f0;border:1px solid #1e3a5f;border-radius:14px;padding:14px;
+        box-sizing:border-box;box-shadow:0 12px 40px rgba(0,0,0,.55);font:13px/1.35 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+      }
+      #fmz-gb-auth .fmz-au-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;font-size:15px}
+      #fmz-gb-auth .fmz-au-x{background:transparent;border:1px solid #334155;color:#cbd5e1;border-radius:8px;width:32px;height:32px;font-size:14px;cursor:pointer}
+      #fmz-gb-auth .fmz-au-tabs{display:flex;gap:6px;margin-bottom:10px}
+      #fmz-gb-auth .fmz-au-tab{
+        flex:1 1 0;height:36px;border-radius:9px;border:1px solid #334155;background:#0f172a;color:#94a3b8;
+        font:700 13px system-ui,sans-serif;cursor:pointer;margin:0;padding:0;
+      }
+      #fmz-gb-auth .fmz-au-tab.active{background:rgba(8,145,178,.32);color:#ecfeff;border-color:#22d3ee}
+      #fmz-gb-auth .fmz-au-label{display:block;margin:8px 0 3px;color:#94a3b8;font-size:12px}
+      #fmz-gb-auth .fmz-au-input{
+        width:100%;box-sizing:border-box;height:40px;padding:0 10px;border-radius:9px;border:1px solid #334155;
+        background:#020617;color:#f8fafc;font-size:16px;margin:0;
+      }
+      #fmz-gb-auth .fmz-au-input:focus{outline:none;border-color:#22d3ee}
+      #fmz-gb-auth .fmz-au-btn{
+        width:100%;height:42px;margin-top:12px;border-radius:10px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;
+        font:700 14px system-ui,sans-serif;cursor:pointer;
+      }
+      #fmz-gb-auth .fmz-au-btn.primary{background:#0e7490;border-color:#22d3ee;color:#ecfeff}
+      #fmz-gb-auth .fmz-au-btn.danger{background:#7f1d1d;border-color:#f87171;color:#fee2e2}
+      #fmz-gb-auth .fmz-au-btn[disabled]{opacity:.6}
+      #fmz-gb-auth .fmz-au-msg{margin-top:10px;padding:8px 10px;border-radius:9px;font-size:12.5px}
+      #fmz-gb-auth .fmz-au-msg.err{background:rgba(127,29,29,.45);border:1px solid #f87171;color:#fecaca}
+      #fmz-gb-auth .fmz-au-msg.ok{background:rgba(6,95,70,.45);border:1px solid #34d399;color:#a7f3d0}
+      #fmz-gb-auth .fmz-au-hint{margin-top:10px;color:#64748b;font-size:11.5px}
+      #fmz-gb-auth .fmz-au-line{margin:6px 0}
+      .fmz-gb-top-row{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+      .fmz-gb-fab.auth{background:rgba(180,83,9,.92) !important;border-color:#f59e0b !important;color:#fff7ed !important}
+      #fmz-gb-left-dock #fmz-gb-card:not(.fmz-player-page){
+        max-height:calc(100vh - 150px);
+        max-height:calc(100dvh - 150px);
+      }
+      #fmz-gb-card.fmz-hud-enter{
+        animation:fmzHudEnter .16s ease-out;
+      }
+      #fmz-gb-card.fmz-import-flash{
+        border-color:rgba(52,211,153,.9);
+      }
+      #fmz-gb-card.fmz-player-page{
+        position:fixed;
+        top:64px;left:12px;right:12px;bottom:auto;
+        width:auto;
+        max-width:none;
+        height:auto;
+        max-height:calc(100vh - 126px);
+        max-height:calc(100dvh - 126px);
+        overflow-y:auto;
+        overscroll-behavior:contain;
+        -webkit-overflow-scrolling:touch;
+        margin:0 !important;
+        z-index:10020;
+        border-radius:16px;
+        padding:14px;
+      }
+      .fmz-gb-head{
+        display:flex;justify-content:space-between;align-items:center;
+        gap:6px;padding-bottom:8px;margin-bottom:8px;
+        border-bottom:1px solid rgba(56,189,248,.22);
+      }
       .fmz-gb-head b{font-size:13px;color:#f8fafc;letter-spacing:.02em}
       .fmz-gb-head-actions{display:flex;gap:5px;align-items:center}
-      .fmz-gb-btn{ background:rgba(30,41,59,.95) !important;color:#f1f5f9 !important;border:1px solid rgba(148,163,184,.35);border-radius:7px;padding:4px 8px;min-height:26px;cursor:pointer;font-size:11px;font-weight:700; }
+      .fmz-gb-btn{
+        background:rgba(30,41,59,.95) !important;color:#f1f5f9 !important;
+        border:1px solid rgba(148,163,184,.35);
+        border-radius:7px;padding:4px 8px;min-height:26px;cursor:pointer;
+        font-size:11px;font-weight:700;
+        transition:background-color .12s ease,border-color .12s ease,color .12s ease;
+      }
       .fmz-gb-btn:hover{background:rgba(51,65,85,.98) !important;border-color:#38bdf8}
-      .fmz-gb-btn.primary{ background:#047857 !important;border-color:#34d399;color:#ecfdf5 !important; }
-      .fmz-gb-btn.accent{ background:#0369a1 !important;border-color:#38bdf8;color:#f0f9ff !important; }
-      .fmz-gb-filters, .fmz-gb-tabs{ display:flex !important;gap:6px !important;width:100% !important;margin:0 0 10px 0 !important; }
-      .fmz-gb-filter-btn, .fmz-gb-tab{ flex:1 1 0 !important;height:34px !important;background:rgba(9,15,28,.9) !important;color:#94a3b8 !important;border:1px solid rgba(56,189,248,.2);border-radius:8px;cursor:pointer;font-size:12px !important;font-weight:700 !important;display:flex !important;align-items:center !important;justify-content:center !important; }
-      .fmz-gb-filter-btn.active, .fmz-gb-tab.active{ background:rgba(8,145,178,.32) !important;color:#ecfeff !important;border-color:#22d3ee; }
-      .fmz-gb-status-bar{ display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:11px;color:#94a3b8;margin-bottom:8px;padding:0 2px; }
-      .fmz-gb-sync-badge{ display:inline-flex;align-items:center;gap:6px;color:#cbd5e1;font-weight:600; }
-      .fmz-gb-sync-badge::before{ content:"";width:7px;height:7px;border-radius:999px;background:#64748b; }
+      .fmz-gb-btn.primary{
+        background:#047857 !important;
+        border-color:#34d399;color:#ecfdf5 !important;
+      }
+      .fmz-gb-btn.accent{
+        background:#0369a1 !important;
+        border-color:#38bdf8;color:#f0f9ff !important;
+      }
+      .fmz-gb-filters{
+        display:flex;gap:5px;margin-bottom:6px;
+      }
+      .fmz-gb-filter-btn{
+        flex:1;background:rgba(9,15,28,.9) !important;color:#94a3b8 !important;
+        border:1px solid rgba(56,189,248,.18);border-radius:7px;padding:5px 6px;min-height:26px;
+        cursor:pointer;font-size:11px;font-weight:700;text-align:center;
+        transition:background-color .14s ease,border-color .14s ease,color .14s ease;
+      }
+      .fmz-gb-filter-btn.active{
+        background:rgba(8,145,178,.32) !important;color:#67e8f9 !important;
+        border-color:#22d3ee;
+      }
+      .fmz-gb-status-bar{
+        display:flex;justify-content:space-between;align-items:center;gap:6px;
+        font-size:11px;color:#94a3b8;margin-bottom:8px;padding:0 2px;
+      }
+      .fmz-gb-sync-badge{
+        display:inline-flex;align-items:center;gap:6px;color:#cbd5e1;font-weight:600;
+      }
+      .fmz-gb-sync-badge::before{
+        content:"";width:7px;height:7px;border-radius:999px;
+        background:#64748b;
+      }
       .fmz-gb-sync-badge.ok::before{background:#34d399}
-      .fmz-gb-sync-badge.syncing::before{ background:#22d3ee;animation:fmzSyncBreathe 1.1s infinite ease-in-out; }
+      .fmz-gb-sync-badge.syncing::before{
+        background:#22d3ee;
+        animation:fmzSyncBreathe 1.1s infinite ease-in-out;
+      }
       .fmz-gb-sync-badge.backoff::before{background:#fbbf24}
       .fmz-gb-sync-badge.error::before{background:#f87171}
       .fmz-gb-link{color:#38bdf8;text-decoration:none;font-weight:700}
-      .fmz-gb-account-box{ background:rgba(9,15,28,.92);border:1px solid rgba(56,189,248,.38);border-radius:10px;padding:9px;margin-bottom:8px; }
-      .fmz-gb-account-row{display:flex;gap:6px;margin-top:6px;align-items:center}
-      .fmz-gb-account-input, .fmz-gb-inp{ width:100%;background:#0f172a;color:#f8fafc;border:1px solid rgba(56,189,248,.35);border-radius:7px;padding:6px 8px;font-size:12px;margin-top:3px;font-variant-numeric:tabular-nums; }
-      .fmz-gb-account-row .fmz-gb-account-input{flex:1;margin-top:0}
-      .fmz-gb-sec{ background:rgba(9,15,28,.88);border:1px solid rgba(56,189,248,.18);border-radius:10px;padding:8px 9px;margin-bottom:7px; }
+      .fmz-gb-link:hover{color:#7dd3fc;text-decoration:underline}
+      .fmz-gb-account-box{
+        background:rgba(9,15,28,.9);border:1px solid rgba(56,189,248,.35);border-radius:10px;
+        padding:8px;margin-bottom:8px;
+      }
+      .fmz-gb-account-row{display:flex;gap:6px;margin-top:6px}
+      .fmz-gb-account-input{
+        flex:1;background:#0f172a;color:#f8fafc;border:1px solid rgba(56,189,248,.4);
+        border-radius:7px;padding:5px 8px;font-size:12px;
+      }
+      .fmz-gb-sec{
+        background:rgba(9,15,28,.88);border:1px solid rgba(56,189,248,.18);border-radius:10px;
+        padding:8px 9px;margin-bottom:7px;
+      }
+      .fmz-gb-sec:last-child{margin-bottom:0}
       .fmz-gb-sec.danger{border-left:3px solid #f87171}
       .fmz-gb-sec.urgent{border-color:rgba(248,113,113,.65);background:rgba(69,10,10,.36)}
       .fmz-gb-sec.in{border-left:3px solid #34d399}
       .fmz-gb-sec.hunt{border-left:3px solid #fbbf24}
       .fmz-gb-sec.out{border-left:3px solid #38bdf8}
-      .fmz-gb-sec-title{ display:flex;justify-content:space-between;align-items:center;font-weight:700;font-size:11px;letter-spacing:.04em;text-transform:uppercase;color:#e2e8f0;cursor:pointer;user-select:none; }
-      .fmz-gb-sec-arrow{display:inline-block;margin-right:4px}
-      .fmz-gb-sec-body{display:block;margin-top:6px}
-      .fmz-gb-sec.collapsed .fmz-gb-sec-body{display:none;margin-top:0}
-      .fmz-gb-row{ padding:6px 4px;border-top:1px solid rgba(148,163,184,.12);line-height:1.35; }
+      .fmz-gb-sec-title{
+        display:flex;justify-content:space-between;align-items:center;
+        font-weight:700;font-size:11px;letter-spacing:.04em;text-transform:uppercase;
+        color:#e2e8f0;cursor:pointer;user-select:none;
+      }
+      .fmz-gb-sec-arrow{
+        display:inline-block;margin-right:4px;
+      }
+      .fmz-gb-sec-body{
+        display:block;
+        margin-top:6px;
+      }
+      .fmz-gb-sec.collapsed .fmz-gb-sec-body{
+        display:none;
+        margin-top:0;
+      }
+      .fmz-gb-row{
+        padding:6px 4px;border-top:1px solid rgba(148,163,184,.12);line-height:1.35;
+      }
       .fmz-gb-row.soon{background:rgba(239,68,68,.14);padding:6px 7px;border-radius:8px}
       .fmz-gb-row.targeted-me{border-left:2px solid #f87171;padding-left:7px}
       .fmz-gb-row.will-fail{background:rgba(245,158,11,.14);border-left:2px solid #fbbf24;padding:6px 7px;border-radius:8px}
       .fmz-gb-row:first-of-type{border-top:none;padding-top:2px}
       .fmz-gb-row-top{display:flex;justify-content:space-between;align-items:center;gap:6px}
-      .fmz-gb-rank-btn{ display:flex;justify-content:space-between;align-items:center;gap:6px;width:100%;background:transparent !important;border:none !important;color:#f1f5f9 !important;padding:2px 0;cursor:pointer;text-align:left;font-size:12px; }
+      .fmz-gb-rank-btn{
+        display:flex;justify-content:space-between;align-items:center;gap:6px;width:100%;
+        background:transparent !important;border:none !important;color:#f1f5f9 !important;
+        padding:2px 0;cursor:pointer;text-align:left;font-size:12px;
+      }
       .fmz-gb-rank-btn:hover .fmz-gb-rank-name{color:#67e8f9;text-decoration:underline}
       .fmz-gb-rank-left{display:inline-flex;align-items:center;gap:5px;min-width:0;flex-wrap:wrap}
       .fmz-gb-rank-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
       .fmz-gb-rank-counters{display:inline-flex;align-items:center;gap:4px;flex-shrink:0}
-      .fmz-gb-cnt-badge{ display:inline-flex;align-items:center;gap:2px;background:rgba(15,23,42,.95);border:1px solid rgba(148,163,184,.28);border-radius:6px;padding:1px 5px;font-size:10px;font-weight:700;color:#e2e8f0;white-space:nowrap; }
+      .fmz-gb-cnt-badge{
+        display:inline-flex;align-items:center;gap:2px;
+        background:rgba(15,23,42,.95);border:1px solid rgba(148,163,184,.28);
+        border-radius:6px;padding:1px 5px;font-size:10px;font-weight:700;color:#e2e8f0;
+        white-space:nowrap;
+      }
       .fmz-gb-rank-right{display:inline-flex;align-items:center;gap:6px;flex-shrink:0}
       .fmz-gb-cd{white-space:nowrap;font-weight:700;font-size:11px;color:#67e8f9}
-      .fmz-gb-cd.critical{ color:#fecaca;background:rgba(153,27,27,.88);padding:1px 6px;border-radius:5px;border:1px solid rgba(248,113,113,.5); }
+      .fmz-gb-cd.critical{
+        color:#fecaca;background:rgba(153,27,27,.88);padding:1px 6px;border-radius:5px;
+        border:1px solid rgba(248,113,113,.5);
+      }
       .fmz-gb-cd.warn{color:#fde68a}
       .fmz-gb-sub{color:#94a3b8;font-size:11px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
       .fmz-gb-tdc{color:#cbd5e1;font-size:11px;margin-top:2px}
@@ -1868,55 +4276,135 @@
       .fmz-gb-tdc-down{color:#fca5a5;background:rgba(127,29,29,.45);border:1px solid rgba(248,113,113,.45)}
       .fmz-gb-tdc-up{color:#6ee7b7;background:rgba(6,78,59,.45);border:1px solid rgba(52,211,153,.45)}
       .fmz-gb-tdc-flat{color:#cbd5e1;background:rgba(30,41,59,.75);border:1px solid rgba(148,163,184,.25)}
+      .fmz-gb-rule{color:#6ee7b7;font-size:11px;margin-top:2px}
       .fmz-gb-fail{color:#fbbf24;font-size:11px;font-weight:700;margin-top:2px}
-      .fmz-gb-prog{ height:5px;background:rgba(30,41,59,.9);border-radius:999px;overflow:hidden;margin-top:5px;border:1px solid rgba(56,189,248,.15); }
-      .fmz-gb-prog > span{ display:block;height:100%;background:linear-gradient(90deg,#22d3ee,#34d399);border-radius:999px; }
+      .fmz-gb-prog{
+        height:5px;background:rgba(30,41,59,.9);border-radius:999px;
+        overflow:hidden;margin-top:5px;border:1px solid rgba(56,189,248,.15);
+      }
+      .fmz-gb-prog > span{
+        display:block;height:100%;
+        background:linear-gradient(90deg,#22d3ee,#34d399);
+        border-radius:999px;
+      }
       .fmz-gb-empty{color:#94a3b8;font-size:11px}
       .fmz-gb-grid2{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:5px}
       .fmz-gb-lbl{display:block;color:#94a3b8;font-size:11px;margin-top:5px}
+      .fmz-gb-inp{
+        width:100%;background:#0f172a;color:#f8fafc;border:1px solid rgba(56,189,248,.32);
+        border-radius:7px;padding:5px 8px;font-size:12px;margin-top:2px;
+        font-variant-numeric:tabular-nums;
+      }
+      .fmz-gb-inp:focus{outline:none;border-color:#22d3ee}
       .fmz-gb-actions{display:flex;gap:6px;margin-top:7px}
       .fmz-gb-actions button{flex:1}
-      .fmz-gb-msg{ margin-top:6px;font-size:11px;color:#6ee7b7; }
+      .fmz-gb-msg{
+        margin-top:6px;font-size:11px;color:#6ee7b7;
+      }
       .fmz-gb-msg.warn{color:#fca5a5}
-      .fmz-gb-safe-dot{ display:inline-block;flex:0 0 11px;width:11px;height:11px;border-radius:50%;border:1px solid rgba(148,163,184,.45);background:#64748b; }
+      .fmz-gb-safe-dot{
+        display:inline-block;flex:0 0 11px;width:11px;height:11px;border-radius:50%;
+        border:1px solid rgba(148,163,184,.45);background:#64748b;
+      }
       .fmz-gb-safe-dot.ok{background:#22c55e;border-color:#86efac}
       .fmz-gb-safe-dot.no{background:#ef4444;border-color:#fca5a5}
       .fmz-gb-safe-dot.na{background:#64748b;border-color:#cbd5e1}
       .fmz-gb-presence{flex:none;font-size:11px;font-weight:500;color:#94a3b8;white-space:nowrap}
       .fmz-gb-presence.on{color:#34d399}
-      .fmz-gb-summary{ background:rgba(9,15,28,.9);border:1px solid rgba(56,189,248,.24);border-radius:10px;padding:8px 9px;margin-bottom:7px;font-size:11px;line-height:1.55;color:#cbd5e1; }
+      .fmz-gb-summary{
+        background:rgba(9,15,28,.9);border:1px solid rgba(56,189,248,.24);border-radius:10px;
+        padding:8px 9px;margin-bottom:7px;font-size:11px;line-height:1.55;color:#cbd5e1;
+      }
+      .fmz-gb-tabs{
+        display:flex;gap:6px;margin-bottom:10px;
+      }
+      .fmz-gb-tab{
+        flex:1;background:rgba(9,15,28,.9) !important;color:#94a3b8 !important;
+        border:1px solid rgba(56,189,248,.2);border-radius:8px;padding:7px 8px;
+        cursor:pointer;font-size:11px;font-weight:700;text-align:center;
+        transition:background-color .14s ease,border-color .14s ease,color .14s ease;
+      }
+      .fmz-gb-tab.active{
+        background:rgba(8,145,178,.32) !important;color:#ecfeff !important;
+        border-color:#22d3ee;
+      }
+      /* Onglets et filtres : même hauteur, largeur égale, centrés, insensibles au CSS du jeu */
+      .fmz-gb-tabs, .fmz-gb-filters{
+        display:flex !important;flex-direction:row !important;align-items:stretch !important;
+        gap:6px !important;width:100% !important;margin:0 0 10px 0 !important;padding:0 !important;
+      }
+      .fmz-gb-tab, .fmz-gb-filter-btn{
+        flex:1 1 0 !important;min-width:0 !important;width:auto !important;
+        height:34px !important;min-height:34px !important;max-height:34px !important;
+        margin:0 !important;padding:0 8px !important;box-sizing:border-box !important;
+        display:flex !important;align-items:center !important;justify-content:center !important;
+        font:inherit;font-size:12px !important;font-weight:700 !important;line-height:1 !important;
+        text-align:center !important;white-space:nowrap !important;overflow:hidden;text-overflow:ellipsis;
+        border-radius:8px !important;vertical-align:top;
+        -webkit-appearance:none;appearance:none;
+      }
     `;
     (document.head || document.body).appendChild(style);
   }
 
   function renderSyncStatusHtml() {
-    return `<span class="fmz-gb-sync-badge ${esc(String(syncStatus.state || "idle"))}">${esc(syncStatus.label)}</span>`;
+    const st = String(syncStatus.state || "idle");
+    return `<span class="fmz-gb-sync-badge ${esc(st)}">${esc(syncStatus.label)}</span>`;
   }
 
   function ensureContainersAttached() {
     if (!document.body) return false;
+
     let leftDock = document.getElementById("fmz-gb-left-dock");
-    if (!leftDock) { leftDock = document.createElement("div"); leftDock.id = "fmz-gb-left-dock"; document.body.appendChild(leftDock); }
-    else if (!document.body.contains(leftDock)) document.body.appendChild(leftDock);
+    if (!leftDock) {
+      leftDock = document.createElement("div");
+      leftDock.id = "fmz-gb-left-dock";
+      document.body.appendChild(leftDock);
+    } else if (!document.body.contains(leftDock)) {
+      document.body.appendChild(leftDock);
+    }
+
     let root = document.getElementById("fmz-gb-root");
-    if (!root) { root = document.createElement("div"); root.id = "fmz-gb-root"; document.body.appendChild(root); }
-    else if (!document.body.contains(root)) document.body.appendChild(root);
+    if (!root) {
+      root = document.createElement("div");
+      root.id = "fmz-gb-root";
+      document.body.appendChild(root);
+    } else if (!document.body.contains(root)) {
+      document.body.appendChild(root);
+    }
+
     ensureImportToastContainer();
+
     return true;
   }
 
   function buildUpdateLinkHtml() {
     const updateClass = updateAvailableInfo.available ? "fmz-gb-fab update needs-update" : "fmz-gb-fab update";
-    const updateLabel = updateAvailableInfo.available ? `⬆️ MAJ v${esc(updateAvailableInfo.remoteVersion)}` : `⬆️ v${esc(SCRIPT_VERSION)}`;
-    return `<a class="${updateClass}" href="${esc(SHORTCUT_LINKS.scriptUpdateUrl)}" target="_blank" rel="noopener noreferrer"><span>${updateLabel}</span></a>`;
+    const updateTitle = updateAvailableInfo.available
+      ? `Mise à jour disponible : v${updateAvailableInfo.remoteVersion} (cliquer pour installer)`
+      : `Script à jour (v${SCRIPT_VERSION}) · cliquer pour vérifier`;
+    const updateLabel = updateAvailableInfo.available
+      ? `⬆️ MAJ v${esc(updateAvailableInfo.remoteVersion)}`
+      : `⬆️ v${esc(SCRIPT_VERSION)}`;
+    return `<a class="${updateClass}" href="${esc(SHORTCUT_LINKS.scriptUpdateUrl)}" target="_blank" rel="noopener noreferrer" title="${esc(updateTitle)}"><span>${updateLabel}</span></a>`;
   }
 
   function renderSectionBlock(key, title, count, bodyHtml, extraClass = "", collapsed = false) {
-    return `<div class="fmz-gb-sec ${extraClass} ${collapsed ? "collapsed" : ""}" data-sec="${esc(key)}"><div class="fmz-gb-sec-title" data-toggle-sec="${esc(key)}"><span><span class="fmz-gb-sec-arrow">${collapsed ? "▸" : "▾"}</span>${title}</span><span>${count}</span></div><div class="fmz-gb-sec-body"><div class="fmz-gb-sec-inner">${bodyHtml}</div></div></div>`;
+    return `
+      <div class="fmz-gb-sec ${extraClass} ${collapsed ? "collapsed" : ""}" data-sec="${esc(key)}">
+        <div class="fmz-gb-sec-title" data-toggle-sec="${esc(key)}">
+          <span><span class="fmz-gb-sec-arrow">${collapsed ? "▸" : "▾"}</span>${title}</span>
+          <span>${count}</span>
+        </div>
+        <div class="fmz-gb-sec-body"><div class="fmz-gb-sec-inner">${bodyHtml}</div></div>
+      </div>
+    `;
   }
 
   function sanitizeRankingItems(rawList, fallbackPlayers) {
-    const cleaned = [], seen = new Set();
+    const cleaned = [];
+    const seen = new Set();
+
     if (Array.isArray(rawList)) {
       for (const item of rawList) {
         if (!item || typeof item !== "object") continue;
@@ -1924,159 +4412,780 @@
         if (!isCleanPlayerName(pName)) continue;
         registerAllianceMemberPseudo(pName);
         if (!isKnownAllianceMemberName(pName)) continue;
-        const numVal = parseLeadingFrNumber(item.tdc ?? item.terrain ?? item.value ?? item.score ?? 0);
+        const pVal = item.tdc ?? item.terrain ?? item.value ?? item.score ?? 0;
+        const numVal = parseLeadingFrNumber(pVal);
         if (numVal !== null && numVal > 0) {
           const key = normalizePseudo(pName);
-          if (!seen.has(key)) { seen.add(key); cleaned.push({ key, name: pName, tdc: Math.floor(numVal) }); }
+          if (!seen.has(key)) {
+            seen.add(key);
+            cleaned.push({ key, name: pName, tdc: Math.floor(numVal) });
+          }
         }
       }
     }
-    if (cleaned.length > 0) return cleaned.sort((a, b) => b.tdc - a.tdc);
-    return (fallbackPlayers || []).map((p) => ({ key: normalizePseudo(p.name), name: playerDisplayName(p.name), tdc: Math.floor(Number(p.tdc) || 0) }));
+
+    if (cleaned.length > 0) {
+      return cleaned.sort((a, b) => b.tdc - a.tdc);
+    }
+
+    return (fallbackPlayers || []).map((p) => ({
+      key: normalizePseudo(p.name),
+      name: playerDisplayName(p.name),
+      tdc: Math.floor(Number(p.tdc) || 0)
+    }));
   }
 
   function getPlayerActivityCounts(playerName, now = Date.now()) {
     const pKey = normalizePseudo(playerName);
-    const attacksCount = getAllAllianceAttacks(now).filter((a) => normalizePseudo(a.attacker) === pKey || normalizePseudo(a.target) === pKey).length;
+    const allAttacks = getAllAllianceAttacks(now);
+    const attacksCount = allAttacks.filter(
+      (a) => normalizePseudo(a.attacker) === pKey || normalizePseudo(a.target) === pKey
+    ).length;
     const huntsCount = getAllActiveHunts(now).filter((h) => normalizePseudo(h.player) === pKey).length;
     const convoySum = getConvoySummaryForUser(playerName, now);
-    return { movementsCount: attacksCount + huntsCount, deliveriesCount: (convoySum.incoming || []).length + (convoySum.outgoing || []).length };
+    const deliveriesCount = (convoySum.incoming || []).length + (convoySum.outgoing || []).length;
+    return {
+      movementsCount: attacksCount + huntsCount,
+      deliveriesCount
+    };
   }
 
   function buildStatsBubbleHtml(devUser, now, collapsedMap) {
-    const stats = readAllianceStats(), meKey = normalizePseudo(devUser), tdcMap = readAllianceTdcMap(), knownKeys = getKnownAllianceKeys();
-    const playersFromMap = Object.entries(tdcMap).filter(([k, v]) => k && !k.startsWith("_") && knownKeys.has(normalizePseudo((v && v.pseudo) || k)) && v && typeof v.tdc === "number" && v.tdc > 0 && isCleanPlayerName(v.pseudo)).map(([, v]) => ({ key: normalizePseudo(playerDisplayName(v.pseudo)), name: playerDisplayName(v.pseudo), tdc: Math.floor(v.tdc) })).sort((a, b) => b.tdc - a.tdc);
-    const rankingList = sanitizeRankingItems((stats && Array.isArray(stats.topPlayers) && stats.topPlayers) || (stats && Array.isArray(stats.ranking) && stats.ranking) || (stats && Array.isArray(stats.items) && stats.items) || [], playersFromMap);
-    const rankingHtml = !rankingList.length ? `<div class="fmz-gb-empty">Aucun classement ${OWN_ALLIANCE_TAG} disponible (ouvre la page Membres).</div>` : rankingList.map((item, idx) => {
-      const pKey = item.key || normalizePseudo(item.name), isMe = pKey === meKey, ev = evaluateTargetAttackability(item.name, devUser, now);
-      const dotClass = isMe ? "na" : (ev.safeToAttack === true ? "ok" : (ev.safeToAttack === false ? "no" : "na"));
-      const counts = getPlayerActivityCounts(item.name, now);
-      return `<div class="fmz-gb-row"><button class="fmz-gb-rank-btn" data-dashboard-player="${esc(pKey)}" type="button"><span class="fmz-gb-rank-left"><b class="fmz-gb-rank-name">${idx + 1}. ${esc(item.name)}</b>${presenceHtml(item.name)}<span class="fmz-gb-rank-counters"><span class="fmz-gb-cnt-badge">⚔️ ${counts.movementsCount}</span><span class="fmz-gb-cnt-badge">🚚 ${counts.deliveriesCount}</span></span></span><span class="fmz-gb-rank-right"><span class="fmz-gb-cd">${formatNumber(item.tdc)} cm²</span><span class="fmz-gb-safe-dot ${dotClass}"></span></span></button></div>`;
-    }).join("");
-    return `<div class="fmz-gb-head"><b>📊 Tableau de bord ${OWN_ALLIANCE_TAG} · ${esc(devUser)}</b><div class="fmz-gb-head-actions"><button id="fmz-gb-refresh" class="fmz-gb-btn" type="button">🔄</button><button id="fmz-gb-st-close" class="fmz-gb-btn" type="button">_</button></div></div><div class="fmz-gb-summary" style="display:flex;flex-direction:column;gap:6px"><div class="fmz-gb-row" style="display:flex;gap:10px;align-items:center"><span class="fmz-gb-safe-dot ok"></span><span><b>Bulle verte</b> = attaque possible</span></div><div class="fmz-gb-row" style="display:flex;gap:10px;align-items:center"><span class="fmz-gb-safe-dot no"></span><span><b>Bulle rouge</b> = attaque échouée <span style="color:#94a3b8">(hors 50–300 %)</span></span></div></div><div class="fmz-gb-status-bar">${renderSyncStatusHtml()}<a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.membersUrl)}">📋 Membres ${OWN_ALLIANCE_TAG}</a></div>${renderSectionBlock("st_ranking", `🏆 Classement TDC ${OWN_ALLIANCE_TAG}`, rankingList.length, rankingHtml, "out", !!collapsedMap.st_ranking)}`;
+    const stats = readAllianceStats();
+    const meKey = normalizePseudo(devUser);
+    const tdcMap = readAllianceTdcMap();
+    const knownKeys = getKnownAllianceKeys();
+    const playersFromMap = Object.entries(tdcMap)
+      .filter(
+        ([k, v]) =>
+          k &&
+          !k.startsWith("_") &&
+          knownKeys.has(normalizePseudo((v && v.pseudo) || k)) &&
+          v &&
+          typeof v.tdc === "number" &&
+          v.tdc > 0 &&
+          isCleanPlayerName(v.pseudo)
+      )
+      .map(([, v]) => ({
+        key: normalizePseudo(playerDisplayName(v.pseudo)),
+        name: playerDisplayName(v.pseudo),
+        tdc: Math.floor(v.tdc)
+      }))
+      .sort((a, b) => b.tdc - a.tdc);
+
+    const rawRanking =
+      (stats && Array.isArray(stats.topPlayers) && stats.topPlayers) ||
+      (stats && Array.isArray(stats.ranking) && stats.ranking) ||
+      (stats && Array.isArray(stats.items) && stats.items) ||
+      [];
+
+    const rankingList = sanitizeRankingItems(rawRanking, playersFromMap);
+
+    const rankingHtml = !rankingList.length
+      ? `<div class="fmz-gb-empty">Aucun classement ${OWN_ALLIANCE_TAG} disponible (ouvre la page Membres).</div>`
+      : rankingList
+          .map((item, idx) => {
+            const pKey = item.key || normalizePseudo(item.name);
+            const isMe = pKey === meKey;
+            const ev = evaluateTargetAttackability(item.name, devUser, now);
+            const dotClass = isMe ? "na" : (ev.safeToAttack === true ? "ok" : (ev.safeToAttack === false ? "no" : "na"));
+            const dotTitle = isMe ? "Ton compte" : (ev.safeReason || "Vérification impossible");
+            const counts = getPlayerActivityCounts(item.name, now);
+            return `
+              <div class="fmz-gb-row">
+                <button class="fmz-gb-rank-btn" data-dashboard-player="${esc(pKey)}" type="button" title="Ouvrir la fiche de ${esc(item.name)}">
+                  <span class="fmz-gb-rank-left">
+                    <b class="fmz-gb-rank-name">${idx + 1}. ${esc(item.name)}</b>${presenceHtml(item.name)}
+                    <span class="fmz-gb-rank-counters">
+                      <span class="fmz-gb-cnt-badge" title="Mouvements en cours (attaques + chasses)">⚔️ ${counts.movementsCount}</span>
+                      <span class="fmz-gb-cnt-badge" title="Événements de livraison en cours">🚚 ${counts.deliveriesCount}</span>
+                    </span>
+                  </span>
+                  <span class="fmz-gb-rank-right">
+                    <span class="fmz-gb-cd">${formatNumber(item.tdc)} cm²</span>
+                    <span class="fmz-gb-safe-dot ${dotClass}" aria-label="${esc(dotTitle)}" title="${esc(dotTitle)}"></span>
+                  </span>
+                </button>
+              </div>
+            `;
+          })
+          .join("");
+
+    const legendRow = (cls, text) =>
+      `<div class="fmz-gb-row" style="display:flex;gap:10px;align-items:center"><span class="fmz-gb-safe-dot ${cls}" style="flex:none"></span><span>${text}</span></div>`;
+
+    return `
+      <div class="fmz-gb-head">
+        <b>📊 Tableau de bord ${OWN_ALLIANCE_TAG} · ${esc(devUser)}</b>
+        <div class="fmz-gb-head-actions">
+          <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
+          <button id="fmz-gb-st-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
+        </div>
+      </div>
+
+      <div class="fmz-gb-summary" style="display:flex;flex-direction:column;gap:6px">
+        ${legendRow("ok", "<b>Bulle verte</b> = attaque possible")}
+        ${legendRow("no", "<b>Bulle rouge</b> = attaque échouée <span style=\"color:#94a3b8\">(hors 50–300 % maintenant ou à l'arrivée)</span>")}
+      </div>
+
+
+      <div class="fmz-gb-status-bar">
+        ${renderSyncStatusHtml()}
+        <a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.membersUrl)}">📋 Membres ${OWN_ALLIANCE_TAG}</a>
+      </div>
+
+      ${renderSectionBlock(
+        "st_ranking",
+        `🏆 Classement TDC ${OWN_ALLIANCE_TAG}`,
+        rankingList.length,
+        rankingHtml,
+        "out",
+        !!collapsedMap.st_ranking
+      )}
+    `;
   }
 
+  // Carte de chasse unique (Dôme + fiche joueur) : TDC actuel, à l'arrivée, vols d'ici là.
   function renderHuntCardHtml(h, now) {
-    const leftSec = Math.max(0, Math.ceil((Number(h.arrivalAt || 0) - now) / 1000)), player = playerDisplayName(h.player || getDevUser()), playerKey = normalizePseudo(player), gain = Math.max(0, Number(h.area) || 0), arrivalAt = Number(h.arrivalAt || 0);
-    const sim = getTdcChains(), entry = sim.hunts.get(String(h.sig || h.id)), baseNow = getPlayerTdc(player), beforeHunt = entry && entry.before > 0 ? entry.before : (baseNow > 0 ? baseNow : null), afterHunt = beforeHunt != null ? beforeHunt + gain : null;
+    const leftSec = Math.max(0, Math.ceil((Number(h.arrivalAt || 0) - now) / 1000));
+    const player = playerDisplayName(h.player || getDevUser());
+    const playerKey = normalizePseudo(player);
+    const gain = Math.max(0, Number(h.area) || 0);
+    const arrivalAt = Number(h.arrivalAt || 0);
+
+    const sim = getTdcChains();
+    const entry = sim.hunts.get(String(h.sig || h.id));
+    const baseNow = getPlayerTdc(player);
+    const beforeHunt = entry && entry.before > 0 ? entry.before : (baseNow > 0 ? baseNow : null);
+    const afterHunt = beforeHunt != null ? beforeHunt + gain : null;
+
     let stolen = 0, stolenCount = 0, won = 0, wonCount = 0;
-    sim.attacks.forEach((ev) => { if (!ev || ev.willFail || !(ev.taken > 0) || Number(ev.item.arrivalAt || 0) > arrivalAt) return; if (normalizePseudo(ev.item.target) === playerKey) { stolen += ev.taken; stolenCount++; } else if (normalizePseudo(ev.item.attacker) === playerKey) { won += ev.taken; wonCount++; } });
-    const arrivalTxt = h.arrivalLabel ? esc(h.arrivalLabel) : new Date(arrivalAt || now).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+    sim.attacks.forEach((ev) => {
+      if (!ev || ev.willFail || !(ev.taken > 0)) return;
+      if (Number(ev.item.arrivalAt || 0) > arrivalAt) return;
+      if (normalizePseudo(ev.item.target) === playerKey) { stolen += ev.taken; stolenCount++; }
+      else if (normalizePseudo(ev.item.attacker) === playerKey) { won += ev.taken; wonCount++; }
+    });
+
+    const arrivalTxt = h.arrivalLabel
+      ? esc(h.arrivalLabel)
+      : new Date(arrivalAt || now).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+
     const badges = [];
-    if (baseNow > 0 && beforeHunt != null && beforeHunt !== baseNow) badges.push(formatTdcChangeBadge("D'ici l'arrivée", baseNow, beforeHunt, beforeHunt - baseNow));
-    if (beforeHunt != null) badges.push(formatTdcChangeBadge("Chasse", beforeHunt, afterHunt, gain));
+    if (baseNow > 0 && beforeHunt != null && beforeHunt !== baseNow) {
+      badges.push(formatTdcChangeBadge("D'ici l'arrivée", baseNow, beforeHunt, beforeHunt - baseNow));
+    }
+    if (beforeHunt != null) {
+      badges.push(formatTdcChangeBadge("Chasse", beforeHunt, afterHunt, gain));
+    }
+    const tdcBlock = badges.length
+      ? `<div class="fmz-gb-tdc-line">${badges.join("")}</div>`
+      : `<div class="fmz-gb-sub">TDC non chargé · <a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.membersUrl)}">ouvrir Membres</a></div>`;
+
     const notes = [];
     if (baseNow > 0) notes.push(`TDC actuel : ${formatNumber(baseNow)} cm²`);
-    if (stolen > 0) notes.push(`<span style="color:#fca5a5">Volé d'ici l'arrivée : -${formatNumber(stolen)} cm² (${stolenCount})</span>`);
+    if (stolen > 0) notes.push(`<span style="color:#fca5a5">Volé d'ici l'arrivée : -${formatNumber(stolen)} cm² (${stolenCount} attaque${stolenCount > 1 ? "s" : ""})</span>`);
     else if (baseNow > 0) notes.push("Aucun vol prévu d'ici l'arrivée");
     if (won > 0) notes.push(`<span style="color:#6ee7b7">Gagné en attaquant : +${formatNumber(won)} cm² (${wonCount})</span>`);
     if (afterHunt != null) notes.push(`<b>TDC à l'arrivée : ${formatNumber(afterHunt)} cm²</b>`);
-    return `<div class="fmz-gb-row"><div class="fmz-gb-row-top"><span>🏹 <b>${esc(player)}</b> · +${formatNumber(gain)} cm²</span><span class="fmz-gb-cd" data-cd="${arrivalAt}">${formatDuration(leftSec)}</span></div><div class="fmz-gb-sub">🕒 ${arrivalTxt}</div>${badges.length ? `<div class="fmz-gb-tdc-line">${badges.join("")}</div>` : `<div class="fmz-gb-sub">TDC non chargé · <a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.membersUrl)}">ouvrir Membres</a></div>`}${notes.map((n) => `<div class="fmz-gb-sub">${n}</div>`).join("")}</div>`;
+
+    return `
+      <div class="fmz-gb-row">
+        <div class="fmz-gb-row-top">
+          <span>🏹 <b>${esc(player)}</b> · +${formatNumber(gain)} cm²</span>
+          <span class="fmz-gb-cd" data-cd="${arrivalAt}">${formatDuration(leftSec)}</span>
+        </div>
+        <div class="fmz-gb-sub">🕒 ${arrivalTxt}</div>
+        ${tdcBlock}
+        ${notes.map((n) => `<div class="fmz-gb-sub">${n}</div>`).join("")}
+      </div>
+    `;
   }
 
+  // Carte d'attaque unique, utilisée dans tous les menus (Attaques, Dôme, fiche joueur).
   function renderAttackCardHtml(a, now, devUser) {
-    const leftSec = Math.max(0, Math.ceil((Number(a.arrivalAt || 0) - now) / 1000)), isCritical = leftSec <= 15 * 60, isWarn = leftSec <= 30 * 60, urgencyClass = isCritical ? "critical" : isWarn ? "warn" : "", isMeTarget = samePseudo(a.target, devUser);
-    const atkClean = playerDisplayName(a.attacker || "Inconnu"), defClean = playerDisplayName(a.target || "?"), sentAnts = getAttackSentAnts(a), atkTdc = getAttackerTdcSummary(a), defTdc = getAttackTdcSummary(a), willFail = defTdc.willFail;
-    const arrivalTxt = a.arrivalLabel ? esc(a.arrivalLabel) : new Date(Number(a.arrivalAt || now)).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+    const leftSec = Math.max(0, Math.ceil((Number(a.arrivalAt || 0) - now) / 1000));
+    const isCritical = leftSec <= 15 * 60;
+    const isWarn = leftSec <= 30 * 60;
+    const urgencyClass = isCritical ? "critical" : isWarn ? "warn" : "";
+    const isMeTarget = samePseudo(a.target, devUser);
+
+    const atkClean = playerDisplayName(a.attacker || "Inconnu");
+    const defClean = playerDisplayName(a.target || "?");
+    const atkLabel = esc(atkClean);
+    const defLabel = isMeTarget
+      ? `<span style="color:#fca5a5;font-weight:700">${esc(defClean)}</span>`
+      : `<b>${esc(defClean)}</b>`;
+
+    const sentAnts = getAttackSentAnts(a);
+    const atkTdc = getAttackerTdcSummary(a);
+    const defTdc = getAttackTdcSummary(a);
+    const willFail = defTdc.willFail;
+
+    const arrivalTxt = a.arrivalLabel
+      ? esc(a.arrivalLabel)
+      : new Date(Number(a.arrivalAt || now)).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+
     const badges = [];
-    if (atkTdc.hasTdc) badges.push(formatTdcChangeBadge(atkClean, atkTdc.beforeTdc, !willFail && atkTdc.taken > 0 ? atkTdc.afterTdc : atkTdc.beforeTdc, !willFail && atkTdc.taken > 0 ? atkTdc.taken : 0));
-    if (defTdc.hasTdc) badges.push(formatTdcChangeBadge(defClean, defTdc.beforeTdc, !willFail && defTdc.taken > 0 ? defTdc.afterTdc : defTdc.beforeTdc, !willFail && defTdc.taken > 0 ? -defTdc.taken : 0));
-    return `<div class="fmz-gb-row ${isWarn ? "soon" : ""} ${isMeTarget ? "targeted-me" : ""} ${willFail ? "will-fail" : ""}"><div class="fmz-gb-row-top"><span>${willFail ? "⚠️" : isCritical ? "🚨" : "⚔️"} <b>${esc(atkClean)}</b> → ${isMeTarget ? `<span style="color:#fca5a5;font-weight:700">${esc(defClean)}</span>` : `<b>${esc(defClean)}</b>`}</span><span class="fmz-gb-cd ${urgencyClass}" data-cd="${a.arrivalAt}">${formatDuration(leftSec)}</span></div><div class="fmz-gb-sub">🕒 ${arrivalTxt} · ${sentAnts > 0 ? `🐜 ${formatNumber(sentAnts)}` : "🐜 effectif ?"}${a.targetKind ? ` · ${esc(a.targetKind)}` : ""}</div>${badges.length ? `<div class="fmz-gb-tdc-line">${badges.join("")}</div>` : `<div class="fmz-gb-sub">TDC non chargé · <a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.membersUrl)}">ouvrir Membres</a></div>`}${willFail ? `<div class="fmz-gb-fail">⚠️ Hors 50%–300% (0 cm²) : ${esc(defTdc.failReason)}</div>` : (defTdc.hasTdc && defTdc.taken > 0 ? `<div class="fmz-gb-sub">Prise max : ${formatNumber(defTdc.taken)} cm²${defTdc.ratioPct != null ? ` · ${defTdc.ratioPct}%` : ""}</div>` : "")}</div>`;
+    if (atkTdc.hasTdc) {
+      const atkAfter = !willFail && atkTdc.taken > 0 ? atkTdc.afterTdc : atkTdc.beforeTdc;
+      const atkDelta = !willFail && atkTdc.taken > 0 ? atkTdc.taken : 0;
+      badges.push(formatTdcChangeBadge(atkClean, atkTdc.beforeTdc, atkAfter, atkDelta));
+    }
+    if (defTdc.hasTdc) {
+      const defAfter = !willFail && defTdc.taken > 0 ? defTdc.afterTdc : defTdc.beforeTdc;
+      const defDelta = !willFail && defTdc.taken > 0 ? -defTdc.taken : 0;
+      badges.push(formatTdcChangeBadge(defClean, defTdc.beforeTdc, defAfter, defDelta));
+    }
+
+    const tdcBlock = badges.length
+      ? `<div class="fmz-gb-tdc-line">${badges.join("")}</div>`
+      : `<div class="fmz-gb-sub">TDC non chargé · <a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.membersUrl)}">ouvrir Membres</a></div>`;
+
+    let detailNote = "";
+    if (willFail) {
+      detailNote = `<div class="fmz-gb-fail">⚠️ Hors 50%–300% (0 cm²) : ${esc(defTdc.failReason)}</div>`;
+    } else if (defTdc.hasTdc && defTdc.taken > 0) {
+      const ratioTxt = defTdc.ratioPct != null ? ` · ${defTdc.ratioPct}%` : "";
+      detailNote = `<div class="fmz-gb-sub">Prise max : ${formatNumber(defTdc.taken)} cm²${ratioTxt}</div>`;
+    }
+
+    const antsTxt = sentAnts > 0 ? `🐜 ${formatNumber(sentAnts)}` : "🐜 effectif ?";
+
+    return `
+      <div class="fmz-gb-row ${isWarn ? "soon" : ""} ${isMeTarget ? "targeted-me" : ""} ${willFail ? "will-fail" : ""}">
+        <div class="fmz-gb-row-top">
+          <span>${willFail ? "⚠️" : isCritical ? "🚨" : "⚔️"} <b>${atkLabel}</b> → ${defLabel}</span>
+          <span class="fmz-gb-cd ${urgencyClass}" data-cd="${a.arrivalAt}">${formatDuration(leftSec)}</span>
+        </div>
+        <div class="fmz-gb-sub">🕒 ${arrivalTxt} · ${antsTxt}${a.targetKind ? ` · ${esc(a.targetKind)}` : ""}</div>
+        ${tdcBlock}
+        ${detailNote}
+      </div>
+    `;
   }
 
   function buildAllianceBubbleHtml(devUser, now, collapsedMap) {
-    const rawAttacks = getAllAllianceAttacks(now), filteredAttacks = rawAttacks.filter((a) => allianceAttackFilter === "incoming" ? samePseudo(a.target, devUser) : true).sort((a, b) => Number(a.arrivalAt || 0) - Number(b.arrivalAt || 0));
-    const hasUrgent = filteredAttacks.some((a) => (Number(a.arrivalAt || 0) - now) <= 30 * 60 * 1000), outOfRangeCount = filteredAttacks.filter((a) => getAttackTdcSummary(a).willFail).length;
-    return `<div class="fmz-gb-head"><b>🛡️ Alliance · Attaques</b><div class="fmz-gb-head-actions"><button id="fmz-gb-refresh" class="fmz-gb-btn" type="button">🔄</button><button id="fmz-gb-al-close" class="fmz-gb-btn" type="button">_</button></div></div><div class="fmz-gb-status-bar">${renderSyncStatusHtml()}<a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.membersUrl)}">📋 Membres (TDC)</a></div>${filteredAttacks.length ? `<div class="fmz-gb-summary">⚔️ <b>${filteredAttacks.length}</b> attaque(s) affichée(s)${outOfRangeCount > 0 ? ` · <span style="color:#fbbf24;font-weight:700">${outOfRangeCount} hors plage</span>` : ""}</div>` : ""}<div class="fmz-gb-filters"><button class="fmz-gb-filter-btn ${allianceAttackFilter !== "incoming" ? "active" : ""}" data-al-filter="all" type="button">Tout (${rawAttacks.length})</button></div>${renderSectionBlock("al_attacks", "⚔️ Attaques en cours", filteredAttacks.length, !filteredAttacks.length ? `<div class="fmz-gb-empty">Aucune attaque correspondant à ce filtre.</div>` : filteredAttacks.map((a) => renderAttackCardHtml(a, now, devUser)).join(""), `danger ${hasUrgent ? "urgent" : ""}`, !!collapsedMap.al_attacks)}`;
+    const rawAttacks = getAllAllianceAttacks(now);
+    const filteredAttacks = rawAttacks
+      .filter((a) => {
+        if (allianceAttackFilter === "incoming") return samePseudo(a.target, devUser);
+        return true;
+      })
+      .sort((a, b) => Number(a.arrivalAt || 0) - Number(b.arrivalAt || 0));
+
+    const hasUrgent = filteredAttacks.some((a) => (Number(a.arrivalAt || 0) - now) <= 30 * 60 * 1000);
+    const outOfRangeCount = filteredAttacks.filter((a) => getAttackTdcSummary(a).willFail).length;
+
+    const summaryLine = filteredAttacks.length
+      ? `<div class="fmz-gb-summary">⚔️ <b>${filteredAttacks.length}</b> attaque(s) affichée(s)${outOfRangeCount > 0 ? ` · <span style="color:#fbbf24;font-weight:700">${outOfRangeCount} hors plage</span>` : ""}</div>`
+      : "";
+
+    const attacksListHtml = !filteredAttacks.length
+      ? `<div class="fmz-gb-empty">Aucune attaque correspondant à ce filtre.</div>`
+      : filteredAttacks
+          .map((a) => renderAttackCardHtml(a, now, devUser))
+          .join("");
+
+    return `
+      <div class="fmz-gb-head">
+        <b>🛡️ Alliance · Attaques</b>
+        <div class="fmz-gb-head-actions">
+          <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
+          <button id="fmz-gb-al-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
+        </div>
+      </div>
+
+      <div class="fmz-gb-status-bar">
+        ${renderSyncStatusHtml()}
+        <a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.membersUrl)}">📋 Membres (TDC)</a>
+      </div>
+
+      ${summaryLine}
+
+      <div class="fmz-gb-filters">
+        <button class="fmz-gb-filter-btn ${allianceAttackFilter !== "incoming" ? "active" : ""}" data-al-filter="all" type="button">Tout (${rawAttacks.length})</button>
+      </div>
+
+      ${renderSectionBlock(
+        "al_attacks",
+        "⚔️ Attaques en cours",
+        filteredAttacks.length,
+        attacksListHtml,
+        `danger ${hasUrgent ? "urgent" : ""}`,
+        !!collapsedMap.al_attacks
+      )}
+    `;
   }
 
   function buildConvoyBubbleHtml(devUser, now, collapsedMap) {
-    const activeRequests = convoyRequests.filter((r) => r.status !== "done"), partialRequests = activeRequests.filter((r) => isPartialRequest(r)), ongoingDirectConvoys = getOngoingDirectConvoys(now);
-    const toTreatHtml = !activeRequests.length ? `<div class="fmz-gb-empty">Aucune demande ouverte à traiter.</div>` : activeRequests.slice().sort((a, b) => a.createdAt - b.createdAt).map((r) => {
-      const rem = reqRemaining(r), del = reqDelivered(r), ownReq = isOwnRequest(r, devUser), dr = convoyDrafts[r.id] || {}, wVal = dr.wood !== undefined ? dr.wood : rem.wood || 0, aVal = dr.apples !== undefined ? dr.apples : rem.apples || 0, hasDelivered = del.wood > 0 || del.apples > 0, totalReq = (Number(r.wood) || 0) + (Number(r.apples) || 0), totalDel = (Number(del.wood) || 0) + (Number(del.apples) || 0), pctDone = totalReq > 0 ? Math.min(100, Math.round((totalDel / totalReq) * 100)) : 0;
-      return `<div class="fmz-gb-row" data-cv-card="${esc(r.id)}"><div class="fmz-gb-row-top"><span><b>${esc(playerDisplayName(r.player))}</b> · 🪵 ${formatNumber(r.wood)} · 🍎 ${formatNumber(r.apples)}</span></div><div class="fmz-gb-tdc">${esc(hasDelivered ? `Livré 🪵 ${formatNumber(del.wood)} · 🍎 ${formatNumber(del.apples)} (${pctDone}%) / Reste 🪵 ${formatNumber(rem.wood)} · 🍎 ${formatNumber(rem.apples)}` : `Ouverte · Reste 🪵 ${formatNumber(rem.wood)} · 🍎 ${formatNumber(rem.apples)}`)}</div>${hasDelivered ? `<div class="fmz-gb-prog"><span style="width:${pctDone}%"></span></div>` : ""}${r.note ? `<div class="fmz-gb-sub">${esc(r.note)}</div>` : ""}${ownReq ? `<div class="fmz-gb-sub" style="color:#fca5a5">Votre demande personnelle</div>` : `<div class="fmz-gb-grid2">${rem.wood > 0 ? `<div><label class="fmz-gb-lbl">🪵 Bois (reste ${formatNumber(rem.wood)})</label><input class="fmz-gb-inp" data-cv-df="wood" data-cv-did="${esc(r.id)}" data-cv-max="${rem.wood}" type="number" min="0" max="${rem.wood}" value="${esc(wVal)}"></div>` : ""}${rem.apples > 0 ? `<div><label class="fmz-gb-lbl">🍎 Pommes (reste ${formatNumber(rem.apples)})</label><input class="fmz-gb-inp" data-cv-df="apples" data-cv-did="${esc(r.id)}" data-cv-max="${rem.apples}" type="number" min="0" max="${rem.apples}" value="${esc(aVal)}"></div>` : ""}</div><div class="fmz-gb-actions"><button class="fmz-gb-btn" data-cv-act="half" data-cv-id="${esc(r.id)}" type="button">50%</button><button class="fmz-gb-btn accent" data-cv-act="max" data-cv-id="${esc(r.id)}" type="button">Max</button><button class="fmz-gb-btn primary" data-cv-act="send" data-cv-id="${esc(r.id)}" type="button">🚚 Lancer</button></div>`}</div>`;
-    }).join("");
-    const ongoingHtml = !(partialRequests.length + ongoingDirectConvoys.length) ? `<div class="fmz-gb-empty">Aucun convoi en cours.</div>` : partialRequests.sort((a, b) => a.createdAt - b.createdAt).map((r) => { const activeArr = getActiveDeliveryArrivalAt(r, now), del = reqDelivered(r), rem = reqRemaining(r), totalReq = (Number(r.wood) || 0) + (Number(r.apples) || 0), totalDel = (Number(del.wood) || 0) + (Number(del.apples) || 0), pct = totalReq > 0 ? Math.min(100, Math.round((totalDel / totalReq) * 100)) : 0, lastBy = r.deliveries && r.deliveries.length ? r.deliveries[r.deliveries.length - 1].by : ""; return `<div class="fmz-gb-row"><div class="fmz-gb-row-top"><span><b>${esc(playerDisplayName(r.player))}</b>${lastBy ? ` ← ${esc(playerDisplayName(lastBy))}` : ""}</span>${activeArr > 0 ? `<span class="fmz-gb-cd" data-cd="${activeArr}">${formatDuration(Math.max(0, Math.ceil((activeArr - now) / 1000)))}</span>` : `<span class="fmz-gb-cd">${pct}%</span>`}</div><div class="fmz-gb-tdc">Livré 🪵 ${formatNumber(del.wood)} · 🍎 ${formatNumber(del.apples)} (${pct}%) / Reste 🪵 ${formatNumber(rem.wood)} · 🍎 ${formatNumber(rem.apples)}</div><div class="fmz-gb-prog"><span style="width:${pct}%"></span></div></div>`; }).concat(ongoingDirectConvoys.sort((a, b) => Number(a.arrivalAt || 0) - Number(b.arrivalAt || 0)).map((m) => `<div class="fmz-gb-row"><div class="fmz-gb-row-top"><span><b>${esc(playerDisplayName((m.from && m.from.name) || m.createdBy || "Joueur"))}</b> → <b>${esc(playerDisplayName((m.to && m.to.name) || "Destinataire"))}</b></span><span class="fmz-gb-cd" data-cd="${m.arrivalAt}">${formatDuration(Math.max(0, Math.ceil((Number(m.arrivalAt || 0) - now) / 1000)))}</span></div><div class="fmz-gb-tdc">🪵 ${formatNumber(m.wood)} · 🍎 ${formatNumber(m.apples)}</div></div>`)).join("");
-    const createFormHtml = `<label class="fmz-gb-lbl">🪵 Bois demandé</label><input id="fmz-cv-wood" class="fmz-gb-inp" type="number" min="0" placeholder="0"><label class="fmz-gb-lbl">🍎 Pommes demandées</label><input id="fmz-cv-apples" class="fmz-gb-inp" type="number" min="0" placeholder="0"><label class="fmz-gb-lbl">Motif (obligatoire)</label><input id="fmz-cv-note" class="fmz-gb-inp" type="text" placeholder="Ex: ponte reine, bâtiment..."><div class="fmz-gb-actions"><button id="fmz-cv-create" class="fmz-gb-btn primary" type="button">➕ Envoyer la demande</button></div>`;
-    return `<div class="fmz-gb-head"><b>🚚 Convois · ${esc(devUser)}</b><div class="fmz-gb-head-actions"><button id="fmz-gb-refresh" class="fmz-gb-btn" type="button">🔄</button><button id="fmz-gb-cv-close" class="fmz-gb-btn" type="button">_</button></div></div><div class="fmz-gb-status-bar">${renderSyncStatusHtml()}<a class="fmz-gb-link" href="/commerce.php">🛒 Page Commerce</a></div>${renderSectionBlock("cv_treat", "📥 Demandes à traiter", activeRequests.length, toTreatHtml, "in", !!collapsedMap.cv_treat)}${renderSectionBlock("cv_ongoing", "🚚 Convois en cours", partialRequests.length + ongoingDirectConvoys.length, ongoingHtml, "out", !!collapsedMap.cv_ongoing)}${renderSectionBlock("cv_create", "➕ Demander des ressources", "", createFormHtml, "hunt", !!collapsedMap.cv_create)}${lastCommerceMessage ? `<div class="fmz-gb-msg ${lastCommerceMessage.startsWith("⚠️") || lastCommerceMessage.startsWith("🔒") ? "warn" : ""}">${esc(lastCommerceMessage)}</div>` : ""}`;
+    const activeRequests = convoyRequests.filter((r) => r.status !== "done");
+    const openCount = activeRequests.length;
+    const partialRequests = activeRequests.filter((r) => isPartialRequest(r));
+    const ongoingDirectConvoys = getOngoingDirectConvoys(now);
+    const ongoingTotal = partialRequests.length + ongoingDirectConvoys.length;
+
+    const toTreatHtml = !activeRequests.length
+      ? `<div class="fmz-gb-empty">Aucune demande ouverte à traiter.</div>`
+      : activeRequests
+          .slice()
+          .sort((a, b) => a.createdAt - b.createdAt)
+          .map((r) => {
+            const rem = reqRemaining(r);
+            const del = reqDelivered(r);
+            const ownReq = isOwnRequest(r, devUser);
+            const dr = convoyDrafts[r.id] || {};
+            const wVal = dr.wood !== undefined ? dr.wood : rem.wood || 0;
+            const aVal = dr.apples !== undefined ? dr.apples : rem.apples || 0;
+            const hasDelivered = del.wood > 0 || del.apples > 0;
+            const totalReq = (Number(r.wood) || 0) + (Number(r.apples) || 0);
+            const totalDel = (Number(del.wood) || 0) + (Number(del.apples) || 0);
+            const pctDone = totalReq > 0 ? Math.min(100, Math.round((totalDel / totalReq) * 100)) : 0;
+
+            const statusText = hasDelivered
+              ? `Livré 🪵 ${formatNumber(del.wood)} · 🍎 ${formatNumber(del.apples)} (${pctDone}%) / Reste 🪵 ${formatNumber(rem.wood)} · 🍎 ${formatNumber(rem.apples)}`
+              : `Ouverte · Reste 🪵 ${formatNumber(rem.wood)} · 🍎 ${formatNumber(rem.apples)}`;
+
+            const progHtml = hasDelivered
+              ? `<div class="fmz-gb-prog"><span style="width:${pctDone}%"></span></div>`
+              : "";
+
+            const actionBlock = ownReq
+              ? `<div class="fmz-gb-sub" style="color:#fca5a5">Votre demande personnelle</div>`
+              : `
+                <div class="fmz-gb-grid2">
+                  ${
+                    rem.wood > 0
+                      ? `<div><label class="fmz-gb-lbl">🪵 Bois (reste ${formatNumber(rem.wood)})</label><input class="fmz-gb-inp" data-cv-df="wood" data-cv-did="${esc(r.id)}" data-cv-max="${rem.wood}" type="number" min="0" max="${rem.wood}" value="${esc(wVal)}"></div>`
+                      : ""
+                  }
+                  ${
+                    rem.apples > 0
+                      ? `<div><label class="fmz-gb-lbl">🍎 Pommes (reste ${formatNumber(rem.apples)})</label><input class="fmz-gb-inp" data-cv-df="apples" data-cv-did="${esc(r.id)}" data-cv-max="${rem.apples}" type="number" min="0" max="${rem.apples}" value="${esc(aVal)}"></div>`
+                      : ""
+                  }
+                </div>
+                <div class="fmz-gb-actions">
+                  <button class="fmz-gb-btn" data-cv-act="half" data-cv-id="${esc(r.id)}" type="button">50%</button>
+                  <button class="fmz-gb-btn accent" data-cv-act="max" data-cv-id="${esc(r.id)}" type="button">Max</button>
+                  <button class="fmz-gb-btn primary" data-cv-act="send" data-cv-id="${esc(r.id)}" type="button">🚚 Lancer</button>
+                </div>
+              `;
+
+            return `
+              <div class="fmz-gb-row" data-cv-card="${esc(r.id)}">
+                <div class="fmz-gb-row-top">
+                  <span><b>${esc(playerDisplayName(r.player))}</b> · 🪵 ${formatNumber(r.wood)} · 🍎 ${formatNumber(r.apples)}</span>
+                </div>
+                <div class="fmz-gb-tdc">${esc(statusText)}</div>
+                ${progHtml}
+                ${r.note ? `<div class="fmz-gb-sub">${esc(r.note)}</div>` : ""}
+                ${actionBlock}
+              </div>
+            `;
+          })
+          .join("");
+
+    const partialRows = partialRequests
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map((r) => {
+        const activeArr = getActiveDeliveryArrivalAt(r, now);
+        const leftSec = activeArr > 0 ? Math.max(0, Math.ceil((activeArr - now) / 1000)) : 0;
+        const del = reqDelivered(r);
+        const rem = reqRemaining(r);
+        const totalReq = (Number(r.wood) || 0) + (Number(r.apples) || 0);
+        const totalDel = (Number(del.wood) || 0) + (Number(del.apples) || 0);
+        const pct = totalReq > 0 ? Math.min(100, Math.round((totalDel / totalReq) * 100)) : 0;
+        const lastBy = r.deliveries && r.deliveries.length ? r.deliveries[r.deliveries.length - 1].by : "";
+
+        return `
+          <div class="fmz-gb-row">
+            <div class="fmz-gb-row-top">
+              <span><b>${esc(playerDisplayName(r.player))}</b>${lastBy ? ` ← ${esc(playerDisplayName(lastBy))}` : ""}</span>
+              ${
+                activeArr > 0
+                  ? `<span class="fmz-gb-cd" data-cd="${activeArr}">${formatDuration(leftSec)}</span>`
+                  : `<span class="fmz-gb-cd">${pct}%</span>`
+              }
+            </div>
+            <div class="fmz-gb-tdc">Livré 🪵 ${formatNumber(del.wood)} · 🍎 ${formatNumber(del.apples)} (${pct}%) / Reste 🪵 ${formatNumber(rem.wood)} · 🍎 ${formatNumber(rem.apples)}</div>
+            <div class="fmz-gb-prog"><span style="width:${pct}%"></span></div>
+          </div>
+        `;
+      });
+
+    const directRows = ongoingDirectConvoys
+      .sort((a, b) => Number(a.arrivalAt || 0) - Number(b.arrivalAt || 0))
+      .map((m) => {
+        const leftSec = Math.max(0, Math.ceil((Number(m.arrivalAt || 0) - now) / 1000));
+        const fromN = playerDisplayName((m.from && m.from.name) || m.createdBy || "Joueur");
+        const toN = playerDisplayName((m.to && m.to.name) || "Destinataire");
+        return `
+          <div class="fmz-gb-row">
+            <div class="fmz-gb-row-top">
+              <span><b>${esc(fromN)}</b> → <b>${esc(toN)}</b></span>
+              <span class="fmz-gb-cd" data-cd="${m.arrivalAt}">${formatDuration(leftSec)}</span>
+            </div>
+            <div class="fmz-gb-tdc">🪵 ${formatNumber(m.wood)} · 🍎 ${formatNumber(m.apples)}</div>
+          </div>
+        `;
+      });
+
+    const ongoingHtml = !ongoingTotal
+      ? `<div class="fmz-gb-empty">Aucun convoi en cours.</div>`
+      : partialRows.concat(directRows).join("");
+
+    const createFormHtml = `
+      <label class="fmz-gb-lbl">🪵 Bois demandé</label>
+      <input id="fmz-cv-wood" class="fmz-gb-inp" type="number" min="0" placeholder="0">
+      <label class="fmz-gb-lbl">🍎 Pommes demandées</label>
+      <input id="fmz-cv-apples" class="fmz-gb-inp" type="number" min="0" placeholder="0">
+      <label class="fmz-gb-lbl">Motif (obligatoire)</label>
+      <input id="fmz-cv-note" class="fmz-gb-inp" type="text" placeholder="Ex: ponte reine, bâtiment...">
+      <div class="fmz-gb-actions">
+        <button id="fmz-cv-create" class="fmz-gb-btn primary" type="button">➕ Envoyer la demande</button>
+      </div>
+    `;
+
+    const msgHtml = lastCommerceMessage
+      ? `<div class="fmz-gb-msg ${lastCommerceMessage.startsWith("⚠️") || lastCommerceMessage.startsWith("🔒") ? "warn" : ""}">${esc(lastCommerceMessage)}</div>`
+      : "";
+
+    return `
+      <div class="fmz-gb-head">
+        <b>🚚 Convois · ${esc(devUser)}</b>
+        <div class="fmz-gb-head-actions">
+          <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
+          <button id="fmz-gb-cv-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
+        </div>
+      </div>
+
+      <div class="fmz-gb-status-bar">
+        ${renderSyncStatusHtml()}
+        <a class="fmz-gb-link" href="/commerce.php">🛒 Page Commerce</a>
+      </div>
+
+      ${renderSectionBlock("cv_treat", "📥 Demandes à traiter", openCount, toTreatHtml, "in", !!collapsedMap.cv_treat)}
+      ${renderSectionBlock("cv_ongoing", "🚚 Convois en cours", ongoingTotal, ongoingHtml, "out", !!collapsedMap.cv_ongoing)}
+      ${renderSectionBlock("cv_create", "➕ Demander des ressources", "", createFormHtml, "hunt", !!collapsedMap.cv_create)}
+      ${msgHtml}
+    `;
   }
 
   function renderPlayersPageHtml(devUser, now) {
-    const key = normalizePseudo(selectedPlayerKey || devUser), tdcMap = readAllianceTdcMap(), knownKeys = getKnownAllianceKeys(), tdcEntry = key && tdcMap[key] ? tdcMap[key] : null;
-    const displayName = playerDisplayName((tdcEntry && tdcEntry.pseudo) || selectedPlayerKey || devUser), tdc = getPlayerTdc(displayName), va = getPlayerAttackSpeed(displayName), coords = getPlayerCoordinates(displayName), isMe = normalizePseudo(displayName) === normalizePseudo(devUser), atkEval = isMe ? null : evaluateTargetAttackability(displayName, devUser, now);
-    const activeHunts = getAllActiveHunts(now).filter((h) => normalizePseudo(h.player) === key), incomingAttacks = getAllAllianceAttacks(now).filter((a) => normalizePseudo(a.target) === key), outgoingAttacks = getAllAllianceAttacks(now).filter((a) => normalizePseudo(a.attacker) === key), convoySum = getConvoySummaryForUser(displayName, now);
-    const renderAttackRows = (list, emptyText) => !list.length ? `<div class="fmz-gb-empty">${esc(emptyText)}</div>` : list.slice().sort((x, y) => Number(x.arrivalAt || 0) - Number(y.arrivalAt || 0)).map((a) => renderAttackCardHtml(a, now, devUser)).join("");
-    const renderConvoyRows = (list, emptyText) => !list.length ? `<div class="fmz-gb-empty">${esc(emptyText)}</div>` : list.map((c) => `<div class="fmz-gb-row"><div class="fmz-gb-row-top"><span>🚚 <b>${esc(c.fromName)}</b> → <b>${esc(c.toName)}</b></span><span class="fmz-gb-cd" data-cd="${c.arrivalAt}">${formatDuration(Math.max(0, Math.ceil((Number(c.arrivalAt || 0) - now) / 1000)))}</span></div><div class="fmz-gb-sub">🪵 ${formatNumber(c.wood)} · 🍎 ${formatNumber(c.apples)}</div></div>`).join("");
-    const combatsTabHtml = `<div class="fmz-gb-summary"><div>📐 TDC : ${tdc && tdc > 0 ? `<b>${formatNumber(tdc)} cm²</b>` : `<span style="color:#94a3b8">Inconnu</span>`}</div><div>⚡ Vitesse d'attaque (VA) : ${va != null ? `<b>${va}</b>` : `<span style="color:#94a3b8">Non renseignée</span>`}</div><div>📍 Coordonnées : ${coords ? `<b>(${coords.x} ; ${coords.y})</b>` : `<span style="color:#94a3b8">Non renseignées</span>`}</div><div>🎯 Portée actuelle (50%–300%) : ${isMe ? `<span style="color:#94a3b8">Ton compte</span>` : atkEval && atkEval.attackable === true ? `<span style="color:#6ee7b7;font-weight:700">✓ Attaquable (${atkEval.ratioPct}%)</span>` : atkEval && atkEval.attackable === false ? `<span style="color:#fca5a5;font-weight:700">✕ Non attaquable (${atkEval.ratioPct}%)</span>` : `<span style="color:#94a3b8">${esc((atkEval && atkEval.reason) || "TDC manquant")}</span>`}</div><div>🕒 Portée à l'arrivée : ${isMe ? `<span style="color:#94a3b8">—</span>` : atkEval && atkEval.arrivalAttackable === true ? `<span style="color:#6ee7b7;font-weight:700">✓ À portée (${atkEval.arrivalRatioPct}%)</span>` : atkEval && atkEval.arrivalAttackable === false ? `<span style="color:#fca5a5;font-weight:700">✕ Hors portée (${atkEval.arrivalRatioPct}%)</span>` : `<span style="color:#94a3b8">${esc((atkEval && atkEval.arrivalReason) || "—")}</span>`}</div></div><div class="fmz-gb-sec danger"><div class="fmz-gb-sec-title"><span>⚔️ Attaques en cours sur ce joueur</span><span>${incomingAttacks.length}</span></div><div class="fmz-gb-sec-body">${renderAttackRows(incomingAttacks, `Aucune attaque en cours sur ${displayName}.`)}</div></div><div class="fmz-gb-sec danger"><div class="fmz-gb-sec-title"><span>🗡️ Attaque en cours par ce joueur</span><span>${outgoingAttacks.length}</span></div><div class="fmz-gb-sec-body">${renderAttackRows(outgoingAttacks, `Aucune attaque en cours par ${displayName}.`)}</div></div><div class="fmz-gb-sec hunt"><div class="fmz-gb-sec-title"><span>🏹 Chasse en cours de ce joueur</span><span>${activeHunts.length}</span></div><div class="fmz-gb-sec-body">${!activeHunts.length ? `<div class="fmz-gb-empty">Aucune chasse en cours pour ${esc(displayName)}.</div>` : activeHunts.slice().sort((x, y) => Number(x.arrivalAt || 0) - Number(y.arrivalAt || 0)).map((h) => renderHuntCardHtml(h, now)).join("")}</div></div>`;
-    const livraisonsTabHtml = `<div class="fmz-gb-sec in"><div class="fmz-gb-sec-title"><span>📥 Convois entrants</span><span>${(convoySum.incoming || []).length}</span></div><div class="fmz-gb-sec-body">${renderConvoyRows(convoySum.incoming || [], "Aucun convoi entrant.")}</div></div><div class="fmz-gb-sec out"><div class="fmz-gb-sec-title"><span>📤 Convois sortants</span><span>${(convoySum.outgoing || []).length}</span></div><div class="fmz-gb-sec-body">${renderConvoyRows(convoySum.outgoing || [], "Aucun convoi sortant.")}</div></div>`;
-    const selectorOptions = Array.from(new Set(DEFAULT_PLAYERS.map((p) => playerDisplayName(p.name)).concat(Object.entries(tdcMap).filter(([k, v]) => k && !k.startsWith("_") && knownKeys.has(normalizePseudo((v && v.pseudo) || k)) && v && v.pseudo).map(([, v]) => playerDisplayName(v.pseudo))).concat([displayName]))).sort((a, b) => a.localeCompare(b, "fr"));
-    return `<div class="fmz-gb-head"><b>👤 Page joueur · ${esc(displayName)}</b><div class="fmz-gb-head-actions"><button id="fmz-gb-refresh" class="fmz-gb-btn" type="button">🔄</button><button id="fmz-gb-pl-close" class="fmz-gb-btn" type="button">✕</button></div></div><div class="fmz-gb-status-bar">${renderSyncStatusHtml()}<select id="fmz-gb-player-select" class="fmz-gb-inp" style="width:auto;margin-top:0;padding:3px 7px;font-size:11px">${selectorOptions.map((pName) => `<option value="${esc(normalizePseudo(pName))}" ${normalizePseudo(pName) === key ? "selected" : ""}>${esc(pName)}</option>`).join("")}</select></div><div class="fmz-gb-tabs"><button class="fmz-gb-tab ${selectedPlayerTab !== "deliveries" ? "active" : ""}" data-player-tab="combats" type="button">Combats</button><button class="fmz-gb-tab ${selectedPlayerTab === "deliveries" ? "active" : ""}" data-player-tab="deliveries" type="button">Livraisons</button></div>${selectedPlayerTab === "deliveries" ? livraisonsTabHtml : combatsTabHtml}`;
-  }
+    const key = normalizePseudo(selectedPlayerKey || devUser);
+    const tdcMap = readAllianceTdcMap();
+    const knownKeys = getKnownAllianceKeys();
+    const tdcEntry = key && tdcMap[key] ? tdcMap[key] : null;
+    const rawName = (tdcEntry && tdcEntry.pseudo) || selectedPlayerKey || devUser;
+    const displayName = playerDisplayName(rawName);
+    const tdc = getPlayerTdc(displayName);
+    const va = getPlayerAttackSpeed(displayName);
+    const coords = getPlayerCoordinates(displayName);
 
-  function buildAuthDrawersHtml(devUser) {
-    const pseudoOptions = getAllianceMemberNamesSorted([devUser]);
-    const activeNorm = normalizePseudo(devUser);
-    let html = "";
+    const isMe = normalizePseudo(displayName) === normalizePseudo(devUser);
+    const atkEval = isMe ? null : evaluateTargetAttackability(displayName, devUser, now);
 
-    if (registerDrawerOpen) {
-      html += `
-        <div class="fmz-gb-account-box">
-          <div style="font-weight:700;color:#6ee7b7;font-size:12px">📝 Inscription (1ère connexion)</div>
-          <label class="fmz-gb-lbl">Pseudo préenregistré</label>
-          <select id="fmz-gb-reg-pseudo" class="fmz-gb-account-input" style="width:100%;margin-top:2px">
-            ${pseudoOptions.map((pName) => `<option value="${esc(pName)}" ${normalizePseudo(pName) === activeNorm ? "selected" : ""}>${esc(pName)}</option>`).join("")}
-          </select>
-          <label class="fmz-gb-lbl">Choisir un mot de passe (4 car. min)</label>
-          <input id="fmz-gb-reg-pass" class="fmz-gb-account-input" style="width:100%;margin-top:2px" type="password" placeholder="Mot de passe">
-          <div class="fmz-gb-actions">
-            <button id="fmz-gb-reg-submit" class="fmz-gb-btn primary" type="button">✓ Valider l'inscription</button>
-            <button id="fmz-gb-reg-cancel" class="fmz-gb-btn" type="button">Annuler</button>
-          </div>
+    const activeHunts = getAllActiveHunts(now).filter((h) => normalizePseudo(h.player) === key);
+    const incomingAttacks = getAllAllianceAttacks(now).filter(
+      (a) => normalizePseudo(a.target) === key
+    );
+    const outgoingAttacks = getAllAllianceAttacks(now).filter(
+      (a) => normalizePseudo(a.attacker) === key
+    );
+    const convoySum = getConvoySummaryForUser(displayName, now);
+    const incomingConvoys = convoySum.incoming || [];
+    const outgoingConvoys = convoySum.outgoing || [];
+
+    const tdcBadge =
+      tdc && tdc > 0
+        ? `<b>${formatNumber(tdc)} cm²</b>`
+        : `<span style="color:#94a3b8">Inconnu</span>`;
+
+    const vaBadge =
+      va != null
+        ? `<b>${va}</b>`
+        : `<span style="color:#94a3b8">Non renseignée</span>`;
+
+    const coordsBadge =
+      coords
+        ? `<b>(${coords.x} ; ${coords.y})</b>`
+        : `<span style="color:#94a3b8">Non renseignées</span>`;
+
+    const atkBadge = isMe
+      ? `<span style="color:#94a3b8">Ton compte</span>`
+      : atkEval && atkEval.attackable === true
+        ? `<span style="color:#6ee7b7;font-weight:700">✓ Attaquable (${atkEval.ratioPct}%)</span>`
+        : atkEval && atkEval.attackable === false
+          ? `<span style="color:#fca5a5;font-weight:700">✕ Non attaquable (${atkEval.ratioPct}%)</span>`
+          : `<span style="color:#94a3b8">${esc((atkEval && atkEval.reason) || "TDC manquant")}</span>`;
+
+    const arrivalBadge = isMe
+      ? `<span style="color:#94a3b8">—</span>`
+      : atkEval && atkEval.arrivalAttackable === true
+        ? `<span style="color:#6ee7b7;font-weight:700">✓ À portée (${atkEval.arrivalRatioPct}%)</span>`
+        : atkEval && atkEval.arrivalAttackable === false
+          ? `<span style="color:#fca5a5;font-weight:700">✕ Hors portée (${atkEval.arrivalRatioPct}%)</span>`
+          : `<span style="color:#94a3b8">${esc((atkEval && atkEval.arrivalReason) || "—")}</span>`;
+
+    const renderAttackRows = (list, emptyText) =>
+      !list.length
+        ? `<div class="fmz-gb-empty">${esc(emptyText)}</div>`
+        : list
+            .slice()
+            .sort((x, y) => Number(x.arrivalAt || 0) - Number(y.arrivalAt || 0))
+            .map((a) => renderAttackCardHtml(a, now, devUser))
+            .join("");
+
+    const huntsHtml = !activeHunts.length
+      ? `<div class="fmz-gb-empty">Aucune chasse en cours pour ${esc(displayName)}.</div>`
+      : activeHunts
+          .slice()
+          .sort((x, y) => Number(x.arrivalAt || 0) - Number(y.arrivalAt || 0))
+          .map((h) => renderHuntCardHtml(h, now))
+          .join("");
+
+    const renderConvoyRows = (list, emptyText) =>
+      !list.length
+        ? `<div class="fmz-gb-empty">${esc(emptyText)}</div>`
+        : list
+            .map((c) => {
+              const leftSec = Math.max(0, Math.ceil((Number(c.arrivalAt || 0) - now) / 1000));
+              return `
+                <div class="fmz-gb-row">
+                  <div class="fmz-gb-row-top">
+                    <span>🚚 <b>${esc(c.fromName)}</b> → <b>${esc(c.toName)}</b></span>
+                    <span class="fmz-gb-cd" data-cd="${c.arrivalAt}">${formatDuration(leftSec)}</span>
+                  </div>
+                  <div class="fmz-gb-sub">🪵 ${formatNumber(c.wood)} · 🍎 ${formatNumber(c.apples)}</div>
+                </div>
+              `;
+            })
+            .join("");
+
+    const combatsTabHtml = `
+      <div class="fmz-gb-summary">
+        <div>📐 TDC : ${tdcBadge}</div>
+        <div>⚡ Vitesse d'attaque (VA) : ${vaBadge}</div>
+        <div>📍 Coordonnées : ${coordsBadge}</div>
+        <div>🎯 Portée actuelle (50%–300%) : ${atkBadge}</div>
+        <div>🕒 Portée à l'arrivée : ${arrivalBadge}</div>
+      </div>
+
+      <div class="fmz-gb-sec danger">
+        <div class="fmz-gb-sec-title"><span>⚔️ Attaques en cours sur ce joueur</span><span>${incomingAttacks.length}</span></div>
+        <div class="fmz-gb-sec-body">${renderAttackRows(incomingAttacks, `Aucune attaque en cours sur ${displayName}.`)}</div>
+      </div>
+
+      <div class="fmz-gb-sec danger">
+        <div class="fmz-gb-sec-title"><span>🗡️ Attaque en cours par ce joueur</span><span>${outgoingAttacks.length}</span></div>
+        <div class="fmz-gb-sec-body">${renderAttackRows(outgoingAttacks, `Aucune attaque en cours par ${displayName}.`)}</div>
+      </div>
+
+      <div class="fmz-gb-sec hunt">
+        <div class="fmz-gb-sec-title"><span>🏹 Chasse en cours de ce joueur</span><span>${activeHunts.length}</span></div>
+        <div class="fmz-gb-sec-body">${huntsHtml}</div>
+      </div>
+    `;
+
+    const livraisonsTabHtml = `
+      <div class="fmz-gb-sec in">
+        <div class="fmz-gb-sec-title"><span>📥 Convois entrants</span><span>${incomingConvoys.length}</span></div>
+        <div class="fmz-gb-sec-body">${renderConvoyRows(incomingConvoys, "Aucun convoi entrant.")}</div>
+      </div>
+
+      <div class="fmz-gb-sec out">
+        <div class="fmz-gb-sec-title"><span>📤 Convois sortants</span><span>${outgoingConvoys.length}</span></div>
+        <div class="fmz-gb-sec-body">${renderConvoyRows(outgoingConvoys, "Aucun convoi sortant.")}</div>
+      </div>
+    `;
+
+    const selectorOptions = Array.from(
+      new Set(
+        DEFAULT_PLAYERS.map((p) => playerDisplayName(p.name))
+          .concat(
+            Object.entries(tdcMap)
+              .filter(([k, v]) => k && !k.startsWith("_") && knownKeys.has(normalizePseudo((v && v.pseudo) || k)) && v && v.pseudo)
+              .map(([, v]) => playerDisplayName(v.pseudo))
+          )
+          .concat([displayName])
+      )
+    ).sort((a, b) => a.localeCompare(b, "fr"));
+
+    const activeTab = selectedPlayerTab === "deliveries" ? "deliveries" : "combats";
+    const tabBodyHtml = activeTab === "deliveries" ? livraisonsTabHtml : combatsTabHtml;
+
+    return `
+      <div class="fmz-gb-head">
+        <b>👤 Page joueur · ${esc(displayName)}</b>
+        <div class="fmz-gb-head-actions">
+          <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
+          <button id="fmz-gb-pl-close" class="fmz-gb-btn" type="button" title="Fermer la fiche joueur">✕</button>
         </div>
-      `;
-    }
+      </div>
 
-    if (accountDrawerOpen && !isSessionLocked()) {
-      html += `
-        <div class="fmz-gb-account-box">
-          <div class="fmz-gb-sub" style="margin-top:0;color:#cbd5e1">Pseudo actif : <b>${esc(devUser)}</b></div>
-          <div class="fmz-gb-account-row">
-            <select id="fmz-gb-pseudo-input" class="fmz-gb-account-input">
-              ${pseudoOptions.map((pName) => `<option value="${esc(pName)}" ${normalizePseudo(pName) === activeNorm ? "selected" : ""}>${esc(pName)}</option>`).join("")}
-            </select>
-            <button id="fmz-gb-pseudo-save" class="fmz-gb-btn primary" type="button">OK</button>
-          </div>
-        </div>
-      `;
-    }
+      <div class="fmz-gb-status-bar">
+        ${renderSyncStatusHtml()}
+        <select id="fmz-gb-player-select" class="fmz-gb-inp" style="width:auto;margin-top:0;padding:3px 7px;font-size:11px">
+          ${selectorOptions
+            .map(
+              (pName) =>
+                `<option value="${esc(normalizePseudo(pName))}" ${normalizePseudo(pName) === key ? "selected" : ""}>${esc(pName)}</option>`
+            )
+            .join("")}
+        </select>
+      </div>
 
-    if (authFeedbackMessage) {
-      html += `<div class="fmz-gb-msg ${authFeedbackMessage.startsWith("⚠️") ? "warn" : ""}" style="margin-bottom:7px">${esc(authFeedbackMessage)}</div>`;
-    }
+      <div class="fmz-gb-tabs">
+        <button class="fmz-gb-tab ${activeTab === "combats" ? "active" : ""}" data-player-tab="combats" type="button">Combats</button>
+        <button class="fmz-gb-tab ${activeTab === "deliveries" ? "active" : ""}" data-player-tab="deliveries" type="button">Livraisons</button>
+      </div>
 
-    return html;
+      ${tabBodyHtml}
+    `;
   }
 
   function renderGlobalBubble(forceRender = false) {
     if (!ensureContainersAttached()) return;
     injectGlobalBubbleStyles();
 
-    const leftDock = document.getElementById("fmz-gb-left-dock"), root = document.getElementById("fmz-gb-root"), now = Date.now(), devUser = getDevUser(), collapsedMap = getCollapsedSections();
-    const myAttacks = getOutgoingAttacksForCurrentUser(now), myHunts = getAllActiveHunts(now).filter((h) => samePseudo(h.player, devUser)), myConvoys = getConvoySummaryForUser(devUser, now), myConvoyTotal = myConvoys.incoming.length + myConvoys.outgoing.length;
-    const allAllianceAttacks = getAllAllianceAttacks(now), incomingToMe = getIncomingAttacksForCurrentUser(), hasUrgentIncoming = incomingToMe.some((a) => (Number(a.arrivalAt || 0) - now) <= 30 * 60 * 1000), openConvoyRequestsCount = convoyRequests.filter((r) => r.status !== "done").length;
-    const domeOpen = isGlobalBubbleOpen(), convoyOpen = isConvoyBubbleOpen(), allianceOpen = isAllianceBubbleOpen(), statsOpen = isStatsBubbleOpen(), playersOpen = isPlayersBubbleOpen();
+    const leftDock = document.getElementById("fmz-gb-left-dock");
+    const root = document.getElementById("fmz-gb-root");
+    const now = Date.now();
+    const devUser = getDevUser();
+    const collapsedMap = getCollapsedSections();
 
-    const leftDockSig = [devUser, statsOpen ? "1" : "0", playersOpen ? "1" : "0", selectedPlayerKey, selectedPlayerTab, allAllianceAttacks.length, getAllActiveHunts(now).length, getOngoingDirectConvoys(now).length, convoyRequests.length, syncStatus.state, syncStatus.label, updateAvailableInfo.available ? "1" : "0", updateAvailableInfo.remoteVersion].join("|");
+    const myAttacks = getOutgoingAttacksForCurrentUser(now);
+    const myHunts = getAllActiveHunts(now).filter((h) => samePseudo(h.player, devUser));
+    const myConvoys = getConvoySummaryForUser(devUser, now);
+    const myConvoyTotal = myConvoys.incoming.length + myConvoys.outgoing.length;
+
+    const allAllianceAttacks = getAllAllianceAttacks(now);
+    const incomingToMe = getIncomingAttacksForCurrentUser();
+    const hasUrgentIncoming = incomingToMe.some((a) => (Number(a.arrivalAt || 0) - now) <= 30 * 60 * 1000);
+    const openConvoyRequestsCount = convoyRequests.filter((r) => r.status !== "done").length;
+
+    const domeOpen = isGlobalBubbleOpen();
+    const convoyOpen = isConvoyBubbleOpen();
+    const allianceOpen = isAllianceBubbleOpen();
+    const statsOpen = isStatsBubbleOpen();
+    const playersOpen = isPlayersBubbleOpen();
+
+    const leftDockSig = [
+      devUser,
+      statsOpen ? "1" : "0",
+      playersOpen ? "1" : "0",
+      selectedPlayerKey,
+      selectedPlayerTab,
+      allAllianceAttacks.length,
+      getAllActiveHunts(now).length,
+      getOngoingDirectConvoys(now).length,
+      convoyRequests.length,
+      syncStatus.state,
+      syncStatus.label,
+      updateAvailableInfo.available ? "1" : "0",
+      updateAvailableInfo.remoteVersion,
+      getStoredToken() ? "1" : "0"
+    ].join("|");
+
     if (forceRender || leftDockSig !== lastLeftDockSig) {
       lastLeftDockSig = leftDockSig;
-      leftDock.innerHTML = `${playersOpen ? `<div id="fmz-gb-card" class="fmz-gb-card fmz-player-page fmz-hud-enter">${renderPlayersPageHtml(devUser, now)}</div>` : ""}${statsOpen && !playersOpen ? `<div id="fmz-gb-card" class="fmz-gb-card fmz-hud-enter">${buildStatsBubbleHtml(devUser, now, collapsedMap)}</div>` : ""}${buildUpdateLinkHtml()}<div class="fmz-gb-dock"><button id="fmz-gb-st-fab" class="fmz-gb-fab stats ${statsOpen ? "active" : ""}" type="button"><span>📊 ${OWN_ALLIANCE_TAG}</span></button><button id="fmz-gb-pl-fab" class="fmz-gb-fab players ${playersOpen ? "active" : ""}" type="button"><span>👤 Joueur</span></button></div>`;
+
+      const playerCardHtml = playersOpen
+        ? `<div id="fmz-gb-card" class="fmz-gb-card fmz-player-page fmz-hud-enter">${renderPlayersPageHtml(devUser, now)}</div>`
+        : "";
+
+      const statsCardHtml =
+        statsOpen && !playersOpen
+          ? `<div id="fmz-gb-card" class="fmz-gb-card fmz-hud-enter">${buildStatsBubbleHtml(devUser, now, collapsedMap)}</div>`
+          : "";
+
+      leftDock.innerHTML = `
+        ${playerCardHtml}
+        ${statsCardHtml}
+        <div class="fmz-gb-top-row">${buildAuthFabHtml()}${buildUpdateLinkHtml()}</div>
+        <div class="fmz-gb-dock">
+          <button id="fmz-gb-st-fab" class="fmz-gb-fab stats ${statsOpen ? "active" : ""}" type="button" title="Tableau de bord ${OWN_ALLIANCE_TAG}">
+            <span>📊 ${OWN_ALLIANCE_TAG}</span>
+          </button>
+          <button id="fmz-gb-pl-fab" class="fmz-gb-fab players ${playersOpen ? "active" : ""}" type="button" title="Fiche joueur (${esc(devUser)})">
+            <span>👤 Joueur</span>
+          </button>
+        </div>
+      `;
     }
 
     const domeCount = myAttacks.length + myHunts.length + myConvoyTotal;
+
     let cardHtml = "";
     if (!playersOpen) {
       if (domeOpen) {
-        cardHtml = `<div id="fmz-gb-card" class="fmz-gb-card fmz-hud-enter"><div class="fmz-gb-head"><b>🏛️ Dôme · ${esc(devUser)}</b><div class="fmz-gb-head-actions">${!isSessionLocked() ? `<button id="fmz-gb-register-btn" class="fmz-gb-btn accent" type="button">Inscription</button><button id="fmz-gb-account-btn" class="fmz-gb-btn" type="button">👤</button>` : ""}<button id="fmz-gb-refresh" class="fmz-gb-btn" type="button">🔄</button><button id="fmz-gb-close" class="fmz-gb-btn" type="button">_</button></div></div><div class="fmz-gb-status-bar">${renderSyncStatusHtml()}<a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.siteUrl)}" target="_blank" rel="noopener noreferrer">🌐 Site</a></div>${buildAuthDrawersHtml(devUser)}${renderSectionBlock("dome_hunts", "🏹 Mes chasses", myHunts.length, !myHunts.length ? `<div class="fmz-gb-empty">Aucune chasse en cours.</div>` : myHunts.slice().sort((x, y) => Number(x.arrivalAt || 0) - Number(y.arrivalAt || 0)).map((h) => renderHuntCardHtml(h, now)).join(""), "hunt", !!collapsedMap.dome_hunts)}${renderSectionBlock("dome_attacks", "⚔️ Mes attaques", myAttacks.length, !myAttacks.length ? `<div class="fmz-gb-empty">Aucune attaque envoyée en cours.</div>` : myAttacks.slice().sort((x, y) => Number(x.arrivalAt || 0) - Number(y.arrivalAt || 0)).map((a) => renderAttackCardHtml(a, now, devUser)).join(""), "danger", !!collapsedMap.dome_attacks)}${renderSectionBlock("dome_convoys", "🚚 Mes convois", myConvoyTotal, !myConvoyTotal ? `<div class="fmz-gb-empty">Aucun convoi en cours.</div>` : myConvoys.incoming.concat(myConvoys.outgoing).map((c) => `<div class="fmz-gb-row"><div class="fmz-gb-row-top"><span>🚚 <b>${esc(c.fromName)}</b> → <b>${esc(c.toName)}</b></span><span class="fmz-gb-cd" data-cd="${c.arrivalAt}">${formatDuration(Math.max(0, Math.ceil((Number(c.arrivalAt || 0) - now) / 1000)))}</span></div><div class="fmz-gb-sub">🪵 ${formatNumber(c.wood)} · 🍎 ${formatNumber(c.apples)}</div></div>`).join(""), "in", !!collapsedMap.dome_convoys)}</div>`;
+        const accountBoxHtml =
+          false
+            ? `
+              <div class="fmz-gb-account-box">
+                <div class="fmz-gb-sub" style="margin-top:0;color:#cbd5e1">Pseudo actif : <b>${esc(devUser)}</b></div>
+                <div class="fmz-gb-account-row">
+                  <input id="fmz-gb-pseudo-input" class="fmz-gb-account-input" type="text" value="${esc(devUser)}" placeholder="Ton pseudo">
+                  <button id="fmz-gb-pseudo-save" class="fmz-gb-btn primary" type="button">OK</button>
+                </div>
+              </div>
+            `
+            : "";
+
+        const attacksHtml = !myAttacks.length
+          ? `<div class="fmz-gb-empty">Aucune attaque envoyée en cours.</div>`
+          : myAttacks
+              .slice()
+              .sort((x, y) => Number(x.arrivalAt || 0) - Number(y.arrivalAt || 0))
+              .map((a) => renderAttackCardHtml(a, now, devUser))
+              .join("");
+
+        const huntsHtml = !myHunts.length
+          ? `<div class="fmz-gb-empty">Aucune chasse en cours.</div>`
+          : myHunts
+              .slice()
+              .sort((x, y) => Number(x.arrivalAt || 0) - Number(y.arrivalAt || 0))
+              .map((h) => renderHuntCardHtml(h, now))
+              .join("");
+
+        const convoysHtml = !myConvoyTotal
+          ? `<div class="fmz-gb-empty">Aucun convoi en cours.</div>`
+          : myConvoys.incoming
+              .concat(myConvoys.outgoing)
+              .map((c) => {
+                const leftSec = Math.max(0, Math.ceil((Number(c.arrivalAt || 0) - now) / 1000));
+                return `
+                  <div class="fmz-gb-row">
+                    <div class="fmz-gb-row-top">
+                      <span>🚚 <b>${esc(c.fromName)}</b> → <b>${esc(c.toName)}</b></span>
+                      <span class="fmz-gb-cd" data-cd="${c.arrivalAt}">${formatDuration(leftSec)}</span>
+                    </div>
+                    <div class="fmz-gb-sub">🪵 ${formatNumber(c.wood)} · 🍎 ${formatNumber(c.apples)}</div>
+                  </div>
+                `;
+              })
+              .join("");
+
+        cardHtml = `
+          <div id="fmz-gb-card" class="fmz-gb-card fmz-hud-enter">
+            <div class="fmz-gb-head">
+              <b>🏛️ Dôme · ${esc(devUser)}</b>
+              <div class="fmz-gb-head-actions">
+                <button id="fmz-gb-account-btn" class="fmz-gb-btn" type="button" title="Compte : connexion, inscription, déconnexion">🔐</button>
+                <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
+                <button id="fmz-gb-close" class="fmz-gb-btn" type="button" title="Réduire">_</button>
+              </div>
+            </div>
+            <div class="fmz-gb-status-bar">
+              ${renderSyncStatusHtml()}
+            </div>
+            ${accountBoxHtml}
+            ${renderSectionBlock("dome_hunts", "🏹 Mes chasses", myHunts.length, huntsHtml, "hunt", !!collapsedMap.dome_hunts)}
+            ${renderSectionBlock("dome_attacks", "⚔️ Mes attaques", myAttacks.length, attacksHtml, "danger", !!collapsedMap.dome_attacks)}
+            ${renderSectionBlock("dome_convoys", "🚚 Mes convois", myConvoyTotal, convoysHtml, "in", !!collapsedMap.dome_convoys)}
+          </div>
+        `;
       } else if (allianceOpen) {
         cardHtml = `<div id="fmz-gb-card" class="fmz-gb-card fmz-hud-enter">${buildAllianceBubbleHtml(devUser, now, collapsedMap)}</div>`;
       } else if (convoyOpen) {
@@ -2084,16 +5193,77 @@
       }
     }
 
-    const isTypingInCard = Array.from(document.querySelectorAll("#fmz-gb-card input, #fmz-gb-card textarea, #fmz-gb-card select")).some((el) => document.activeElement === el);
-    const rootSig = [devUser, domeOpen ? "1" : "0", convoyOpen ? "1" : "0", allianceOpen ? "1" : "0", playersOpen ? "1" : "0", accountDrawerOpen ? "1" : "0", registerDrawerOpen ? "1" : "0", authFeedbackMessage, domeCount, allAllianceAttacks.length, openConvoyRequestsCount, hasUrgentIncoming ? "1" : "0", syncStatus.state, syncStatus.label, updateAvailableInfo.available ? "1" : "0", updateAvailableInfo.remoteVersion, lastCommerceMessage].join("|");
+    const activeInputs = Array.from(document.querySelectorAll("#fmz-gb-card input, #fmz-gb-card textarea, #fmz-gb-card select"));
+    const isTypingInCard = activeInputs.some((el) => document.activeElement === el);
+
+    const rootSig = [
+      devUser,
+      domeOpen ? "1" : "0",
+      convoyOpen ? "1" : "0",
+      allianceOpen ? "1" : "0",
+      playersOpen ? "1" : "0",
+      accountDrawerOpen ? "1" : "0",
+      allianceAttackFilter,
+      allianceAttackSort,
+      domeCount,
+      allAllianceAttacks.length,
+      openConvoyRequestsCount,
+      hasUrgentIncoming ? "1" : "0",
+      syncStatus.state,
+      syncStatus.label,
+      updateAvailableInfo.available ? "1" : "0",
+      updateAvailableInfo.remoteVersion,
+      lastCommerceMessage
+    ].join("|");
+
     if (!isTypingInCard && (forceRender || rootSig !== lastRootSig)) {
       lastRootSig = rootSig;
-      root.innerHTML = `${cardHtml}<div class="fmz-gb-dock"><button id="fmz-gb-al-fab" class="fmz-gb-fab alliance ${allianceOpen ? "active" : ""} ${hasUrgentIncoming ? "alert" : ""}" type="button"><span>🛡️ Attaques</span><span class="fmz-gb-pill">${allAllianceAttacks.length}</span></button><button id="fmz-gb-cv-fab" class="fmz-gb-fab convoy ${convoyOpen ? "active" : ""}" type="button"><span>🚚 Convois</span><span class="fmz-gb-pill">${openConvoyRequestsCount}</span></button><button id="fmz-gb-fab" class="fmz-gb-fab ${domeOpen ? "active" : ""}" type="button"><span>🏛️ Dôme</span><span class="fmz-gb-pill">${domeCount}</span></button></div>`;
+      root.innerHTML = `
+        ${cardHtml}
+        <div class="fmz-gb-dock">
+          <button id="fmz-gb-al-fab" class="fmz-gb-fab alliance ${allianceOpen ? "active" : ""} ${hasUrgentIncoming ? "alert" : ""}" type="button" title="Attaques alliance">
+            <span>🛡️ Attaques</span>
+            <span class="fmz-gb-pill">${allAllianceAttacks.length}</span>
+          </button>
+          <button id="fmz-gb-cv-fab" class="fmz-gb-fab convoy ${convoyOpen ? "active" : ""}" type="button" title="Convois">
+            <span>🚚 Convois</span>
+            <span class="fmz-gb-pill">${openConvoyRequestsCount}</span>
+          </button>
+          <button id="fmz-gb-fab" class="fmz-gb-fab ${domeOpen ? "active" : ""}" type="button" title="Dôme">
+            <span>🏛️ Dôme</span>
+            <span class="fmz-gb-pill">${domeCount}</span>
+          </button>
+        </div>
+      `;
+
+      const alFab = document.getElementById("fmz-gb-al-fab");
+      const cvFab = document.getElementById("fmz-gb-cv-fab");
+      const dmFab = document.getElementById("fmz-gb-fab");
+      if (prevPillCounts.alliance !== null && allAllianceAttacks.length > prevPillCounts.alliance && alFab) {
+        alFab.classList.remove("fmz-pill-pop");
+        void alFab.offsetWidth;
+        alFab.classList.add("fmz-pill-pop");
+      }
+      if (prevPillCounts.convoy !== null && openConvoyRequestsCount > prevPillCounts.convoy && cvFab) {
+        cvFab.classList.remove("fmz-pill-pop");
+        void cvFab.offsetWidth;
+        cvFab.classList.add("fmz-pill-pop");
+      }
+      if (prevPillCounts.dome !== null && domeCount > prevPillCounts.dome && dmFab) {
+        dmFab.classList.remove("fmz-pill-pop");
+        void dmFab.offsetWidth;
+        dmFab.classList.add("fmz-pill-pop");
+      }
+      prevPillCounts.alliance = allAllianceAttacks.length;
+      prevPillCounts.convoy = openConvoyRequestsCount;
+      prevPillCounts.dome = domeCount;
     }
 
     document.querySelectorAll("[data-cd]").forEach((el) => {
-      const sec = Math.max(0, Math.ceil((Number(el.getAttribute("data-cd") || 0) - now) / 1000));
-      el.textContent = (el.textContent && el.textContent.startsWith("⏳") ? "⏳ " : "") + formatDuration(sec);
+      const targetMs = Number(el.getAttribute("data-cd") || 0);
+      const sec = Math.max(0, Math.ceil((targetMs - now) / 1000));
+      const prefix = el.textContent && el.textContent.startsWith("⏳") ? "⏳ " : "";
+      el.textContent = prefix + formatDuration(sec);
     });
   }
 
@@ -2103,170 +5273,359 @@
 
     const secHeader = target.closest("[data-toggle-sec]");
     if (secHeader && secHeader.closest("#fmz-gb-card")) {
-      const secKey = secHeader.getAttribute("data-toggle-sec"), nowCollapsed = toggleSectionCollapsed(secKey), secEl = secHeader.closest(".fmz-gb-sec");
-      if (secEl) { secEl.classList.toggle("collapsed", nowCollapsed); const arrow = secHeader.querySelector(".fmz-gb-sec-arrow"); if (arrow) arrow.textContent = nowCollapsed ? "▸" : "▾"; }
-      return;
-    }
-
-    if (target.closest("[data-al-filter]") && target.closest("#fmz-gb-card")) { allianceAttackFilter = target.closest("[data-al-filter]").getAttribute("data-al-filter") || "all"; renderGlobalBubble(true); return; }
-    if (target.closest("[data-dashboard-player]") && target.closest("#fmz-gb-card")) { selectedPlayerKey = target.closest("[data-dashboard-player]").getAttribute("data-dashboard-player") || normalizePseudo(getDevUser()); selectedPlayerTab = "combats"; setPlayersBubbleOpen(true); renderGlobalBubble(true); return; }
-    if (target.closest("[data-player-tab]") && target.closest("#fmz-gb-card")) { selectedPlayerTab = target.closest("[data-player-tab]").getAttribute("data-player-tab") || "combats"; renderGlobalBubble(true); return; }
-
-    if (target.closest("#fmz-gb-st-fab")) { const next = !isStatsBubbleOpen(); setStatsBubbleOpen(next); if (next) { setPlayersBubbleOpen(false); setGlobalBubbleOpen(false); setConvoyBubbleOpen(false); setAllianceBubbleOpen(false); } renderGlobalBubble(true); return; }
-    if (target.closest("#fmz-gb-st-close")) { setStatsBubbleOpen(false); renderGlobalBubble(true); return; }
-    if (target.closest("#fmz-gb-pl-fab")) { const next = !isPlayersBubbleOpen(); setPlayersBubbleOpen(next); if (next) { if (!selectedPlayerKey) selectedPlayerKey = normalizePseudo(getDevUser()); setStatsBubbleOpen(false); setGlobalBubbleOpen(false); setConvoyBubbleOpen(false); setAllianceBubbleOpen(false); } renderGlobalBubble(true); return; }
-    if (target.closest("#fmz-gb-pl-close")) { setPlayersBubbleOpen(false); renderGlobalBubble(true); return; }
-    if (target.closest("#fmz-gb-fab")) { const next = !isGlobalBubbleOpen(); setGlobalBubbleOpen(next); if (next) { setPlayersBubbleOpen(false); setStatsBubbleOpen(false); setConvoyBubbleOpen(false); setAllianceBubbleOpen(false); } renderGlobalBubble(true); return; }
-    if (target.closest("#fmz-gb-close")) { setGlobalBubbleOpen(false); accountDrawerOpen = false; registerDrawerOpen = false; renderGlobalBubble(true); return; }
-    if (target.closest("#fmz-gb-al-fab")) { const next = !isAllianceBubbleOpen(); setAllianceBubbleOpen(next); if (next) { setPlayersBubbleOpen(false); setStatsBubbleOpen(false); setGlobalBubbleOpen(false); setConvoyBubbleOpen(false); } renderGlobalBubble(true); return; }
-    if (target.closest("#fmz-gb-al-close")) { setAllianceBubbleOpen(false); renderGlobalBubble(true); return; }
-    if (target.closest("#fmz-gb-cv-fab")) { const next = !isConvoyBubbleOpen(); setConvoyBubbleOpen(next); if (next) { setPlayersBubbleOpen(false); setStatsBubbleOpen(false); setGlobalBubbleOpen(false); setAllianceBubbleOpen(false); } renderGlobalBubble(true); return; }
-    if (target.closest("#fmz-gb-cv-close")) { setConvoyBubbleOpen(false); renderGlobalBubble(true); return; }
-
-    if (target.closest("#fmz-gb-register-btn")) {
-      if (!isSessionLocked()) {
-        registerDrawerOpen = !registerDrawerOpen;
-        if (registerDrawerOpen) accountDrawerOpen = false;
-        authFeedbackMessage = "";
-        renderGlobalBubble(true);
+      const secKey = secHeader.getAttribute("data-toggle-sec");
+      const nowCollapsed = toggleSectionCollapsed(secKey);
+      const secEl = secHeader.closest(".fmz-gb-sec");
+      if (secEl) {
+        secEl.classList.toggle("collapsed", nowCollapsed);
+        const arrow = secHeader.querySelector(".fmz-gb-sec-arrow");
+        if (arrow) arrow.textContent = nowCollapsed ? "▸" : "▾";
       }
       return;
     }
 
-    if (target.closest("#fmz-gb-reg-cancel")) {
-      registerDrawerOpen = false;
-      authFeedbackMessage = "";
+    const filterBtn = target.closest("[data-al-filter]");
+    if (filterBtn && filterBtn.closest("#fmz-gb-card")) {
+      allianceAttackFilter = filterBtn.getAttribute("data-al-filter") || "all";
       renderGlobalBubble(true);
       return;
     }
 
-    if (target.closest("#fmz-gb-reg-submit")) {
-      const pEl = document.getElementById("fmz-gb-reg-pseudo");
-      const pwEl = document.getElementById("fmz-gb-reg-pass");
-      registerAccountOnWorker(pEl ? pEl.value : getDevUser(), pwEl ? pwEl.value : "");
+    const dashPlayerBtn = target.closest("[data-dashboard-player]");
+    if (dashPlayerBtn && dashPlayerBtn.closest("#fmz-gb-card")) {
+      selectedPlayerKey = dashPlayerBtn.getAttribute("data-dashboard-player") || normalizePseudo(getDevUser());
+      selectedPlayerTab = "combats";
+      setPlayersBubbleOpen(true);
+      renderGlobalBubble(true);
       return;
     }
 
-    if (target.closest("#fmz-gb-account-btn")) {
-      if (!isSessionLocked()) {
-        accountDrawerOpen = !accountDrawerOpen;
-        if (accountDrawerOpen) registerDrawerOpen = false;
-        renderGlobalBubble(true);
+    const playerTabBtn = target.closest("[data-player-tab]");
+    if (playerTabBtn && playerTabBtn.closest("#fmz-gb-card")) {
+      selectedPlayerTab = playerTabBtn.getAttribute("data-player-tab") || "combats";
+      renderGlobalBubble(true);
+      return;
+    }
+
+    const bldgHubTabBtn = target.closest("[data-bldg-hub-tab]");
+    if (bldgHubTabBtn && bldgHubTabBtn.closest("#fmz-gb-card")) {
+      buildingHubTab = bldgHubTabBtn.getAttribute("data-bldg-hub-tab") || "buildings";
+      renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.closest("#fmz-gb-st-fab")) {
+      const next = !isStatsBubbleOpen();
+      setStatsBubbleOpen(next);
+      if (next) {
+        setPlayersBubbleOpen(false);
+        setGlobalBubbleOpen(false);
+        setConvoyBubbleOpen(false);
+        setAllianceBubbleOpen(false);
       }
+      renderGlobalBubble(true);
       return;
     }
 
-    if (target.closest("#fmz-gb-pseudo-save")) {
-      const inp = document.getElementById("fmz-gb-pseudo-input");
-      if (inp) setDevUser(inp.value);
+    if (target.closest("#fmz-gb-st-close")) {
+      setStatsBubbleOpen(false);
+      renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.closest("#fmz-gb-pl-fab")) {
+      const next = !isPlayersBubbleOpen();
+      setPlayersBubbleOpen(next);
+      if (next) {
+        if (!selectedPlayerKey) selectedPlayerKey = normalizePseudo(getDevUser());
+        setStatsBubbleOpen(false);
+        setGlobalBubbleOpen(false);
+        setConvoyBubbleOpen(false);
+        setAllianceBubbleOpen(false);
+      }
+      renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.closest("#fmz-gb-pl-close")) {
+      setPlayersBubbleOpen(false);
+      renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.closest("#fmz-gb-fab")) {
+      const next = !isGlobalBubbleOpen();
+      setGlobalBubbleOpen(next);
+      if (next) {
+        setPlayersBubbleOpen(false);
+        setStatsBubbleOpen(false);
+        setConvoyBubbleOpen(false);
+        setAllianceBubbleOpen(false);
+      }
+      renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.closest("#fmz-gb-close")) {
+      setGlobalBubbleOpen(false);
       accountDrawerOpen = false;
       renderGlobalBubble(true);
-      pullFromWorker(true).then(() => renderGlobalBubble(true));
+      return;
+    }
+
+    if (target.closest("#fmz-gb-al-fab")) {
+      const next = !isAllianceBubbleOpen();
+      setAllianceBubbleOpen(next);
+      if (next) {
+        setPlayersBubbleOpen(false);
+        setStatsBubbleOpen(false);
+        setGlobalBubbleOpen(false);
+        setConvoyBubbleOpen(false);
+      }
+      renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.closest("#fmz-gb-al-close")) {
+      setAllianceBubbleOpen(false);
+      renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.closest("#fmz-gb-cv-fab")) {
+      const next = !isConvoyBubbleOpen();
+      setConvoyBubbleOpen(next);
+      if (next) {
+        setPlayersBubbleOpen(false);
+        setStatsBubbleOpen(false);
+        setGlobalBubbleOpen(false);
+        setAllianceBubbleOpen(false);
+      }
+      renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.closest("#fmz-gb-cv-close")) {
+      setConvoyBubbleOpen(false);
+      renderGlobalBubble(true);
       return;
     }
 
     if (target.closest("#fmz-gb-refresh")) {
-      if (IS_RESSOURCES) reconcileHunts();
-      if (IS_ARMEE) reconcileArmeeAttacks();
+      if (IS_HUNT_PAGE) reconcileHunts();
+      if (IS_ATTACK_PAGE) reconcileArmeeAttacks();
       if (IS_COMMERCE) reconcileCommerceConvoys();
       if (IS_CONSTRUCTION) scrapeConstructionPage(true);
       if (IS_LABORATOIRE) scrapeLaboratoirePage(true);
-      if (isMembersPageView()) scrapeAllianceMembersTdc(true);
+      scrapeAllianceMembersTdc(true);
       checkScriptUpdate(true);
-      pullFromWorker(true).then(() => renderGlobalBubble(true));
+      pullFromWorker(true).finally(() => renderGlobalBubble(true));
+      return;
+    }
+
+    if (target.closest("#fmz-gb-account-btn") || target.closest("#fmz-gb-auth-fab")) {
+      openAuthPanel(getStoredToken() ? undefined : authUi.mode, "");
+      return;
+    }
+
+    if (target.closest("#fmz-gb-pseudo-save")) {
+      if (isSessionLocked()) {
+        accountDrawerOpen = false;
+        renderGlobalBubble(true);
+        return;
+      }
+      const inp = document.getElementById("fmz-gb-pseudo-input");
+      if (inp && inp.value.trim()) {
+        setDevUser(inp.value.trim());
+        accountDrawerOpen = false;
+        pullFromWorker(true).finally(() => renderGlobalBubble(true));
+      }
       return;
     }
 
     if (target.closest("#fmz-cv-create")) {
-      const wEl = document.getElementById("fmz-cv-wood"), aEl = document.getElementById("fmz-cv-apples"), nEl = document.getElementById("fmz-cv-note");
-      const res = createConvoyRequest({ wood: wEl ? wEl.value : 0, apples: aEl ? aEl.value : 0, note: nEl ? nEl.value : "" });
+      const woodEl = document.getElementById("fmz-cv-wood");
+      const applesEl = document.getElementById("fmz-cv-apples");
+      const noteEl = document.getElementById("fmz-cv-note");
+      const res = createConvoyRequest({
+        wood: woodEl ? woodEl.value : 0,
+        apples: applesEl ? applesEl.value : 0,
+        note: noteEl ? noteEl.value : ""
+      });
       lastCommerceMessage = res.message;
-      if (res.ok) { if (wEl) wEl.value = ""; if (aEl) aEl.value = ""; if (nEl) nEl.value = ""; }
+      if (res.ok) {
+        if (woodEl) woodEl.value = "";
+        if (applesEl) applesEl.value = "";
+        if (noteEl) noteEl.value = "";
+      }
       renderGlobalBubble(true);
       return;
     }
 
-    const cvBtn = target.closest("[data-cv-act]");
-    if (cvBtn) {
-      const act = cvBtn.getAttribute("data-cv-act"), reqId = cvBtn.getAttribute("data-cv-id"), r = convoyRequests.find((item) => item.id === reqId);
+    const cvActBtn = target.closest("[data-cv-act]");
+    if (cvActBtn) {
+      const reqId = cvActBtn.getAttribute("data-cv-id");
+      const act = cvActBtn.getAttribute("data-cv-act");
+      const r = convoyRequests.find((item) => item.id === reqId);
       if (!r) return;
-      const rem = reqRemaining(r), card = document.querySelector(`[data-cv-card="${CSS.escape(reqId)}"]`), wInp = card ? card.querySelector('[data-cv-df="wood"]') : null, aInp = card ? card.querySelector('[data-cv-df="apples"]') : null;
+      const rem = reqRemaining(r);
+      const card = target.closest("[data-cv-card]");
+      const woodInp = card ? card.querySelector('[data-cv-df="wood"]') : null;
+      const applesInp = card ? card.querySelector('[data-cv-df="apples"]') : null;
+
       if (act === "half" || act === "max") {
-        const factor = act === "half" ? 0.5 : 1;
-        const nextW = rem.wood > 0 ? Math.floor(rem.wood * factor) : 0, nextA = rem.apples > 0 ? Math.floor(rem.apples * factor) : 0;
-        convoyDrafts[reqId] = { wood: nextW, apples: nextA };
-        if (wInp) wInp.value = String(nextW); if (aInp) aInp.value = String(nextA);
+        const ratio = act === "half" ? 0.5 : 1;
+        const nextWood = Math.floor(rem.wood * ratio);
+        const nextApples = Math.floor(rem.apples * ratio);
+        convoyDrafts[reqId] = { wood: nextWood, apples: nextApples };
+        if (woodInp) woodInp.value = String(nextWood);
+        if (applesInp) applesInp.value = String(nextApples);
         return;
       }
+
       if (act === "send") {
-        const res = prepareConvoyDelivery({ requestId: reqId, rawWood: wInp ? wInp.value : rem.wood, rawApples: aInp ? aInp.value : rem.apples, redirectToCommerce: true });
+        const rawWood = woodInp ? woodInp.value : (convoyDrafts[reqId] && convoyDrafts[reqId].wood !== undefined ? convoyDrafts[reqId].wood : rem.wood);
+        const rawApples = applesInp ? applesInp.value : (convoyDrafts[reqId] && convoyDrafts[reqId].apples !== undefined ? convoyDrafts[reqId].apples : rem.apples);
+        const res = prepareConvoyDelivery({
+          requestId: reqId,
+          rawWood,
+          rawApples,
+          redirectToCommerce: true
+        });
         lastCommerceMessage = res.message;
-        if (!res.redirected) renderGlobalBubble(true);
+        renderGlobalBubble(true);
       }
     }
   }
 
   function handleGlobalBubbleChange(e) {
     const target = e.target;
-    if (!target) return;
-    if (target.id === "fmz-gb-player-select") { selectedPlayerKey = target.value || normalizePseudo(getDevUser()); renderGlobalBubble(true); return; }
+    if (!target || !target.closest) return;
+
+    if (target.id === "fmz-gb-player-select") {
+      selectedPlayerKey = target.value || normalizePseudo(getDevUser());
+      renderGlobalBubble(true);
+      return;
+    }
+
     if (target.matches("[data-cv-df]")) {
-      const reqId = target.getAttribute("data-cv-did"), field = target.getAttribute("data-cv-df"), maxVal = Math.max(0, Number(target.getAttribute("data-cv-max") || 0));
-      let val = clampNonNegativeInt(target.value);
-      if (val > maxVal) val = maxVal;
-      target.value = String(val);
-      convoyDrafts[reqId] = { ...(convoyDrafts[reqId] || {}), [field]: val };
+      const reqId = target.getAttribute("data-cv-did");
+      const field = target.getAttribute("data-cv-df");
+      const maxVal = Number(target.getAttribute("data-cv-max") || 0);
+      const rawNum = Math.max(0, Math.floor(Number(target.value || 0)));
+      const clamped = Number.isFinite(rawNum) ? Math.min(maxVal, rawNum) : 0;
+      if (String(clamped) !== String(target.value)) {
+        target.value = String(clamped);
+      }
+      convoyDrafts[reqId] = {
+        ...(convoyDrafts[reqId] || {}),
+        [field]: clamped
+      };
     }
   }
 
-  function bindGlobalBubbleEvents() {
-    if (document.body.dataset.fmzGbBound === "1") return;
-    document.body.dataset.fmzGbBound = "1";
-    document.addEventListener("click", handleGlobalBubbleClick);
-    document.addEventListener("change", handleGlobalBubbleChange);
-    document.addEventListener("input", handleGlobalBubbleChange);
+  function handleGlobalBubbleKeydown(e) {
+    if (e.key === "Enter" && e.target && e.target.id === "fmz-gb-pseudo-input") {
+      e.preventDefault();
+      const saveBtn = document.getElementById("fmz-gb-pseudo-save");
+      if (saveBtn) saveBtn.click();
+    }
   }
 
-  let syncTimer = null, uiTimer = null, observer = null;
-  function tick() {
-    removeLegacyRessourcesPanel();
-    if (IS_RESSOURCES) reconcileHunts();
-    if (IS_ACQUERIR_TERRAIN) updateAcquerirTerrainPreview();
-    if (IS_ARMEE) reconcileArmeeAttacks();
-    if (IS_COMMERCE) reconcileCommerceConvoys();
-    if (IS_CONSTRUCTION) scrapeConstructionPage(false);
-    if (IS_LABORATOIRE) scrapeLaboratoirePage(false);
-    if (isMembersPageView()) scrapeAllianceMembersTdc(false);
-    bindGlobalBubbleEvents();
-    renderGlobalBubble(false);
-  }
-
-  function init() {
-    removeLegacyRessourcesPanel();
-    if (IS_HUNT_PAGE) { if (IS_RESSOURCES) reconcileHunts(); if (IS_ACQUERIR_TERRAIN) setupAcquerirTerrainGuard(); }
-    if (IS_ATTACK_PAGE) reconcileArmeeAttacks();
-    if (IS_COMMERCE) { consumePendingCommerceFillIfNeeded(); reconcileCommerceConvoys(); }
-    if (IS_CONSTRUCTION) scrapeConstructionPage(true);
-    if (IS_LABORATOIRE) scrapeLaboratoirePage(true);
-    if (isMembersPageView()) scrapeAllianceMembersTdc(true);
-    bindGlobalBubbleEvents();
+  function handleOutsideClickCollapse(e) {
+    const anyOpen =
+      isGlobalBubbleOpen() || isConvoyBubbleOpen() || isAllianceBubbleOpen() ||
+      isStatsBubbleOpen() || isPlayersBubbleOpen();
+    if (!anyOpen) return;
+    const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+    const isOwnUi = (el) => el && el.id && (el.id === "fmz-gb-root" || el.id === "fmz-gb-left-dock" || el.id === "fmz-gb-auth");
+    let inside = path.some(isOwnUi);
+    if (!inside && !path.length && e.target && e.target.closest) {
+      inside = !!e.target.closest("#fmz-gb-root, #fmz-gb-left-dock");
+    }
+    if (inside) return;
+    setGlobalBubbleOpen(false);
+    setConvoyBubbleOpen(false);
+    setAllianceBubbleOpen(false);
+    setStatsBubbleOpen(false);
+    setPlayersBubbleOpen(false);
+    accountDrawerOpen = false;
     renderGlobalBubble(true);
-    checkScriptUpdate(false);
-    pullFromWorker(true).then(() => renderGlobalBubble(true));
-    observer = new MutationObserver(() => {
-      if (IS_HUNT_PAGE) { if (IS_RESSOURCES) reconcileHunts(); if (IS_ACQUERIR_TERRAIN) updateAcquerirTerrainPreview(); }
-      if (IS_ATTACK_PAGE) reconcileArmeeAttacks();
-      if (IS_COMMERCE) reconcileCommerceConvoys();
-      if (IS_CONSTRUCTION) scrapeConstructionPage(false);
-      if (IS_LABORATOIRE) scrapeLaboratoirePage(false);
-      if (isMembersPageView()) scrapeAllianceMembersTdc(false);
-      renderGlobalBubble(false);
-    });
-    observer.observe(document.body || document.documentElement, { childList: true, subtree: true });
-    uiTimer = setInterval(tick, 1000);
-    syncTimer = setInterval(() => pullFromWorker(false).then((changed) => { if (changed) renderGlobalBubble(true); }), 60000);
   }
 
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
-  else init();
+  function bindGlobalBubbleEvents() {
+    if (document.body.dataset.fmzGbEventsBound === "1") return;
+    document.body.dataset.fmzGbEventsBound = "1";
+    document.addEventListener("click", handleOutsideClickCollapse, true);
+    document.addEventListener("click", handleGlobalBubbleClick);
+    document.addEventListener("input", handleGlobalBubbleChange);
+    document.addEventListener("change", handleGlobalBubbleChange);
+    document.addEventListener("keydown", handleGlobalBubbleKeydown);
+  }
+
+  function runPageTick() {
+    if (!document.body) return;
+    removeLegacyRessourcesPanel();
+    cleanAllianceTdcMap();
+    if (!selectedPlayerKey) selectedPlayerKey = normalizePseudo(getDevUser());
+    bindGlobalBubbleEvents();
+
+    if (IS_HUNT_PAGE) reconcileHunts();
+    if (IS_ACQUERIR_TERRAIN) {
+      updateAcquerirTerrainPreview();
+      setupAcquerirTerrainGuard();
+    }
+    if (IS_ATTACK_PAGE) reconcileArmeeAttacks();
+    if (IS_ENNEMIE) setupAllianceAttackLimitBubble();
+    if (IS_COMMERCE) {
+      consumePendingCommerceFillIfNeeded();
+      reconcileCommerceConvoys();
+    }
+    if (IS_CONSTRUCTION) scrapeConstructionPage();
+    if (IS_LABORATOIRE) scrapeLaboratoirePage();
+    scrapeAllianceMembersTdc();
+    renderGlobalBubble();
+  }
+
+  function boot() {
+    if (window.__FMZ_GLOBAL_BUBBLE_BOOTED__) return;
+    window.__FMZ_GLOBAL_BUBBLE_BOOTED__ = true;
+
+    const start = () => {
+      runPageTick();
+      checkScriptUpdate(false);
+      pullFromWorker(true).finally(() => renderGlobalBubble());
+      setTimeout(maybeAutoOpenAuth, 1200);
+
+      setInterval(runPageTick, 1000);
+      setInterval(() => {
+        pullFromWorker(false).then((changed) => {
+          if (changed) renderGlobalBubble(true);
+        });
+      }, 15000);
+      setInterval(() => {
+        checkScriptUpdate(false);
+      }, 15 * 60 * 1000);
+
+      if (document.body && typeof MutationObserver === "function") {
+        let obsTimer = null;
+        const obs = new MutationObserver(() => {
+          if (obsTimer) return;
+          obsTimer = setTimeout(() => {
+            obsTimer = null;
+            runPageTick();
+          }, 250);
+        });
+        obs.observe(document.body, { childList: true, subtree: true });
+      }
+    };
+
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", start, { once: true });
+    } else {
+      start();
+    }
+  }
+
+  boot();
 })();
