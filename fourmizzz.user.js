@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.29-worker
+// @version      0.6.30-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.29-worker";
+  const SCRIPT_VERSION = "0.6.30-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -220,26 +220,12 @@
   const LDDLP_KEYS = new Set(DEFAULT_PLAYERS.map((p) => normalizePseudo(p.name)));
 
   function getKnownAllianceKeys() {
+    // Uniquement la liste intégrée + les pseudos enregistrés explicitement (roster / page Membres LDDLP).
+    // On ne relit plus le localStorage (tdc / stats) : c'était une boucle qui gardait les joueurs parasites.
     const keys = new Set(LDDLP_KEYS);
     try {
-      const tdcRaw = JSON.parse(localStorage.getItem(STORAGE_KEYS.allianceTdc) || "{}");
-      if (tdcRaw && typeof tdcRaw === "object") {
-        for (const [k, v] of Object.entries(tdcRaw)) {
-          if (!k || k.startsWith("_")) continue;
-          const n = normalizePseudo((v && v.pseudo) || k);
-          if (n) keys.add(n);
-        }
-      }
-    } catch (e) {}
-    try {
-      const stRaw = JSON.parse(localStorage.getItem(STORAGE_KEYS.allianceStats) || "null");
-      const top = stRaw && (stRaw.topPlayers || stRaw.ranking || stRaw.items);
-      if (Array.isArray(top)) {
-        for (const item of top) {
-          const n = normalizePseudo(item && (item.name || item.pseudo || item.player));
-          if (n) keys.add(n);
-        }
-      }
+      const saved = JSON.parse(localStorage.getItem("fmz_known_members_v1") || "[]");
+      if (Array.isArray(saved)) saved.forEach((k) => k && keys.add(String(k)));
     } catch (e) {}
     return keys;
   }
@@ -249,7 +235,14 @@
     if (!isCleanPlayerName(clean)) return false;
     const norm = normalizePseudo(clean);
     if (!norm) return false;
-    LDDLP_KEYS.add(norm);
+    if (!LDDLP_KEYS.has(norm)) {
+      LDDLP_KEYS.add(norm);
+      try {
+        const saved = JSON.parse(localStorage.getItem("fmz_known_members_v1") || "[]");
+        const arr = Array.isArray(saved) ? saved : [];
+        if (!arr.includes(norm)) { arr.push(norm); localStorage.setItem("fmz_known_members_v1", JSON.stringify(arr)); }
+      } catch (e) {}
+    }
     return true;
   }
 
@@ -664,7 +657,6 @@
       if (!p || typeof p !== "object") continue;
       const name = String(p.name || p.pseudo || p.player || "").trim();
       if (!isCleanPlayerName(name)) continue;
-      registerAllianceMemberPseudo(name);
       if (!isKnownAllianceMemberName(name)) continue;
       const norm = normalizePseudo(name);
       const map = readPlayerProfilesMap();
@@ -773,9 +765,6 @@
   function ingestRemoteStats(rawStats) {
     if (!rawStats || typeof rawStats !== "object") return;
     if (Array.isArray(rawStats.topPlayers)) {
-      rawStats.topPlayers.forEach((p) => {
-        if (p) registerAllianceMemberPseudo(p.name || p.pseudo || p.player);
-      });
     }
     const filteredTop = Array.isArray(rawStats.topPlayers)
       ? rawStats.topPlayers.filter((p) => p && isKnownAllianceMemberName(p.name || p.pseudo || p.player))
@@ -833,7 +822,6 @@
       if (!p || typeof p !== "object") continue;
       const name = String(p.name || p.pseudo || p.player || "").trim();
       if (!isCleanPlayerName(name)) continue;
-      registerAllianceMemberPseudo(name);
       if (!isKnownAllianceMemberName(name)) continue;
       const norm = normalizePseudo(name);
       const rawTdc = p.tdc ?? p.terrain ?? p.area ?? 0;
@@ -3144,6 +3132,11 @@
     return true;
   }
 
+  // Seule la page "alliance.php?Membres" (sans autre paramètre) est celle de NOTRE alliance.
+  function isOwnMembersUrl() {
+    return /^\?membres\/?$/i.test(window.location.search);
+  }
+
   function isMembersPageView() {
     if (!PATH.includes("alliance.php")) return false;
     const bodyText = document.body ? document.body.innerText || "" : "";
@@ -3335,7 +3328,7 @@
   }
 
   function scrapeAllianceMembersTdc(forceScan = false) {
-    if (!document.body || !isMembersPageView()) return 0;
+    if (!document.body || !isMembersPageView() || !isOwnMembersUrl()) return 0;
 
     const isMembersTable = (tbl) => {
       const rows = Array.from(tbl.rows || []);
@@ -5316,7 +5309,6 @@
         if (!item || typeof item !== "object") continue;
         const pName = playerDisplayName(String(item.name || item.pseudo || item.player || "").trim());
         if (!isCleanPlayerName(pName)) continue;
-        registerAllianceMemberPseudo(pName);
         if (!isKnownAllianceMemberName(pName)) continue;
         const pVal = item.tdc ?? item.terrain ?? item.value ?? item.score ?? 0;
         const numVal = parseLeadingFrNumber(pVal);
@@ -6679,6 +6671,14 @@
     window.__FMZ_GLOBAL_BUBBLE_BOOTED__ = true;
 
     const start = () => {
+      try {
+        if (localStorage.getItem("fmz_purge_v0630") !== "1") {
+          localStorage.removeItem(STORAGE_KEYS.allianceTdc);
+          localStorage.removeItem(STORAGE_KEYS.allianceStats);
+          localStorage.removeItem("fmz_known_members_v1");
+          localStorage.setItem("fmz_purge_v0630", "1");
+        }
+      } catch (e) {}
       loadRosterFromCache();
       applyRosterToScript();
       if (Date.now() - rosterState.fetchedAt > ROSTER_REFRESH_MS) fetchAllianceRoster(false);
