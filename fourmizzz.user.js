@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.37-worker
+// @version      0.6.38-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.37-worker";
+  const SCRIPT_VERSION = "0.6.38-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -3341,14 +3341,15 @@
 
   let lastRanksSig = "";
 
-  function applyMemberRanks(force = false) {
-    if (!document.body || !isMembersPageView()) return;
-    const tables = Array.from(document.querySelectorAll("table")).filter(
+  function applyMemberRanks(force = false, rootDoc = null) {
+    const doc = rootDoc || document;
+    if (!rootDoc && (!document.body || !isMembersPageView())) return;
+    const tables = Array.from(doc.querySelectorAll("table")).filter(
       (tbl) => !(tbl.closest && (tbl.closest("#fmz-gb-root") || tbl.closest("#fmz-gb-left-dock"))) && memberTableCols(tbl)
     );
     if (!tables.length) return;
     const sig = tables.map((t) => t.textContent || "").join("||");
-    if (!force && sig === lastRanksSig && document.getElementById("fmz-rank-legend")) return;
+    if (!rootDoc && !force && sig === lastRanksSig && document.getElementById("fmz-rank-legend")) return;
     lastRanksSig = sig;
 
     const next = {};
@@ -3387,12 +3388,13 @@
 
     if (total > 0) {
       if (JSON.stringify(next) !== JSON.stringify(readRankMap())) writeRankMap(next);
-      renderRankLegend(counts, total, tables[0]);
+      if (!rootDoc) renderRankLegend(counts, total, tables[0]);
     }
   }
 
-  function scrapeAllianceMembersTdc(forceScan = false) {
-    if (!document.body || !isMembersPageView() || !isOwnMembersUrl()) return 0;
+  function scrapeAllianceMembersTdc(forceScan = false, rootDoc = null) {
+    const doc = rootDoc || document;
+    if (!rootDoc && (!document.body || !isMembersPageView() || !isOwnMembersUrl())) return 0;
 
     const isMembersTable = (tbl) => {
       const rows = Array.from(tbl.rows || []);
@@ -3405,7 +3407,7 @@
       return hasPseudo && hasTerrain;
     };
     // Seuls les tableaux de membres comptent (les autres tableaux de la page peuvent changer en continu)
-    const tables = Array.from(document.querySelectorAll("table")).filter(
+    const tables = Array.from(doc.querySelectorAll("table")).filter(
       (tbl) => !(tbl.closest && (tbl.closest("#fmz-gb-root") || tbl.closest("#fmz-gb-left-dock"))) && isMembersTable(tbl)
     );
     if (!tables.length) return 0;
@@ -3521,6 +3523,35 @@
       if (!dataUnchanged || forceScan) showImportedToast(`Membres importés (${count})`);
     }
     return count;
+  }
+
+  // Le script ne dispose d'aucune API Fourmizzz : il lit les pages du jeu. Pour garder la liste des membres
+  // à jour sans que personne n'ouvre la page Membres, il la recharge lui-même (même site, session du joueur).
+  const MEMBERS_FETCH_KEY = "fmz_members_fetch_at_v1";
+  const MEMBERS_FETCH_EVERY_MS = 30 * 60 * 1000;
+  let membersFetchBusy = false;
+
+  async function refreshMembersInBackground(force = false) {
+    if (membersFetchBusy) return;
+    let last = 0;
+    try { last = Number(localStorage.getItem(MEMBERS_FETCH_KEY) || 0); } catch (e) {}
+    if (!force && Date.now() - last < MEMBERS_FETCH_EVERY_MS) return;
+    membersFetchBusy = true;
+    try {
+      try { localStorage.setItem(MEMBERS_FETCH_KEY, String(Date.now())); } catch (e) {}
+      const res = await fetch(`${window.location.origin}/alliance.php?Membres`, { credentials: "same-origin" });
+      if (!res.ok) return;
+      const html = await res.text();
+      const doc = new DOMParser().parseFromString(html, "text/html");
+      if (!doc.querySelector("table")) return;
+      const n = scrapeAllianceMembersTdc(true, doc);
+      applyMemberRanks(true, doc);
+      if (n > 0) renderGlobalBubble(true);
+    } catch (e) {
+      // pas de réseau / page indisponible : on réessaiera au prochain passage
+    } finally {
+      membersFetchBusy = false;
+    }
   }
 
   function parseLevelEntryFromLine(lineText) {
@@ -4619,9 +4650,41 @@
       });
     };
 
-    const writeField = (el, val) => {
+    // Saisie caractère par caractère (clavier + évènements « input ») : certains champs avec
+    // autocomplétion ignorent ou effacent une valeur posée d'un coup.
+    const typeInto = (el, strVal) => {
+      const proto = HTMLInputElement.prototype;
+      const desc = Object.getOwnPropertyDescriptor(proto, "value");
+      const setVal = (v) => { if (desc && desc.set) desc.set.call(el, v); else el.value = v; };
+      const key = (type, ch) => {
+        try { el.dispatchEvent(new KeyboardEvent(type, { key: ch, bubbles: true, cancelable: true })); } catch (e) {}
+      };
+      setVal("");
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      let acc = "";
+      for (const ch of strVal) {
+        acc += ch;
+        key("keydown", ch);
+        key("keypress", ch);
+        setVal(acc);
+        try {
+          el.dispatchEvent(new InputEvent("input", { data: ch, inputType: "insertText", bubbles: true }));
+        } catch (e) {
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+        key("keyup", ch);
+      }
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return String(el.value) === strVal;
+    };
+
+    const writeField = (el, val, typed = false) => {
       if (!el || val === undefined || val === null || val === "") return false;
       const strVal = String(val);
+      if (typed && el.tagName !== "SELECT" && el.tagName !== "TEXTAREA") {
+        if (String(el.value) === strVal) return true;
+        try { return typeInto(el, strVal); } catch (e) {}
+      }
       if (el.tagName === "SELECT") {
         const target = strVal.trim().toLowerCase();
         const opt = Array.from(el.options).find(
@@ -4688,7 +4751,7 @@
     if (!woodEl) woodEl = fields[3] || null;
 
     let filledCount = 0;
-    if (recipient && writeField(recipientEl, recipient)) filledCount++;
+    if (recipient && writeField(recipientEl, recipient, true)) filledCount++;
     if (Number(apples) > 0 && writeField(applesEl, Math.floor(Number(apples)))) filledCount++;
     if (Number(wood) > 0 && writeField(woodEl, Math.floor(Number(wood)))) filledCount++;
 
@@ -4710,7 +4773,7 @@
 
   // Remplit, puis revérifie plusieurs fois (le site peut vider le champ après coup) ; à défaut, indique le pseudo à saisir
   function fillCommerceWithRetries(data) {
-    const delays = [0, 250, 800, 1600, 3000];
+    const delays = [0, 250, 800, 1600, 3000, 5000];
     delays.forEach((ms, i) => {
       setTimeout(() => {
         const res = fillCommerceFormFields(data);
@@ -4720,7 +4783,11 @@
           renderGlobalBubble();
         }
         if (i === delays.length - 1 && data.recipient && !(res && res.recipientOk)) {
-          lastCommerceMessage = `⚠️ Destinataire non rempli : saisis « ${data.recipient} » (copié dans le presse-papiers).`;
+          const rel = res && res.recipientEl;
+          const diag = rel
+            ? `champ détecté : name="${rel.name || ""}" id="${rel.id || ""}" type="${rel.type || rel.tagName}"`
+            : `aucun champ destinataire trouvé (${(res && res.totalVisibleFields) || 0} champs visibles)`;
+          lastCommerceMessage = `⚠️ Destinataire non rempli (${diag}). Saisis « ${data.recipient} » (copié dans le presse-papiers).`;
           showImportedToast(`Saisis le destinataire : ${data.recipient}`);
           try { navigator.clipboard.writeText(String(data.recipient)); } catch (e) {}
           renderGlobalBubble();
@@ -6474,7 +6541,7 @@
 
     const selectorOptions = Array.from(
       new Set(
-        DEFAULT_PLAYERS.map((p) => playerDisplayName(p.name))
+        DEFAULT_PLAYERS.filter((p) => knownKeys.has(normalizePseudo(p.name))).map((p) => canonName(p.name))
           .concat(
             Object.entries(tdcMap)
               .filter(([k, v]) => k && !k.startsWith("_") && knownKeys.has(normalizePseudo((v && v.pseudo) || k)) && v && v.pseudo)
@@ -7278,6 +7345,8 @@
         });
       }
       setTimeout(maybeAutoOpenAuth, 1200);
+      setTimeout(() => refreshMembersInBackground(false), 4000);
+      setInterval(() => { if (!document.hidden) refreshMembersInBackground(false); }, 5 * 60 * 1000);
       setTimeout(() => tryStartGuide(0), 3500);
 
       ["pointerdown", "keydown", "touchstart", "scroll"].forEach((evName) => {
