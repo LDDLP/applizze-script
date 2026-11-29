@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.21-worker
+// @version      0.6.22-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.21-worker";
+  const SCRIPT_VERSION = "0.6.22-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -1106,6 +1106,32 @@
     };
   }
 
+  // Attaques connues qui réussissaient et qui échoueraient si on lance cette attaque (ants fourmis vers targetPseudo)
+  function findAttacksBrokenBy(targetPseudo, attackerPseudo, ants, arrivalAt) {
+    if (!(ants > 0) || !arrivalAt) return [];
+    const now = Date.now();
+    const baseline = simulateTimeline(now).attacks;
+    const candidate = {
+      id: "fmz_live_attack_preview",
+      sig: "fmz_live_attack_preview",
+      type: "attack",
+      attacker: playerDisplayName(attackerPseudo),
+      target: playerDisplayName(targetPseudo),
+      ants,
+      arrivalAt,
+      active: true
+    };
+    const projected = simulateTimeline(now, [], Infinity, [candidate]).attacks;
+    const broken = [];
+    baseline.forEach((oldEval, sig) => {
+      const next = projected.get(sig);
+      if (oldEval && !oldEval.willFail && next && next.willFail) {
+        broken.push({ item: oldEval.item, reason: next.failReason });
+      }
+    });
+    return broken.sort((a, b) => Number(a.item.arrivalAt || 0) - Number(b.item.arrivalAt || 0));
+  }
+
   function getAttackPageTargetPseudo() {
     if (!IS_ENNEMIE || !document.body) return "";
     const text = document.body.innerText || "";
@@ -1278,6 +1304,16 @@
         setTimeout(update, 50);
       }
 
+      const broken = ants > 0 ? findAttacksBrokenBy(target, getDevUser(), ants, arrivalAt) : [];
+      const brokenHtml = broken.length
+        ? `<div style="margin-top:5px;padding:4px 8px;border-radius:6px;background:#7f1d1d;border:1px solid #f87171;color:#fecaca;font-weight:600">⚠️ Cette attaque fera échouer ${broken.length} autre${broken.length > 1 ? "s" : ""} attaque${broken.length > 1 ? "s" : ""} :` +
+          broken.map((b) => {
+            const at = Number(b.item.arrivalAt || 0);
+            const hhmm = at ? new Date(at).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" }) : "";
+            return `<div style="font-weight:500">• ${esc(playerDisplayName(b.item.attacker))} → ${esc(playerDisplayName(b.item.target))}${hhmm ? " (arrivée " + hhmm + ")" : ""}${b.reason ? " · " + esc(b.reason) : ""}</div>`;
+          }).join("") + `</div>`
+        : "";
+
       const head = `✔ Arrivera · Flood max = <span style="color:#6ee7b7">${formatNumber(max)} cm²</span> en 1 attaque`;
       const note = result.constrained ? "Limité pour préserver les autres attaques" : "Autres attaques préservées";
       if (ants <= 0) {
@@ -1285,11 +1321,11 @@
       } else if (ants > max) {
         paint(
           "ok",
-          `${head}<br><span style="display:inline-block;margin-top:4px;padding:2px 8px;border-radius:6px;background:#7f1d1d;border:1px solid #f87171;color:#fecaca">🚨 Quantité max dépassée : ${formatNumber(ants - max)} fourmis en trop</span>`,
+          `${head}<br><span style="display:inline-block;margin-top:4px;padding:2px 8px;border-radius:6px;background:#7f1d1d;border:1px solid #f87171;color:#fecaca">🚨 Quantité max dépassée : ${formatNumber(ants - max)} fourmis en trop</span>${brokenHtml}`,
           result.reason
         );
       } else {
-        paint("ok", `${head}<br><span style="font-weight:500">Armée ${formatNumber(ants)} ≤ max · ${note}</span>`, result.reason);
+        paint("ok", `${head}<br><span style="font-weight:500">Armée ${formatNumber(ants)} ≤ max · ${note}</span>${brokenHtml}`, result.reason);
       }
     };
 
