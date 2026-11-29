@@ -3176,6 +3176,14 @@
     if (g) return { type: "G", tag: "G" + g[1] };
     const pm = t.match(new RegExp(edge + "P(\\d{1,2})" + end));
     if (pm) return { type: "P", tag: "P" + pm[1] };
+    // Rôles écrits en toutes lettres (ex. "Chef // Grenier", "Passeur // Gestionnaire chaine",
+    // "Diplomate // Chasseur") : même priorité C, puis G, puis P, puis recrue.
+    const word = (w) => new RegExp(edge + w + "s?" + end, "i");
+    if (word("chasseur").test(t)) return { type: "C", tag: "C" };
+    const gw = t.match(new RegExp(edge + "grenier" + "s?(?:\\s*(\\d{1,2}))?" + end, "i"));
+    if (gw) return { type: "G", tag: "G" + (gw[1] || "") };
+    const pw = t.match(new RegExp(edge + "passeur" + "s?(?:\\s*(\\d{1,2}))?" + end, "i"));
+    if (pw) return { type: "P", tag: "P" + (pw[1] || "") };
     if (/recrue/i.test(t)) return { type: "R", tag: "recrue" };
     return { type: "", tag: "" };
   }
