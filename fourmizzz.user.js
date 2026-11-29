@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.38-worker
+// @version      0.6.39-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.38-worker";
+  const SCRIPT_VERSION = "0.6.39-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -2988,17 +2988,22 @@
   let presenceByKey = {};
   let presenceFetchedAt = 0;
   let presenceWriteMs = 10 * 60 * 1000;
+  const presenceClearedLocal = {};
+  const PRESENCE_ONLINE_MS = 12 * 60 * 1000;
 
   async function pullPresence(baseUrl, token, force = false) {
     // La présence n'est affichée que dans la bulle Stats : inutile de l'interroger en arrière-plan.
     if (!force && !isStatsBubbleOpen()) return;
-    if (Date.now() - presenceFetchedAt < 30 * 60 * 1000) return;
+    if (Date.now() - presenceFetchedAt < (force ? 60 * 1000 : 30 * 60 * 1000)) return;
     presenceFetchedAt = Date.now();
     const res = await httpJsonRequest("GET", `${baseUrl}/api/presence`, undefined, token);
     if (!res.ok || !res.data || res.data.ok !== true) return;
     const map = {};
     Object.values(res.data.players || {}).forEach((v) => {
       if (v && v.name) map[normalizePseudo(v.name)] = Number(v.at) || 0;
+    });
+    Object.keys(presenceClearedLocal).forEach((k) => {
+      if ((map[k] || 0) <= presenceClearedLocal[k]) map[k] = 0;
     });
     presenceByKey = map;
     if (Number(res.data.writeMs) > 0) presenceWriteMs = Number(res.data.writeMs);
@@ -3014,7 +3019,7 @@
     const at = presenceByKey[key];
     if (!at) return null;
     const ago = Math.max(0, Date.now() - at);
-    if (ago < presenceWriteMs + 2 * 60 * 1000) return { online: true, text: "en ligne" };
+    if (ago < PRESENCE_ONLINE_MS) return { online: true, text: "en ligne" };
     const min = Math.round(ago / 60000);
     if (min < 60) return { online: false, text: `il y a ${Math.max(5, Math.round(min / 5) * 5)} min` };
     const h = Math.floor(min / 60);
@@ -3025,7 +3030,22 @@
   function presenceHtml(name) {
     const p = presenceInfo(name);
     if (!p) return "";
-    return `<span class="fmz-gb-presence${p.online ? " on" : ""}" title="Vu actif avec le script (précision ~10 min)">${p.online ? "● " : ""}${esc(p.text)}</span>`;
+    const key = normalizePseudo(name);
+    const clearBtn = key && key !== normalizePseudo(getDevUser()) && isConvoyAdmin()
+      ? `<span class="fmz-gb-presence-x" data-presence-clear="${esc(key)}" data-presence-name="${esc(name)}" title="Retirer de la liste (admin)" role="button">✕</span>`
+      : "";
+    return `<span class="fmz-gb-presence${p.online ? " on" : ""}" title="Vu actif avec le script (précision ~10 min)">${p.online ? "● " : ""}${esc(p.text)}${clearBtn}</span>`;
+  }
+
+  async function clearPresenceManually(key, name) {
+    presenceClearedLocal[key] = Date.now();
+    presenceByKey[key] = 0;
+    try { renderGlobalBubble(true); } catch (e) {}
+    try {
+      const baseUrl = String(WORKER_CONFIG.endpoint || "").replace(/\/+$/, "");
+      const token = baseUrl ? getStoredToken() : "";
+      if (token) await httpJsonRequest("POST", `${baseUrl}/api/presence/clear`, { pseudo: name }, token);
+    } catch (e) {}
   }
 
   async function requestPresenceRefresh() {
@@ -3119,6 +3139,7 @@
     }
 
     const syncQs = ["scope=active"];
+    if (!force && (document.hidden || Date.now() - lastUserActivityAt > IDLE_AFTER_MS)) syncQs.push("bg=1");
     if (!force && lastSyncUpdatedAt) syncQs.push(`since=${lastSyncUpdatedAt}`);
     const syncUrl = `${baseUrl}/api/sync?${syncQs.join("&")}`;
     let res = await httpJsonRequest("GET", syncUrl, undefined, token);
@@ -5774,6 +5795,7 @@
       .fmz-gb-safe-dot.na{background:#64748b;border-color:#cbd5e1}
       .fmz-gb-presence{flex:none;font-size:11px;font-weight:500;color:#94a3b8;white-space:nowrap}
       .fmz-gb-presence.on{color:#34d399}
+      .fmz-gb-presence-x{display:inline-block;margin-left:6px;padding:2px 6px;color:#f87171;font-weight:700;cursor:pointer}
       .fmz-rk{font-weight:400}
       .fmz-rk-G{color:#1de98b}
       .fmz-rk-P{color:#ffa726}
@@ -6846,6 +6868,16 @@
     if (filterBtn && filterBtn.closest("#fmz-gb-card")) {
       allianceAttackFilter = filterBtn.getAttribute("data-al-filter") || "all";
       renderGlobalBubble(true);
+      return;
+    }
+
+    const presenceClearBtn = target.closest("[data-presence-clear]");
+    if (presenceClearBtn && presenceClearBtn.closest("#fmz-gb-card")) {
+      e.preventDefault();
+      clearPresenceManually(
+        presenceClearBtn.getAttribute("data-presence-clear") || "",
+        presenceClearBtn.getAttribute("data-presence-name") || ""
+      );
       return;
     }
 
