@@ -201,29 +201,22 @@
 
   const DEFAULT_PLAYERS = [
     { name: "peps", x: 80, y: 52, va: 0 },
-    { name: "Blue59", x: 27, y: 41, va: 0 },
     { name: "legrotteuh", x: 30, y: 43, va: 0 },
     { name: "Silas88", x: 2, y: 47, va: 0 },
     { name: "GrenouilleQc101", x: 95, y: 40, va: 0 },
-    { name: "Hydci", x: 37, y: 41, va: 0 },
     { name: "Scrimey", x: 0, y: 54, va: 0 },
-    { name: "Roiscorpion", x: 93, y: 39, va: 0 },
     { name: "Mick", x: 2, y: 77, va: 0 },
     { name: "Belphegor", x: 48, y: 56, va: 0 },
-    { name: "Eldindon", x: 98, y: 48, va: 0 },
     { name: "Disco", x: 17, y: 80, va: 0 },
-    { name: "Halfou", x: 15, y: 79, va: 0 },
     { name: "spartiate61", x: 95, y: 45, va: 0 },
     { name: "DEADKAT", x: 35, y: 81, va: 0 },
     { name: "Nyfarix", x: 77, y: 84, va: 0 },
     { name: "Atiraya", x: 68, y: 82, va: 0 },
-    { name: "Ange", x: 25, y: 79, va: 0 },
-    { name: "Hantiz", x: 84, y: 78, va: 0 },
-    { name: "Arktik22", x: 68, y: 1, va: 0 },
-    { name: "gireg", x: 90, y: 40, va: 0 }
+    { name: "Arktik22", x: 68, y: 1, va: 0 }
   ];
 
   const LDDLP_KEYS = new Set(DEFAULT_PLAYERS.map((p) => normalizePseudo(p.name)));
+  try { localStorage.removeItem("fmz_known_members_v1"); } catch (e) {}
 
   // Liste officielle des membres = celle de la page Membres (partagée via le worker).
   function readMembersAuth() {
@@ -279,12 +272,8 @@
     if (auth) return new Set(auth.names.map(normalizePseudo));
     // Uniquement la liste intégrée + les pseudos enregistrés explicitement (roster / page Membres LDDLP).
     // On ne relit plus le localStorage (tdc / stats) : c'était une boucle qui gardait les joueurs parasites.
-    const keys = new Set(LDDLP_KEYS);
-    try {
-      const saved = JSON.parse(localStorage.getItem("fmz_known_members_v1") || "[]");
-      if (Array.isArray(saved)) saved.forEach((k) => k && keys.add(String(k)));
-    } catch (e) {}
-    return keys;
+    // (fmz_known_members_v1 n'est plus relu : il gardait d'anciens membres indéfiniment)
+    return new Set(LDDLP_KEYS);
   }
 
   function registerAllianceMemberPseudo(rawName) {
