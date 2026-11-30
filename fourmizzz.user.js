@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.52-worker
+// @version      0.6.53-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.52-worker";
+  const SCRIPT_VERSION = "0.6.53-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -2946,6 +2946,7 @@
           target: targetName,
           targetPseudo: normalizePseudo(targetName),
           targetKind: m.targetKind || "",
+          source: m.source === "forum" ? "forum" : "",
           troops,
           ants: totalAnts,
           arrivalLabel: m.arrivalLabel || "",
@@ -2955,7 +2956,7 @@
         };
       });
 
-    const merged = mineLocal.concat(othersRemote);
+    const merged = dedupeForumAttacks(mineLocal.concat(othersRemote));
     writeJsonArray(STORAGE_KEYS.attacks, merged);
     return merged;
   }
@@ -4448,6 +4449,7 @@
     const canPruneAttacks = IS_ARMEE || currentScan.length > 0;
     stored = stored.filter((a) => {
       if (normalizePseudo(a.attacker) !== normAttacker) return true;
+      if (a.source === "forum") return a.arrivalAt > now; // lue sur le forum : le scan de la page Armée ne la voit pas
       if (!a.active || a.arrivalAt <= now) return false;
       return canPruneAttacks ? seenSigs.has(a.sig) : true;
     });
@@ -4479,7 +4481,7 @@
       }
     }
 
-    const nextAttacks = Array.from(bySig.values());
+    const nextAttacks = dedupeForumAttacks(Array.from(bySig.values()));
     writeJsonArray(STORAGE_KEYS.attacks, nextAttacks);
     const myAttacks = nextAttacks.filter((a) => normalizePseudo(a.attacker) === normAttacker);
     syncWithWorker({ kind: "attacks", attacker: attackerName, attacks: myAttacks });
@@ -5205,8 +5207,8 @@
     return { wood, apples };
   }
 
-  function extractForumMessages() {
-    const text = (document.body && document.body.innerText) || "";
+  function extractForumMessages(textOverride) {
+    const text = typeof textOverride === "string" ? textOverride : ((document.body && document.body.innerText) || "");
     const lines = text.split(/\n+/).map((l) => l.trim()).filter(Boolean);
     const messages = [];
     let cur = null;
@@ -5376,6 +5378,230 @@
       if (seenChanged) writeForumSeen(seen);
     } finally {
       forumScanBusy = false;
+    }
+  }
+
+  // ---------- Forum : attaques postées par les joueurs (copiées depuis leur page Armée) ----------
+  // Le temps restant (« dans 8h 33m 4s ») est relatif à l'heure du message : arrivée = heure du post + durée.
+  // Les heures du jeu sont en heure de Paris, quel que soit le fuseau de l'appareil.
+  function parisParts(ts) {
+    try {
+      const f = new Intl.DateTimeFormat("en-GB", {
+        timeZone: "Europe/Paris", hourCycle: "h23",
+        year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit"
+      });
+      const p = {};
+      f.formatToParts(new Date(ts)).forEach((x) => { p[x.type] = x.value; });
+      return { y: +p.year, mo: +p.month - 1, d: +p.day, h: +p.hour % 24, mi: +p.minute, s: +p.second };
+    } catch (e) {
+      const d = new Date(ts);
+      return { y: d.getFullYear(), mo: d.getMonth(), d: d.getDate(), h: d.getHours(), mi: d.getMinutes(), s: d.getSeconds() };
+    }
+  }
+
+  function parisOffsetMs(ts) {
+    const p = parisParts(ts);
+    return Date.UTC(p.y, p.mo, p.d, p.h, p.mi, p.s) - Math.floor(ts / 1000) * 1000;
+  }
+
+  function parisWallToTs(y, mo, d, h, mi) {
+    const guess = Date.UTC(y, mo, d, h, mi, 0);
+    let ts = guess - parisOffsetMs(guess);
+    ts = guess - parisOffsetMs(ts);
+    return ts;
+  }
+
+  const FORUM_MONTHS = ["jan", "fev", "mar", "avr", "mai", "juin", "juil", "aou", "sep", "oct", "nov", "dec"];
+
+  // « 30 nov. à 07h47 » -> timestamp (année déduite : jamais dans le futur)
+  function parseForumPostDate(label, now = Date.now()) {
+    const m = String(label || "").trim().match(/^(\d{1,2})\s+([a-zéèêûôîàç]+)\.?\s+à\s+(\d{1,2})h(\d{2})$/i);
+    if (!m) return 0;
+    const word = m[2].normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+    const mo = FORUM_MONTHS.findIndex((k) => word.startsWith(k));
+    if (mo < 0) return 0;
+    const y = parisParts(now).y;
+    let ts = parisWallToTs(y, mo, +m[1], +m[3], +m[4]);
+    if (ts > now + 36 * 3600 * 1000) ts = parisWallToTs(y - 1, mo, +m[1], +m[3], +m[4]);
+    return ts;
+  }
+
+  // Lignes « Vous allez attaquer X (Terrain de chasse) dans 8h 33m 4s / Troupes… / Arrivée à 22h59 » d'un message
+  function parseForumAttacksFromBody(body, postAt, now = Date.now()) {
+    const lines = String(body || "").split(/\n+/).map((l) => l.trim()).filter(Boolean);
+    const blocks = [];
+    let cur = null;
+    for (const line of lines) {
+      if (/^-*\s*vous\s+allez\s+attaquer\s+/i.test(line)) {
+        if (cur) blocks.push(cur);
+        cur = [line.replace(/^-+\s*/, "")];
+      } else if (cur) {
+        if (/^(?:troupes\s+en\s+attaques?\s*:|arriv[ée]e?\s+(?:demain\s+)?à\s+)/i.test(line)) cur.push(line);
+        else if (/^-*\s*vous\s+(?:chassez|convoquez)/i.test(line)) { blocks.push(cur); cur = null; }
+      }
+    }
+    if (cur) blocks.push(cur);
+
+    const out = [];
+    for (const blk of blocks) {
+      const head = blk[0].replace(/\s*-\s*(?:annuler|retour)\b.*$/i, "").trim();
+      const tm = head.match(/vous\s+allez\s+attaquer\s+(.+?)\s+dans\s+(.+)$/i);
+      if (!tm) continue;
+      const rawTargetFull = tm[1].trim();
+      const kindMatch = rawTargetFull.match(/\((Terrain de chasse|Fourmilière|Fourmiliere|Dôme|Dome)\)\s*$/i);
+      const targetKind = kindMatch ? kindMatch[1] : "";
+      const targetRaw = playerDisplayName(kindMatch ? rawTargetFull.slice(0, kindMatch.index).trim() : rawTargetFull);
+      if (!normalizePseudo(targetRaw)) continue;
+
+      // « 8H 33 » (minutes sans unité, texte tronqué) -> « 8H 33m »
+      const durTxt = tm[2].trim().replace(/(\d+\s*(?:heures?|h))\s+(\d+)\s*$/i, "$1 $2m");
+      const remSec = parseRemainingSeconds("dans " + durTxt);
+      if (remSec === null || remSec <= 0) continue;
+      let arrivalAt = postAt + remSec * 1000;
+
+      // « Arrivée à 22h59 » (heure de Paris, à la minute) : sert de contrôle si l'heure du post ne colle pas
+      const arrivalLine = blk.find((l) => /arriv[ée]e?\s+(?:demain\s+)?à\s+/i.test(l)) || "";
+      const lm = arrivalLine.match(/arriv[ée]e?\s+(?:demain\s+)?à\s+(\d{1,2})h(\d{2})/i);
+      if (lm) {
+        const p = parisParts(arrivalAt);
+        let best = null;
+        for (const dd of [-1, 0, 1]) {
+          const ts = parisWallToTs(p.y, p.mo, p.d + dd, +lm[1], +lm[2]);
+          if (best === null || Math.abs(ts - arrivalAt) < Math.abs(best - arrivalAt)) best = ts;
+        }
+        if (best !== null && Math.abs(best - arrivalAt) > 90000) arrivalAt = best;
+      }
+      if (arrivalAt <= now) continue;
+
+      const troops = parseTroopsList(blk.find((l) => /troupes\s+en\s+attaques?\s*:/i.test(l)) || "");
+      const ants = troops.reduce((s, t) => s + (Number(t.quantity) || 0), 0);
+      const ap = parisParts(arrivalAt);
+      const pad = (n) => String(n).padStart(2, "0");
+      out.push({
+        target: targetRaw,
+        targetPseudo: normalizePseudo(targetRaw),
+        targetKind,
+        troops,
+        ants,
+        arrivalAt,
+        arrivalLabel: `à ${pad(ap.h)}h${pad(ap.mi)}`,
+        startAt: postAt
+      });
+    }
+    return out;
+  }
+
+  function sameAttackKey(a, b) {
+    return normalizePseudo(a.attacker) === normalizePseudo(b.attacker) &&
+      normalizePseudo(a.target || a.targetPseudo) === normalizePseudo(b.target || b.targetPseudo) &&
+      Math.abs(Number(a.arrivalAt || 0) - Number(b.arrivalAt || 0)) <= 180000;
+  }
+
+  // Une attaque lue sur le forum disparaît dès que la même attaque arrive depuis le script de l'attaquant
+  function dedupeForumAttacks(list) {
+    const real = list.filter((a) => a && a.source !== "forum");
+    return list.filter((a) => a && (a.source !== "forum" || !real.some((r) => sameAttackKey(r, a))));
+  }
+
+  function resolveForumAuthor(raw) {
+    const known = findPlayerByPseudo(raw);
+    let name = canonName(known && known.name ? known.name : raw);
+    if (!known) {
+      // innerText applique les majuscules du CSS : on récupère la vraie casse du pseudo
+      const el = Array.from(document.querySelectorAll("a, b, strong, span, td"))
+        .find((e) => e.children.length === 0 && String(e.textContent || "").trim().toLowerCase() === String(raw).toLowerCase());
+      if (el) name = String(el.textContent).trim();
+    }
+    return name;
+  }
+
+  // Importe les attaques postées dans les sujets du forum. L'attaquant = l'auteur du message.
+  let forumAtkBusy = false;
+  let forumAtkLastSig = "";
+  function scanForumAttacks() {
+    if (!IS_FORUM || forumAtkBusy) return;
+    const pageText = readPageTextWithoutOwnUi();
+    if (!/vous\s+allez\s+attaquer/i.test(pageText)) return;
+    const sig = forumHash(pageText);
+    if (sig === forumAtkLastSig) return;
+
+    forumAtkBusy = true;
+    try {
+      const now = Date.now();
+      const jt = forumTopicId();
+      const found = [];
+      for (const m of extractForumMessages(pageText)) {
+        try {
+          if (!isCleanPlayerName(m.author)) continue;
+          const postAt = parseForumPostDate(m.date, now);
+          if (!postAt) continue;
+          const atks = parseForumAttacksFromBody(m.body, postAt, now);
+          if (!atks.length) continue;
+          const attacker = resolveForumAuthor(m.author);
+          for (const a of atks) {
+            const item = {
+              id: "forum_atk_" + forumHash([jt, normalizePseudo(attacker), a.targetPseudo, Math.round(a.arrivalAt / 60000)].join("|")),
+              type: "attack",
+              attacker,
+              target: a.target,
+              targetPseudo: a.targetPseudo,
+              targetKind: a.targetKind,
+              troops: a.troops,
+              ants: a.ants,
+              arrivalLabel: a.arrivalLabel,
+              arrivalAt: a.arrivalAt,
+              detectedAt: a.startAt,
+              source: "forum",
+              active: true
+            };
+            item.sig = item.id;
+            const prev = found.findIndex((f) => sameAttackKey(f, item));
+            if (prev < 0) found.push(item);
+            else if (!found[prev].ants && item.ants) found[prev] = item; // même attaque postée deux fois : on garde la plus complète
+          }
+        } catch (e) {
+          // un message illisible ne doit pas bloquer les autres
+        }
+      }
+
+      const stored = readCleanTimedArray(STORAGE_KEYS.attacks, now);
+      const added = [];
+      for (const a of found) {
+        if (stored.some((x) => x && sameAttackKey(x, a))) continue;
+        stored.push(a);
+        added.push(a);
+      }
+      if (added.length) {
+        writeJsonArray(STORAGE_KEYS.attacks, stored);
+        added.forEach((a) => {
+          const movement = {
+            id: a.id,
+            type: "attack",
+            from: { name: a.attacker },
+            to: { name: a.target },
+            arrivalAt: a.arrivalAt,
+            startAt: a.detectedAt,
+            duration: Math.max(1, Math.round((a.arrivalAt - a.detectedAt) / 1000)),
+            ants: a.ants,
+            troops: a.troops,
+            arrivalLabel: a.arrivalLabel,
+            targetKind: a.targetKind,
+            source: "forum"
+          };
+          Promise.resolve(syncWithWorker({ kind: "movements", action: "create", movement }, false))
+            .then((res) => { if (!res || !res.ok) forumAtkLastSig = ""; })
+            .catch(() => { forumAtkLastSig = ""; });
+        });
+        showImportedToast(
+          added.length === 1
+            ? `Attaque de ${added[0].attacker} sur ${added[0].target} importée`
+            : `${added.length} attaques du forum importées`
+        );
+        try { renderGlobalBubble(true); } catch (e) {}
+      }
+      forumAtkLastSig = sig;
+    } finally {
+      forumAtkBusy = false;
     }
   }
 
@@ -7585,6 +7811,7 @@
     if (IS_REINE) scrapeReinePage();
     if (IS_FORUM) {
       scanForumConvoyRequests();
+      scanForumAttacks();
       consumePendingForumReply();
     }
     scrapeAllianceMembersTdc();
