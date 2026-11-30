@@ -2912,6 +2912,7 @@
         type: "hunt",
         player: (m.from && m.from.name) || "Joueur",
         area: Number(m.area) || 0,
+        source: m.source === "forum" ? "forum" : "",
         troops: [],
         arrivalLabel: m.arrivalLabel || "",
         firstSeenAt: Number(m.startAt) || now,
@@ -2920,7 +2921,7 @@
         active: true
       }));
 
-    const merged = mineLocal.concat(othersRemote);
+    const merged = dedupeForumHunts(mineLocal.concat(othersRemote));
     archiveFinishedHunts(merged, now);
     writeJsonArray(STORAGE_KEYS.hunts, merged);
     return merged;
@@ -3869,6 +3870,7 @@
     const canPruneHunts = IS_RESSOURCES || currentScan.length > 0;
     stored = stored.filter((h) => {
       if (normalizePseudo(h.player) !== normPlayer) return true;
+      if (h.source === "forum") return h.arrivalAt > now; // lue sur le forum : la page Ressources ne la montre pas
       if (!h.active || h.arrivalAt <= now) return false;
       return canPruneHunts ? seenSigs.has(h.sig) : true;
     });
@@ -3895,7 +3897,7 @@
       }
     }
 
-    const nextHunts = Array.from(bySig.values());
+    const nextHunts = dedupeForumHunts(Array.from(bySig.values()));
     archiveFinishedHunts(nextHunts, now);
     writeJsonArray(STORAGE_KEYS.hunts, nextHunts);
     const myHunts = nextHunts
@@ -4449,7 +4451,7 @@
     const canPruneAttacks = IS_ARMEE || currentScan.length > 0;
     stored = stored.filter((a) => {
       if (normalizePseudo(a.attacker) !== normAttacker) return true;
-      if (a.source === "forum") return a.arrivalAt > now; // lue sur le forum : le scan de la page Armée ne la voit pas
+      if (a.source === "forum") return a.arrivalAt > now; // lue sur le forum : la page Armée ne la montre pas
       if (!a.active || a.arrivalAt <= now) return false;
       return canPruneAttacks ? seenSigs.has(a.sig) : true;
     });
@@ -5503,6 +5505,56 @@
     return list.filter((a) => a && (a.source !== "forum" || !real.some((r) => sameAttackKey(r, a))));
   }
 
+  // Chasses : texte du jeu (« Vos chasseuses vont conquérir 125 000 cm² dans 3h 20m ») ou formulaire
+  // (« Chasse : 125 000 cm² » + « Arrivée : 22h59 »). Seuls le TDC et l'heure d'arrivée comptent.
+  function parseForumHuntsFromBody(body, postAt, now = Date.now()) {
+    const lines = String(body || "").split(/\n+/).map((l) => l.trim()).filter(Boolean);
+    const isStart = (l) => /^-*\s*(?:vos\s+chasseuses?\s+vont\s+conqu[eé]rir\b|chasse\s*:?\s*\d|vous\s+allez\s+attaquer\b)/i.test(l);
+    const pad = (n) => String(n).padStart(2, "0");
+    const out = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].replace(/^-+\s*/, "");
+      let m = line.match(/^vos\s+chasseuses?\s+vont\s+conqu[eé]rir\s+(\d[\d\s\u00a0\u202f.]*\d|\d)\s*cm(?:²|2)(.*)$/i);
+      if (!m) m = line.match(/^chasse\s*:?\s*(\d[\d\s\u00a0\u202f.]*\d|\d)\s*(?:cm(?:²|2)|tdc)?(.*)$/i);
+      if (!m) continue;
+      const area = parseFrInt(m[1]) || 0;
+      if (area <= 0) continue;
+
+      let ctx = m[2] || "";
+      for (let j = i + 1; j < lines.length && j <= i + 3 && !isStart(lines[j]); j++) ctx += " " + lines[j];
+
+      let arrivalAt = 0;
+      const rel = ctx.match(/\bdans\s+(.+?)(?=\s*-\s*(?:annuler|retour)\b|\s+arriv|$)/i);
+      if (rel) {
+        const durTxt = rel[1].trim().replace(/(\d+\s*(?:heures?|h))\s*(\d+)\s*$/i, "$1 $2m");
+        const sec = parseRemainingSeconds("dans " + durTxt);
+        if (sec !== null && sec > 0) arrivalAt = postAt + sec * 1000;
+      }
+      const lm = ctx.match(/arriv[ée]e?\s*:?\s*(demain\s+)?(?:à\s*)?(\d{1,2})\s*h\s*(\d{2})/i);
+      if (lm) {
+        const p = parisParts(postAt);
+        const tomorrow = !!lm[1];
+        let ts = parisWallToTs(p.y, p.mo, p.d + (tomorrow ? 1 : 0), +lm[2], +lm[3]);
+        if (!tomorrow && ts <= postAt) ts = parisWallToTs(p.y, p.mo, p.d + 1, +lm[2], +lm[3]);
+        if (!arrivalAt || Math.abs(ts - arrivalAt) > 90000) arrivalAt = ts; // l'heure d'arrivée affichée par le jeu fait foi
+      }
+      if (!arrivalAt || arrivalAt <= now) continue;
+      const ap = parisParts(arrivalAt);
+      out.push({ area, arrivalAt, arrivalLabel: `à ${pad(ap.h)}h${pad(ap.mi)}`, startAt: postAt });
+    }
+    return out;
+  }
+
+  function sameHuntKey(a, b) {
+    return normalizePseudo(a.player) === normalizePseudo(b.player) &&
+      Math.abs(Number(a.arrivalAt || 0) - Number(b.arrivalAt || 0)) <= 180000;
+  }
+
+  function dedupeForumHunts(list) {
+    const real = list.filter((h) => h && h.source !== "forum");
+    return list.filter((h) => h && (h.source !== "forum" || !real.some((r) => sameHuntKey(r, h))));
+  }
+
   function resolveForumAuthor(raw) {
     const known = findPlayerByPseudo(raw);
     let name = canonName(known && known.name ? known.name : raw);
@@ -5515,34 +5567,38 @@
     return name;
   }
 
-  // Importe les attaques postées dans les sujets du forum. L'attaquant = l'auteur du message.
-  let forumAtkBusy = false;
-  let forumAtkLastSig = "";
-  function scanForumAttacks() {
-    if (!IS_FORUM || forumAtkBusy) return;
+  // Importe les attaques/floods et les chasses postés dans les sujets du forum. Le joueur = l'auteur du message.
+  let forumMovBusy = false;
+  let forumMovLastSig = "";
+  function scanForumMovements() {
+    if (!IS_FORUM || forumMovBusy) return;
     const pageText = readPageTextWithoutOwnUi();
-    if (!/vous\s+allez\s+attaquer/i.test(pageText)) return;
+    if (!/vous\s+allez\s+attaquer|chasseuses?\s+vont\s+conqu[eé]rir|(?:^|\n)\s*-?\s*chasse\s*:?\s*\d/i.test(pageText)) return;
     const sig = forumHash(pageText);
-    if (sig === forumAtkLastSig) return;
+    if (sig === forumMovLastSig) return;
 
-    forumAtkBusy = true;
+    forumMovBusy = true;
     try {
       const now = Date.now();
       const jt = forumTopicId();
-      const found = [];
+      const foundAtk = [];
+      const foundHunt = [];
       for (const m of extractForumMessages(pageText)) {
         try {
           if (!isCleanPlayerName(m.author)) continue;
+          if (/formulaire|exemple|ci-dessous|mod[eè]le/i.test(m.body)) continue; // consignes, pas un vrai mouvement
           const postAt = parseForumPostDate(m.date, now);
           if (!postAt) continue;
           const atks = parseForumAttacksFromBody(m.body, postAt, now);
-          if (!atks.length) continue;
-          const attacker = resolveForumAuthor(m.author);
+          const hunts = parseForumHuntsFromBody(m.body, postAt, now);
+          if (!atks.length && !hunts.length) continue;
+          const who = resolveForumAuthor(m.author);
+
           for (const a of atks) {
             const item = {
-              id: "forum_atk_" + forumHash([jt, normalizePseudo(attacker), a.targetPseudo, Math.round(a.arrivalAt / 60000)].join("|")),
+              id: "forum_atk_" + forumHash([jt, normalizePseudo(who), a.targetPseudo, Math.round(a.arrivalAt / 60000)].join("|")),
               type: "attack",
-              attacker,
+              attacker: who,
               target: a.target,
               targetPseudo: a.targetPseudo,
               targetKind: a.targetKind,
@@ -5555,53 +5611,73 @@
               active: true
             };
             item.sig = item.id;
-            const prev = found.findIndex((f) => sameAttackKey(f, item));
-            if (prev < 0) found.push(item);
-            else if (!found[prev].ants && item.ants) found[prev] = item; // même attaque postée deux fois : on garde la plus complète
+            const prev = foundAtk.findIndex((f) => sameAttackKey(f, item));
+            if (prev < 0) foundAtk.push(item);
+            else if (!foundAtk[prev].ants && item.ants) foundAtk[prev] = item; // postée deux fois : on garde la plus complète
+          }
+
+          for (const h of hunts) {
+            const item = {
+              id: "forum_hunt_" + forumHash([jt, normalizePseudo(who), Math.round(h.arrivalAt / 60000), h.area].join("|")),
+              type: "hunt",
+              player: who,
+              area: h.area,
+              troops: [],
+              arrivalLabel: h.arrivalLabel,
+              firstSeenAt: h.startAt,
+              detectedAt: h.startAt,
+              arrivalAt: h.arrivalAt,
+              source: "forum",
+              active: true
+            };
+            item.sig = item.id;
+            if (!foundHunt.some((f) => sameHuntKey(f, item))) foundHunt.push(item);
           }
         } catch (e) {
           // un message illisible ne doit pas bloquer les autres
         }
       }
 
-      const stored = readCleanTimedArray(STORAGE_KEYS.attacks, now);
-      const added = [];
-      for (const a of found) {
-        if (stored.some((x) => x && sameAttackKey(x, a))) continue;
-        stored.push(a);
-        added.push(a);
+      const retry = () => { forumMovLastSig = ""; };
+      const send = (movement) =>
+        Promise.resolve(syncWithWorker({ kind: "movements", action: "create", movement }, false))
+          .then((res) => { if (!res || !res.ok) retry(); })
+          .catch(retry);
+
+      const storedAtk = readCleanTimedArray(STORAGE_KEYS.attacks, now);
+      const addedAtk = foundAtk.filter((a) => !storedAtk.some((x) => x && sameAttackKey(x, a)));
+      if (addedAtk.length) {
+        writeJsonArray(STORAGE_KEYS.attacks, storedAtk.concat(addedAtk));
+        addedAtk.forEach((a) => send({
+          id: a.id, type: "attack", from: { name: a.attacker }, to: { name: a.target },
+          arrivalAt: a.arrivalAt, startAt: a.detectedAt,
+          duration: Math.max(1, Math.round((a.arrivalAt - a.detectedAt) / 1000)),
+          ants: a.ants, troops: a.troops, arrivalLabel: a.arrivalLabel, targetKind: a.targetKind, source: "forum"
+        }));
       }
-      if (added.length) {
-        writeJsonArray(STORAGE_KEYS.attacks, stored);
-        added.forEach((a) => {
-          const movement = {
-            id: a.id,
-            type: "attack",
-            from: { name: a.attacker },
-            to: { name: a.target },
-            arrivalAt: a.arrivalAt,
-            startAt: a.detectedAt,
-            duration: Math.max(1, Math.round((a.arrivalAt - a.detectedAt) / 1000)),
-            ants: a.ants,
-            troops: a.troops,
-            arrivalLabel: a.arrivalLabel,
-            targetKind: a.targetKind,
-            source: "forum"
-          };
-          Promise.resolve(syncWithWorker({ kind: "movements", action: "create", movement }, false))
-            .then((res) => { if (!res || !res.ok) forumAtkLastSig = ""; })
-            .catch(() => { forumAtkLastSig = ""; });
-        });
-        showImportedToast(
-          added.length === 1
-            ? `Attaque de ${added[0].attacker} sur ${added[0].target} importée`
-            : `${added.length} attaques du forum importées`
-        );
+
+      const storedHunt = readCleanTimedArray(STORAGE_KEYS.hunts, now);
+      const addedHunt = foundHunt.filter((h) => !storedHunt.some((x) => x && sameHuntKey(x, h)));
+      if (addedHunt.length) {
+        writeJsonArray(STORAGE_KEYS.hunts, storedHunt.concat(addedHunt));
+        addedHunt.forEach((h) => send({
+          id: h.id, type: "hunt", from: { name: h.player },
+          arrivalAt: h.arrivalAt, startAt: h.detectedAt,
+          duration: Math.max(1, Math.round((h.arrivalAt - h.detectedAt) / 1000)),
+          area: h.area, arrivalLabel: h.arrivalLabel, source: "forum"
+        }));
+      }
+
+      if (addedAtk.length || addedHunt.length) {
+        const parts = [];
+        if (addedAtk.length) parts.push(`${addedAtk.length} attaque${addedAtk.length > 1 ? "s" : ""}`);
+        if (addedHunt.length) parts.push(`${addedHunt.length} chasse${addedHunt.length > 1 ? "s" : ""}`);
+        showImportedToast(`Forum : ${parts.join(" + ")} importée${addedAtk.length + addedHunt.length > 1 ? "s" : ""}`);
         try { renderGlobalBubble(true); } catch (e) {}
       }
-      forumAtkLastSig = sig;
+      forumMovLastSig = sig;
     } finally {
-      forumAtkBusy = false;
+      forumMovBusy = false;
     }
   }
 
@@ -7811,7 +7887,7 @@
     if (IS_REINE) scrapeReinePage();
     if (IS_FORUM) {
       scanForumConvoyRequests();
-      scanForumAttacks();
+      scanForumMovements();
       consumePendingForumReply();
     }
     scrapeAllianceMembersTdc();
