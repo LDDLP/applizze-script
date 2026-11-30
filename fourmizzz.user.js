@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.48-worker
+// @version      0.6.46-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.48-worker";
+  const SCRIPT_VERSION = "0.6.46-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -158,6 +158,20 @@
     return JSON.stringify(payload);
   }
 
+  // Purge unique des anciennes données (anciens pseudos) : à chaque changement de DATA_EPOCH,
+  // les caches locaux sont effacés puis reconstruits depuis la page Membres.
+  const DATA_EPOCH = "2026-11-30";
+  try {
+    if (localStorage.getItem("fmz_data_epoch") !== DATA_EPOCH) {
+      [
+        "fmz_members_auth_v1", "fmz_alliance_tdc_v1", "fmz_alliance_stats_v1", "fmz_player_profiles_v1",
+        "fmz_alliance_roster_v1", "fmz_alliance_history_v1", "fmz_known_members_v1",
+        "fmz_sent_sig_v2", "fmz_last_pull_v1", "fmz_members_fetch_at_v1"
+      ].forEach((k) => localStorage.removeItem(k));
+      localStorage.setItem("fmz_data_epoch", DATA_EPOCH);
+    }
+  } catch (e) {}
+
   loadSentSigs();
   let nextRetryAt = 0;
   const RETRY_DELAY_MS = 60 * 1000;
@@ -244,10 +258,12 @@
     if (!clean.length) return false;
     const prev = readMembersAuth();
     const sig = (arr) => JSON.stringify(arr.slice().sort());
-    if (prev && sig(prev.names) === sig(clean)) return false;
-    try {
-      localStorage.setItem(STORAGE_KEYS.membersAuth, JSON.stringify({ names: clean, at: Date.now() }));
-    } catch (e) {}
+    const same = !!(prev && sig(prev.names) === sig(clean));
+    if (!same) {
+      try {
+        localStorage.setItem(STORAGE_KEYS.membersAuth, JSON.stringify({ names: clean, at: Date.now() }));
+      } catch (e) {}
+    }
     const keys = new Set(clean.map(normalizePseudo));
     // Les anciens membres disparaissent des données locales
     try {
@@ -259,12 +275,17 @@
       if (changed) writeAllianceTdcMap(map);
       const stats = readAllianceStats();
       if (stats && Array.isArray(stats.topPlayers)) {
+        const before = stats.topPlayers.length;
         stats.topPlayers = stats.topPlayers.filter((p) => keys.has(normalizePseudo(p && (p.name || p.pseudo || p.player))));
-        stats.memberCount = stats.topPlayers.length;
-        writeAllianceStats(stats);
+        if (stats.topPlayers.length !== before) {
+          stats.memberCount = stats.topPlayers.length;
+          stats.totalTdc = stats.topPlayers.reduce((s, p) => s + (Number(p && p.tdc) || 0), 0);
+          stats.avgTdc = stats.topPlayers.length ? Math.round(stats.totalTdc / stats.topPlayers.length) : 0;
+          writeAllianceStats(stats);
+        }
       }
     } catch (e) {}
-    return true;
+    return !same;
   }
 
   function getKnownAllianceKeys() {
@@ -3526,9 +3547,12 @@
             updatedAt: prof.updatedAt || now
           };
         });
-      syncWithWorker({ kind: "players", alliance: OWN_ALLIANCE_TAG, players: playersList, members: scannedList }, "lddlp_players");
+      // Les stats partent APRÈS les joueurs : le Worker doit d'abord connaître la liste officielle des membres.
+      const playersPush = syncWithWorker({ kind: "players", alliance: OWN_ALLIANCE_TAG, players: playersList, members: scannedList }, "lddlp_players");
       if (statsPayload) {
-        syncWithWorker({ kind: "stats", alliance: OWN_ALLIANCE_TAG, stats: statsPayload }, "lddlp_stats");
+        Promise.resolve(playersPush).catch(() => {}).then(() =>
+          syncWithWorker({ kind: "stats", alliance: OWN_ALLIANCE_TAG, stats: statsPayload }, "lddlp_stats")
+        );
       }
       if (!dataUnchanged || forceScan) showImportedToast(`Membres importés (${count})`);
     }
