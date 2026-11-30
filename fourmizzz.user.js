@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.41-worker
+// @version      0.6.42-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.41-worker";
+  const SCRIPT_VERSION = "0.6.42-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -5334,25 +5334,42 @@
       const author = String(parts[1] || "").toLowerCase();
       const date = String(parts[2] || "");
       const norm = (s) => String(s || "").replace(/\s+/g, " ").trim().toLowerCase();
-      const dateEls = Array.from(document.querySelectorAll("*"))
-        .filter((el) => !inScript(el) && el.children.length === 0 && norm(el.textContent) === norm(date));
+      // La date peut être un simple nœud texte à côté du pseudo : on parcourt les nœuds texte
+      const dateEls = [];
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        if (norm(node.nodeValue) === norm(date) && node.parentElement && !inScript(node.parentElement)) {
+          dateEls.push(node.parentElement);
+        }
+      }
       const PENCIL = /modif|edit|crayon|pencil|éditer/i;
       const DANGER = /suppr|delet|supp|remove|croix|close/i;
+      const attrsOf = (el) => ["src", "href", "title", "alt", "onclick", "class", "id", "name", "value"]
+        .map((a) => String(el.getAttribute(a) || "")).join(" ");
+      const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
       for (const dEl of dateEls) {
-        let box = dEl.parentElement;
-        for (let depth = 0; box && depth < 7; depth++, box = box.parentElement) {
+        let box = dEl;
+        for (let depth = 0; box && depth < 8; depth++, box = box.parentElement) {
           const txt = String(box.innerText || "");
           if (!norm(txt).includes(author)) continue;
           const dateLines = txt.split(/\n+/).filter((l) => FORUM_DATE_RE.test(l.trim())).length;
           if (dateLines > 1) break; // on est monté trop haut (plusieurs messages)
-          const cand = Array.from(box.querySelectorAll("a, img, input, button, span, i"))
-            .filter((el) => !inScript(el))
-            .find((el) => {
-              const attrs = ["src", "href", "title", "alt", "onclick", "class", "id", "name", "value"]
-                .map((a) => String(el.getAttribute(a) || "")).join(" ");
-              return PENCIL.test(attrs) && !DANGER.test(attrs);
-            });
-          if (cand) return cand;
+          // 1) icône dont les attributs parlent de modification
+          const all = Array.from(box.querySelectorAll("a, img, input, button, span, i")).filter((el) => !inScript(el));
+          const byAttr = all.find((el) => PENCIL.test(attrsOf(el)) && !DANGER.test(attrsOf(el)));
+          if (byAttr) return byAttr;
+          // 2) à défaut : les deux petites icônes à droite du message (crayon puis croix) → la plus à gauche
+          const icons = Array.from(box.querySelectorAll("img, input[type=image], a"))
+            .filter((el) => !inScript(el) && visible(el))
+            .filter((el) => el.tagName === "IMG" || el.type === "image" || el.querySelector("img"))
+            .filter((el) => !DANGER.test(attrsOf(el)))
+            .filter((el) => { const r = el.getBoundingClientRect(); return r.width <= 60 && r.height <= 60; });
+          const topIcons = icons.filter((el) => !icons.some((o) => o !== el && el.contains(o)));
+          if (topIcons.length >= 2) {
+            topIcons.sort((x, y) => x.getBoundingClientRect().left - y.getBoundingClientRect().left);
+            return topIcons[0];
+          }
         }
       }
       return null;
