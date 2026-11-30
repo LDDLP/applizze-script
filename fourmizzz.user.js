@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.40-worker
+// @version      0.6.41-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.40-worker";
+  const SCRIPT_VERSION = "0.6.41-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -5004,6 +5004,7 @@
           forumRedirect = {
             url: forumTopicUrl(),
             requestId: matchingReq.id,
+            forumKey: matchingReq.forumKey || "",
             text: buildForumReplyText({
               fromName: canonName(fromName),
               toName: canonName(destName || matchingReq.player),
@@ -5120,7 +5121,12 @@
       cur.body.push(line);
     }
     if (cur) messages.push(cur);
-    return messages.map((m) => ({ ...m, body: m.body.join("\n") }));
+    // Les rapports « ✅ Convoi envoyé… » peuvent être dans un message à part OU ajoutés (crayon) dans la demande elle-même.
+    return messages.map((m) => ({
+      ...m,
+      body: m.body.filter((l) => !/convoi\s+envoy/i.test(l)).join("\n"),
+      reports: m.body.filter((l) => /convoi\s+envoy/i.test(l))
+    }));
   }
 
   function readForumSeen() {
@@ -5152,7 +5158,6 @@
       const seen = readForumSeen();
       let seenChanged = false;
       const messages = extractForumMessages();
-      const isReport = (b) => /convoi\s+envoy/i.test(b);
       const escRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
       // Statut d'une demande d'après les rapports « ✅ Convoi envoyé par X à JOUEUR : … » postés ensuite dans le sujet.
@@ -5160,12 +5165,13 @@
       const forumRequestState = (idx, m, wood, apples) => {
         const toRe = new RegExp("(?:^|\\s)à\\s+" + escRe(m.author) + "\\s*:", "i");
         let last = null;
+        const takeReports = (o) => {
+          (o.reports || []).forEach((line) => { if (toRe.test(line)) last = { body: line }; });
+        };
+        takeReports(m); // rapports ajoutés dans la demande elle-même
         for (let j = idx + 1; j < messages.length; j++) {
           const o = messages[j];
-          if (isReport(o.body)) {
-            if (toRe.test(o.body)) last = o;
-            continue;
-          }
+          takeReports(o);
           if (o.author.toLowerCase() === m.author.toLowerCase()) {
             const r = parseForumResources(o.body);
             if (r.wood > 0 || r.apples > 0) break; // nouvelle demande du même joueur
@@ -5182,7 +5188,7 @@
 
       for (let mi = 0; mi < messages.length; mi++) {
         const m = messages[mi];
-        if (/formulaire|exemple|ci-dessous|convoi\s+envoy/i.test(m.body)) continue; // consignes + rapports déjà postés
+        if (/formulaire|exemple|ci-dessous/i.test(m.body)) continue; // consignes
         let { wood, apples } = parseForumResources(m.body);
         if (wood <= 0 && apples <= 0) continue;
         if (!isCleanPlayerName(m.author)) continue;
@@ -5254,11 +5260,11 @@
     }
   }
 
-  function queuePendingForumReply({ url, text, requestId }) {
+  function queuePendingForumReply({ url, text, requestId, forumKey }) {
     try {
       localStorage.setItem(
         STORAGE_KEYS.pendingForumReply,
-        JSON.stringify({ url, text, requestId: String(requestId || ""), expiresAt: Date.now() + 5 * 60 * 1000 })
+        JSON.stringify({ url, text, requestId: String(requestId || ""), forumKey: String(forumKey || ""), expiresAt: Date.now() + 5 * 60 * 1000 })
       );
     } catch (e) {}
   }
@@ -5298,12 +5304,14 @@
     });
     if (ta) {
       ta.focus();
-      ta.value = String(data.text || "");
+      // Édition (crayon) : on AJOUTE le rapport à la suite du message existant ; réponse vide : on le met tel quel
+      const prev = String(ta.value || "").replace(/\s+$/, "");
+      ta.value = prev ? prev + "\n" + String(data.text || "") : String(data.text || "");
       ta.dispatchEvent(new Event("input", { bubbles: true }));
       ta.dispatchEvent(new Event("change", { bubbles: true }));
       try { ta.scrollIntoView({ block: "center" }); } catch (e) {}
       clear();
-      showImportedToast("Rapport de convoi pré-rempli : clique sur Envoyer");
+      showImportedToast(data.pencilClicks ? "Rapport ajouté à la demande : valide la modification" : "Rapport de convoi pré-rempli : clique sur Envoyer");
       return;
     }
 
@@ -5319,7 +5327,49 @@
       (el.closest("a, button, input") || el).click();
     };
 
-    // Dans le sujet : « Répondre » ; dans l'onglet Convois : le sujet ; sinon : l'onglet « Convois »
+    // Crayon (modifier) du message de la demande concernée : on y ajoute le rapport au lieu de poster une réponse
+    const findPencilOfRequest = (forumKey) => {
+      const parts = String(forumKey || "").split("|");
+      if (parts.length < 5) return null;
+      const author = String(parts[1] || "").toLowerCase();
+      const date = String(parts[2] || "");
+      const norm = (s) => String(s || "").replace(/\s+/g, " ").trim().toLowerCase();
+      const dateEls = Array.from(document.querySelectorAll("*"))
+        .filter((el) => !inScript(el) && el.children.length === 0 && norm(el.textContent) === norm(date));
+      const PENCIL = /modif|edit|crayon|pencil|éditer/i;
+      const DANGER = /suppr|delet|supp|remove|croix|close/i;
+      for (const dEl of dateEls) {
+        let box = dEl.parentElement;
+        for (let depth = 0; box && depth < 7; depth++, box = box.parentElement) {
+          const txt = String(box.innerText || "");
+          if (!norm(txt).includes(author)) continue;
+          const dateLines = txt.split(/\n+/).filter((l) => FORUM_DATE_RE.test(l.trim())).length;
+          if (dateLines > 1) break; // on est monté trop haut (plusieurs messages)
+          const cand = Array.from(box.querySelectorAll("a, img, input, button, span, i"))
+            .filter((el) => !inScript(el))
+            .find((el) => {
+              const attrs = ["src", "href", "title", "alt", "onclick", "class", "id", "name", "value"]
+                .map((a) => String(el.getAttribute(a) || "")).join(" ");
+              return PENCIL.test(attrs) && !DANGER.test(attrs);
+            });
+          if (cand) return cand;
+        }
+      }
+      return null;
+    };
+    if (data.forumKey && !data.pencilClicks) {
+      const pencil = findPencilOfRequest(data.forumKey);
+      if (pencil) {
+        data.pencilClicks = 1;
+        act(pencil);
+        // Si l'édition s'ouvre sans recharger la page, on reprend après le clic
+        setTimeout(consumePendingForumReply, 1800);
+        setTimeout(consumePendingForumReply, 3600);
+        return;
+      }
+    }
+
+    // Dans le sujet : « Répondre » (repli) ; dans l'onglet Convois : le sujet ; sinon : l'onglet « Convois »
     const reply = findClickable(/^répondre$/i);
     if (reply) return act(reply);
     const topic = findClickable(/^demande\s+de\s+convois?$/i);
