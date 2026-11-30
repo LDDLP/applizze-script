@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.44-worker
+// @version      0.6.45-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.44-worker";
+  const SCRIPT_VERSION = "0.6.45-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -4480,6 +4480,42 @@
     return Array.from(byKey.values());
   }
 
+  // ---------- Cycle d'une demande de convoi ----------
+  // todo        : ouverte ou livrée en partie (reste dans « À traiter »)
+  // processing  : tout est couvert par des convois, le dernier n'est pas encore arrivé
+  // treated     : le dernier convoi est arrivé, la demande reste affichée 18 h puis est archivée
+  // hidden      : archivée / clôturée sans livraison / plus de 18 h après l'arrivée
+  const TREATED_KEEP_MS = 18 * 60 * 60 * 1000;
+
+  function requestLastArrivalAt(r) {
+    let max = 0;
+    for (const d of (r && r.deliveries) || []) {
+      const t = Number(d && d.arrivalAt || 0);
+      if (Number.isFinite(t) && t > max) max = t;
+    }
+    return max;
+  }
+
+  function getRequestState(r, now = Date.now()) {
+    if (!r) return { state: "hidden" };
+    if (r.status !== "done") return { state: "todo" };
+    const hasDeliveries = Array.isArray(r.deliveries) && r.deliveries.length > 0;
+    if (!hasDeliveries) return { state: "hidden" };
+    const lastArr = requestLastArrivalAt(r);
+    if (lastArr > now) return { state: "processing", arrivalAt: lastArr };
+    const treatedAt = lastArr || Number(r.doneAt || 0);
+    if (!treatedAt) return { state: "hidden" };
+    const expiresAt = treatedAt + TREATED_KEEP_MS;
+    if (now >= expiresAt) return { state: "hidden" };
+    return { state: "treated", treatedAt, expiresAt };
+  }
+
+  function convoyRequestsSig(now = Date.now()) {
+    return convoyRequests
+      .map((r) => `${r && r.id}:${getRequestState(r, now).state}:${r && Array.isArray(r.deliveries) ? r.deliveries.length : 0}`)
+      .join(",");
+  }
+
   function isOwnRequest(r, currentUser) {
     if (r && r.source === "forum") return samePseudo(r.player, currentUser);
     return samePseudo(r && r.player, currentUser) || samePseudo(r && r.createdBy, currentUser);
@@ -4996,7 +5032,7 @@
         const leftAfter = reqRemaining(matchingReq);
         if (leftAfter.wood <= 0 && leftAfter.apples <= 0) {
           matchingReq.status = "done";
-          matchingReq.doneAt = now;
+          matchingReq.doneAt = requestLastArrivalAt(matchingReq) || now;
         }
         delete convoyDrafts[matchingReq.id];
         requestsChanged = true;
@@ -5798,6 +5834,8 @@
         padding:6px 4px;border-top:1px solid rgba(148,163,184,.12);line-height:1.35;
       }
       .fmz-gb-row.soon{background:rgba(239,68,68,.14);padding:6px 7px;border-radius:8px}
+      .fmz-gb-row.processing{border-left:2px solid #60a5fa;padding-left:7px}
+      .fmz-gb-row.treated{opacity:.6;border-left:2px solid #4ade80;padding-left:7px}
       .fmz-gb-row.targeted-me{border-left:2px solid #f87171;padding-left:7px}
       .fmz-gb-row.will-fail{background:rgba(245,158,11,.14);border-left:2px solid #fbbf24;padding:6px 7px;border-radius:8px}
       .fmz-gb-row:first-of-type{border-top:none;padding-top:2px}
@@ -6460,6 +6498,68 @@
       ? `<div class="fmz-gb-empty">Aucun convoi en cours.</div>`
       : partialRows.concat(directRows).join("");
 
+    const deliverersOf = (r) => {
+      const names = [];
+      for (const d of r.deliveries || []) {
+        const n = playerDisplayName(d && (d.by || d.loggedBy) || "");
+        if (n && !names.some((x) => normalizePseudo(x) === normalizePseudo(n))) names.push(n);
+      }
+      return names;
+    };
+
+    const processingRequests = convoyRequests
+      .map((r) => ({ r, st: getRequestState(r, now) }))
+      .filter((x) => x.st.state === "processing")
+      .sort((a, b) => a.st.arrivalAt - b.st.arrivalAt);
+    const treatedRequests = convoyRequests
+      .map((r) => ({ r, st: getRequestState(r, now) }))
+      .filter((x) => x.st.state === "treated")
+      .sort((a, b) => b.st.treatedAt - a.st.treatedAt);
+
+    const adminDeleteHtml = (r) =>
+      isConvoyAdmin()
+        ? `<div class="fmz-gb-actions"><button class="fmz-gb-btn" data-cv-act="delete" data-cv-id="${esc(r.id)}" type="button">🗑️ Supprimer la demande</button></div>`
+        : "";
+
+    const processingHtml = processingRequests
+      .map(({ r, st }) => {
+        const leftSec = Math.max(0, Math.ceil((st.arrivalAt - now) / 1000));
+        const by = deliverersOf(r);
+        return `
+          <div class="fmz-gb-row processing">
+            <div class="fmz-gb-row-top">
+              <span><b>${pnHtml(playerDisplayName(r.player))}</b> · 🪵 ${formatNumber(r.wood)} · 🍎 ${formatNumber(r.apples)}</span>
+              <span class="fmz-gb-cd" data-cd="${st.arrivalAt}">${formatDuration(leftSec)}</span>
+            </div>
+            <div class="fmz-gb-tdc">⏳ En cours de traitement${by.length ? ` · ${by.map((n) => pnHtml(n)).join(", ")}` : ""}</div>
+            ${r.note ? `<div class="fmz-gb-sub">${esc(r.note)}</div>` : ""}
+            ${adminDeleteHtml(r)}
+          </div>
+        `;
+      })
+      .join("");
+
+    const treatedHtml = treatedRequests
+      .map(({ r, st }) => {
+        const leftSec = Math.max(0, Math.ceil((st.expiresAt - now) / 1000));
+        const by = deliverersOf(r);
+        const d = new Date(st.treatedAt);
+        const hh = String(d.getHours()).padStart(2, "0");
+        const mm = String(d.getMinutes()).padStart(2, "0");
+        return `
+          <div class="fmz-gb-row treated">
+            <div class="fmz-gb-row-top">
+              <span><b>${pnHtml(playerDisplayName(r.player))}</b> · 🪵 ${formatNumber(r.wood)} · 🍎 ${formatNumber(r.apples)}</span>
+              <span>✅</span>
+            </div>
+            <div class="fmz-gb-tdc">Traitée · arrivée à ${hh}h${mm}${by.length ? ` · ${by.map((n) => pnHtml(n)).join(", ")}` : ""}</div>
+            <div class="fmz-gb-sub">🗄️ Archivée dans <span class="fmz-gb-cd" data-cd="${st.expiresAt}">${formatDuration(leftSec)}</span></div>
+            ${adminDeleteHtml(r)}
+          </div>
+        `;
+      })
+      .join("");
+
     const createFormHtml = `
       <label class="fmz-gb-lbl">🪵 Bois demandé</label>
       <input id="fmz-cv-wood" class="fmz-gb-inp" type="number" min="0" placeholder="0">
@@ -6491,9 +6591,11 @@
       </div>
 
       ${renderSectionBlock("cv_treat", "📥 Demandes à traiter", openCount, toTreatHtml, "in", !!collapsedMap.cv_treat)}
-      ${renderSectionBlock("cv_ongoing", "🚚 Convois en cours", ongoingTotal, ongoingHtml, "out", !!collapsedMap.cv_ongoing)}
+      ${processingRequests.length ? renderSectionBlock("cv_processing", "⏳ Demandes en cours de traitement", processingRequests.length, processingHtml, "out", !!collapsedMap.cv_processing) : ""}
+      ${treatedRequests.length ? renderSectionBlock("cv_treated", "✅ Demandes traitées (18 h)", treatedRequests.length, treatedHtml, "in", !!collapsedMap.cv_treated) : ""}
       ${renderSectionBlock("cv_create", "➕ Demander des ressources", "", createFormHtml, "hunt", !!collapsedMap.cv_create)}
       ${msgHtml}
+      ${renderSectionBlock("cv_ongoing", "🚚 Convois en cours", ongoingTotal, ongoingHtml, "out", !!collapsedMap.cv_ongoing)}
     `;
   }
 
@@ -6716,7 +6818,7 @@
       allAllianceAttacks.length,
       getAllActiveHunts(now).length,
       getOngoingDirectConvoys(now).length,
-      convoyRequests.length,
+      convoyRequestsSig(now),
       syncStatus.state,
       syncStatus.label,
       updateAvailableInfo.available ? "1" : "0",
