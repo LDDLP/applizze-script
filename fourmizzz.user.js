@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.51-worker
+// @version      0.6.52-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.51-worker";
+  const SCRIPT_VERSION = "0.6.52-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -251,17 +251,24 @@
     return hit ? playerDisplayName(hit) : clean;
   }
 
-  function applyMembersAuth(names) {
+  const MEMBERS_AUTH_LOCAL_TRUST_MS = 6 * 60 * 60 * 1000;
+
+  // source "scan" = lu sur la page Membres par CE navigateur ; "remote" = renvoyé par le Worker.
+  // Un scan local récent prime : une liste distante périmée / incomplète ne doit pas vider le classement.
+  function applyMembersAuth(names, source = "scan") {
     const clean = (Array.isArray(names) ? names : [])
       .map((n) => playerDisplayName(n))
       .filter((n) => isCleanPlayerName(n));
     if (!clean.length) return false;
     const prev = readMembersAuth();
+    if (source === "remote" && prev && prev.src === "scan" && Date.now() - Number(prev.at || 0) < MEMBERS_AUTH_LOCAL_TRUST_MS) {
+      return false;
+    }
     const sig = (arr) => JSON.stringify(arr.slice().sort());
     const same = !!(prev && sig(prev.names) === sig(clean));
-    if (!same) {
+    if (!same || (prev && (prev.src !== source || source === "scan"))) {
       try {
-        localStorage.setItem(STORAGE_KEYS.membersAuth, JSON.stringify({ names: clean, at: Date.now() }));
+        localStorage.setItem(STORAGE_KEYS.membersAuth, JSON.stringify({ names: clean, at: Date.now(), src: source }));
       } catch (e) {}
     }
     const keys = new Set(clean.map(normalizePseudo));
@@ -3185,7 +3192,7 @@
     if (data.unchanged) return false;
 
     if (Array.isArray(data.members) && data.members.length) {
-      applyMembersAuth(data.members);
+      applyMembersAuth(data.members, "remote");
     }
 
     // Auto-réparation : si le Worker connaît moins de joueurs que ce navigateur (base vidée / incomplète),
@@ -3244,7 +3251,7 @@
 
   // Seule la page "alliance.php?Membres" (sans autre paramètre) est celle de NOTRE alliance.
   function isOwnMembersUrl() {
-    return /^\?membres\/?$/i.test(window.location.search);
+    return /(?:^\?|&)membres(?:[=&/]|$)/i.test(window.location.search);
   }
 
   function isMembersPageView() {
@@ -3611,7 +3618,7 @@
   // Le script ne dispose d'aucune API Fourmizzz : il lit les pages du jeu. Pour garder la liste des membres
   // à jour sans que personne n'ouvre la page Membres, il la recharge lui-même (même site, session du joueur).
   const MEMBERS_FETCH_KEY = "fmz_members_fetch_at_v1";
-  const MEMBERS_FETCH_EVERY_MS = 30 * 60 * 1000;
+  const MEMBERS_FETCH_EVERY_MS = 5 * 60 * 1000;
   let membersFetchBusy = false;
 
   async function refreshMembersInBackground(force = false) {
@@ -7283,6 +7290,7 @@
       if (IS_CONSTRUCTION) scrapeConstructionPage(true);
       if (IS_LABORATOIRE) scrapeLaboratoirePage(true);
       scrapeAllianceMembersTdc(true);
+      refreshMembersInBackground(true);
       checkScriptUpdate(true);
       pullFromWorker(true).finally(() => renderGlobalBubble(true));
       return;
@@ -7623,7 +7631,7 @@
       }
       setTimeout(maybeAutoOpenAuth, 1200);
       setTimeout(() => refreshMembersInBackground(false), 4000);
-      setInterval(() => { if (!document.hidden) refreshMembersInBackground(false); }, 5 * 60 * 1000);
+      setInterval(() => { if (!document.hidden) refreshMembersInBackground(false); }, 2 * 60 * 1000);
       setTimeout(() => tryStartGuide(0), 3500);
 
       ["pointerdown", "keydown", "touchstart", "scroll"].forEach((evName) => {
