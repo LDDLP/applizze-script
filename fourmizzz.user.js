@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.43-worker
+// @version      0.6.44-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.43-worker";
+  const SCRIPT_VERSION = "0.6.44-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -5253,7 +5253,16 @@
         if (convoyRequests.some((r) => r && String(r.id) === newReq.id)) continue;
         convoyRequests.push(newReq);
         saveConvoyRequestsLocal();
-        syncWithWorker({ kind: "requests", action: "create", request: newReq }, false);
+        syncWithWorker({ kind: "requests", action: "create", request: newReq }, false)
+          .then((res) => {
+            if (res && res.ok && res.data && res.data.duplicate) {
+              // Déjà archivée côté serveur : on ne la garde pas
+              convoyRequests = convoyRequests.filter((r) => !(r && String(r.id) === newReq.id));
+              saveConvoyRequestsLocal();
+              try { renderGlobalBubble(true); } catch (e) {}
+            }
+          })
+          .catch(() => {});
         showImportedToast(`Demande forum de ${player} ajoutée`);
        } catch (e) {
         // une erreur sur un message ne doit pas empêcher d'enregistrer les autres comme « vus »
@@ -5332,90 +5341,8 @@
       (el.closest("a, button, input") || el).click();
     };
 
-    // Crayon (modifier) du message de la demande concernée : on y ajoute le rapport au lieu de poster une réponse
-    const pencilDiag = { dates: 0, boxes: 0, icons: 0 };
-    const findPencilOfRequest = (forumKey) => {
-      const parts = String(forumKey || "").split("|");
-      if (parts.length < 5) return null;
-      const author = String(parts[1] || "").toLowerCase();
-      const date = String(parts[2] || "");
-      const norm = (s) => String(s || "").replace(/\s+/g, " ").trim().toLowerCase();
-      // La date peut être un simple nœud texte à côté du pseudo : on parcourt les nœuds texte
-      const dateEls = [];
-      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-      while (walker.nextNode()) {
-        const node = walker.currentNode;
-        if (norm(node.nodeValue) === norm(date) && node.parentElement && !inScript(node.parentElement)) {
-          dateEls.push(node.parentElement);
-        }
-      }
-      pencilDiag.dates = dateEls.length;
-      const PENCIL = /modif|edit|crayon|pencil|éditer/i;
-      const DANGER = /suppr|delet|supp|remove|croix|close/i;
-      const attrsOf = (el) => ["src", "href", "title", "alt", "onclick", "class", "id", "name", "value"]
-        .map((a) => String(el.getAttribute(a) || "")).join(" ");
-      const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
-      for (const dEl of dateEls) {
-        let box = dEl;
-        for (let depth = 0; box && depth < 8; depth++, box = box.parentElement) {
-          const txt = String(box.innerText || "");
-          if (!norm(txt).includes(author)) continue;
-          const dateLines = txt.split(/\n+/).filter((l) => FORUM_DATE_RE.test(l.trim())).length;
-          if (dateLines > 1) break; // on est monté trop haut (plusieurs messages)
-          pencilDiag.boxes++;
-          // 1) icône dont les attributs parlent de modification
-          const all = Array.from(box.querySelectorAll("a, img, input, button, span, i")).filter((el) => !inScript(el));
-          const byAttr = all.find((el) => PENCIL.test(attrsOf(el)) && !DANGER.test(attrsOf(el)));
-          if (byAttr) return byAttr;
-          // 2) à défaut : les deux petites icônes à droite du message (crayon puis croix) → la plus à gauche
-          const icons = Array.from(box.querySelectorAll("img, input[type=image], a"))
-            .filter((el) => !inScript(el) && visible(el))
-            .filter((el) => el.tagName === "IMG" || el.type === "image" || el.querySelector("img"))
-            .filter((el) => !DANGER.test(attrsOf(el)))
-            .filter((el) => { const r = el.getBoundingClientRect(); return r.width <= 60 && r.height <= 60; });
-          const topIcons = icons.filter((el) => !icons.some((o) => o !== el && el.contains(o)));
-          pencilDiag.icons = Math.max(pencilDiag.icons, topIcons.length);
-          if (topIcons.length >= 2) {
-            topIcons.sort((x, y) => x.getBoundingClientRect().left - y.getBoundingClientRect().left);
-            return topIcons[0];
-          }
-        }
-      }
-      return null;
-    };
-    if (data.forumKey && !data.pencilClicks) {
-      const pencil = findPencilOfRequest(data.forumKey);
-      if (pencil) {
-        data.pencilClicks = 1;
-        act(pencil);
-        // Si l'édition s'ouvre sans recharger la page, on reprend après le clic
-        setTimeout(consumePendingForumReply, 1800);
-        setTimeout(consumePendingForumReply, 3600);
-        return;
-      }
-    }
-
-    // Dans le sujet : « Répondre » (repli) ; dans l'onglet Convois : le sujet ; sinon : l'onglet « Convois »
+    // Dans le sujet : « Répondre » ; dans l'onglet Convois : le sujet ; sinon : l'onglet « Convois »
     const reply = findClickable(/^répondre$/i);
-    if (reply && data.forumKey) {
-      // Sujet affiché mais crayon introuvable : on ne poste pas de réponse, on copie le rapport pour le coller dans le crayon
-      const txt = String(data.text || "");
-      let copied = false;
-      try {
-        const tmp = document.createElement("textarea");
-        tmp.value = txt;
-        tmp.style.cssText = "position:fixed;opacity:0;left:-999px;top:0";
-        document.body.appendChild(tmp);
-        tmp.focus();
-        tmp.select();
-        copied = document.execCommand("copy");
-        tmp.remove();
-      } catch (e) {}
-      try { if (!copied && navigator.clipboard) navigator.clipboard.writeText(txt); } catch (e) {}
-      clear();
-      showImportedToast(`Crayon introuvable (dates ${pencilDiag.dates}, blocs ${pencilDiag.boxes}, icônes ${pencilDiag.icons}) — rapport copié : colle-le dans le crayon`);
-      return;
-    }
     if (reply) return act(reply);
     const topic = findClickable(/^demande\s+de\s+convois?$/i);
     if (topic) return act(topic);
