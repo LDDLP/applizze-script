@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.50-worker
+// @version      0.6.51-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.50-worker";
+  const SCRIPT_VERSION = "0.6.51-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -3188,6 +3188,21 @@
       applyMembersAuth(data.members);
     }
 
+    // Auto-réparation : si le Worker connaît moins de joueurs que ce navigateur (base vidée / incomplète),
+    // on oublie les empreintes d'envoi pour que le prochain scan renvoie la liste complète.
+    try {
+      const remoteCount = Array.isArray(data.players) ? data.players.filter((p) => p && Number(p.tdc) > 0).length : 0;
+      const localCount = Object.entries(readAllianceTdcMap()).filter(
+        ([k, v]) => k && !k.startsWith("_") && v && v.source === "alliance_page" && Number(v.tdc) > 0
+      ).length;
+      if (localCount > remoteCount) {
+        delete lastSentSig.lddlp_players; delete lastSentAt.lddlp_players;
+        delete lastSentSig.lddlp_stats; delete lastSentAt.lddlp_stats;
+        saveSentSigs();
+        pushLocalPlayersToWorker();
+      }
+    } catch (e) {}
+
     if (Array.isArray(data.players)) {
       ingestRemotePlayersTdc(data.players);
     } else if (data.state && Array.isArray(data.state.players)) {
@@ -3557,6 +3572,40 @@
       if (!dataUnchanged || forceScan) showImportedToast(`Membres importés (${count})`);
     }
     return count;
+  }
+
+  // Renvoie au Worker la liste des joueurs (TDC lus sur la page Membres) puis les stats, sans relire la page.
+  function pushLocalPlayersToWorker() {
+    const auth = readMembersAuth();
+    if (!auth) return;
+    const map = readAllianceTdcMap();
+    const now = Date.now();
+    const profilesMap = readPlayerProfilesMap();
+    const knownKeys = getKnownAllianceKeys();
+    const playersList = Object.entries(map)
+      .filter(([k, v]) => k && !k.startsWith("_") && knownKeys.has(k) && v && v.tdc > 0)
+      .map(([k, v]) => {
+        const prof = profilesMap[k] || {};
+        return {
+          name: playerDisplayName(v.pseudo),
+          pseudo: playerDisplayName(v.pseudo),
+          tdc: Math.floor(v.tdc),
+          alliance: OWN_ALLIANCE_TAG,
+          attackSpeed: prof.attackSpeed ?? null,
+          workers: prof.workers ?? null,
+          buildings: cleanLevelMap(prof.buildings, BUILDING_NAMES),
+          lab: cleanLevelMap(prof.lab, LAB_NAMES),
+          updatedAt: prof.updatedAt || now
+        };
+      });
+    if (!playersList.length) return;
+    const statsPayload = computeAndStoreAllianceStatsFromMap(map, now);
+    const push = syncWithWorker({ kind: "players", alliance: OWN_ALLIANCE_TAG, players: playersList, members: auth.names }, "lddlp_players");
+    if (statsPayload) {
+      Promise.resolve(push).catch(() => {}).then(() =>
+        syncWithWorker({ kind: "stats", alliance: OWN_ALLIANCE_TAG, stats: statsPayload }, "lddlp_stats")
+      );
+    }
   }
 
   // Le script ne dispose d'aucune API Fourmizzz : il lit les pages du jeu. Pour garder la liste des membres
@@ -6148,7 +6197,17 @@
     const freshLocalScan = Object.values(tdcMap).some(
       (v) => v && v.source === "alliance_page" && now - Number(v.updatedAt || 0) < 10 * 60 * 1000
     );
-    const rankingList = sanitizeRankingItems(freshLocalScan ? [] : rawRanking, playersFromMap);
+    // Le classement = TOUS les membres connus : joueurs lus sur la page Membres / reçus du Worker (playersFromMap),
+    // complétés par les stats partagées. Avant, des stats distantes incomplètes (un seul joueur) masquaient les autres.
+    const baseRanking = sanitizeRankingItems(freshLocalScan ? [] : rawRanking, playersFromMap);
+    const rankingByKey = new Map();
+    baseRanking.forEach((it) => rankingByKey.set(it.key || normalizePseudo(it.name), it));
+    playersFromMap.forEach((p) => {
+      const k = p.key || normalizePseudo(p.name);
+      const cur = rankingByKey.get(k);
+      if (!cur || freshLocalScan) rankingByKey.set(k, { key: k, name: p.name, tdc: p.tdc });
+    });
+    const rankingList = Array.from(rankingByKey.values()).sort((a, b) => b.tdc - a.tdc);
 
     const rankingHintHtml = rankingList.length
       ? `<div class="fmz-gb-hint">👆 Touche un joueur pour ouvrir sa fiche</div>`
