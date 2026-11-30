@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.39-worker
+// @version      0.6.40-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.39-worker";
+  const SCRIPT_VERSION = "0.6.40-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -5151,13 +5151,62 @@
     try {
       const seen = readForumSeen();
       let seenChanged = false;
-      for (const m of extractForumMessages()) {
+      const messages = extractForumMessages();
+      const isReport = (b) => /convoi\s+envoy/i.test(b);
+      const escRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+      // Statut d'une demande d'après les rapports « ✅ Convoi envoyé par X à JOUEUR : … » postés ensuite dans le sujet.
+      // Un rapport sans « reste à livrer » = demande soldée. Indépendant du stockage local : plus de ré-import.
+      const forumRequestState = (idx, m, wood, apples) => {
+        const toRe = new RegExp("(?:^|\\s)à\\s+" + escRe(m.author) + "\\s*:", "i");
+        let last = null;
+        for (let j = idx + 1; j < messages.length; j++) {
+          const o = messages[j];
+          if (isReport(o.body)) {
+            if (toRe.test(o.body)) last = o;
+            continue;
+          }
+          if (o.author.toLowerCase() === m.author.toLowerCase()) {
+            const r = parseForumResources(o.body);
+            if (r.wood > 0 || r.apples > 0) break; // nouvelle demande du même joueur
+          }
+        }
+        if (!last) return { done: false, wood, apples };
+        const mm = /reste\s+à\s+livrer\s*:\s*([\d\s\u00a0\u202f.]*)\s*bois\s*\/\s*([\d\s\u00a0\u202f.]*)\s*pommes?/i.exec(last.body);
+        if (!mm) return { done: true, wood: 0, apples: 0 };
+        const w = parseInt(String(mm[1]).replace(/\D/g, ""), 10) || 0;
+        const a = parseInt(String(mm[2]).replace(/\D/g, ""), 10) || 0;
+        if (w <= 0 && a <= 0) return { done: true, wood: 0, apples: 0 };
+        return { done: false, wood: Math.min(wood, w), apples: Math.min(apples, a) };
+      };
+
+      for (let mi = 0; mi < messages.length; mi++) {
+        const m = messages[mi];
         if (/formulaire|exemple|ci-dessous|convoi\s+envoy/i.test(m.body)) continue; // consignes + rapports déjà postés
-        const { wood, apples } = parseForumResources(m.body);
+        let { wood, apples } = parseForumResources(m.body);
         if (wood <= 0 && apples <= 0) continue;
         if (!isCleanPlayerName(m.author)) continue;
 
         const key = `${jt}|${normalizePseudo(m.author)}|${m.date}|${wood}|${apples}`;
+        const st = forumRequestState(mi, m, wood, apples);
+
+        if (st.done) {
+          // Déjà traitée sur le forum : on ne l'importe pas, et on clôt celles déjà importées par erreur
+          if (!seen.includes(key)) { seen.push(key); seenChanged = true; }
+          convoyRequests
+            .filter((r) => r && r.forumKey === key && r.status !== "done")
+            .forEach((r) => {
+              r.status = "done";
+              r.doneAt = Date.now();
+              saveConvoyRequestsLocal();
+              syncWithWorker({ kind: "requests", action: "archive", id: r.id, doneAt: r.doneAt }, false);
+            });
+          continue;
+        }
+        // Livraison partielle déjà annoncée : on n'importe que le reste à livrer
+        wood = st.wood;
+        apples = st.apples;
+
         if (seen.includes(key)) continue;
         seen.push(key);
         seenChanged = true;
