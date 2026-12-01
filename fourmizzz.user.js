@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.60-worker
+// @version      0.6.61-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.60-worker";
+  const SCRIPT_VERSION = "0.6.61-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -5520,11 +5520,44 @@
   // (« Chasse : 125 000 cm² » + « Arrivée : 22h59 »). Seuls le TDC et l'heure d'arrivée comptent.
   function parseForumHuntsFromBody(body, postAt, now = Date.now()) {
     const lines = String(body || "").split(/\n+/).map((l) => l.trim()).filter(Boolean);
-    const isStart = (l) => /^-*\s*(?:vos\s+chasseuses?\s+vont\s+conqu[eé]rir\b|chasse\s*:?\s*\d|vous\s+allez\s+attaquer\b)/i.test(l);
+    const isStart = (l) => /^-*\s*(?:vos\s+chasseuses?\s+vont\s+conqu[eé]rir\b|chasse\s*:?\s*\d|chasses?\s+pr[eê]tes?\s+[àa]\s+lancer\b|vous\s+allez\s+attaquer\b)/i.test(l);
     const pad = (n) => String(n).padStart(2, "0");
     const out = [];
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i].replace(/^-+\s*/, "");
+
+      // « Chasses prêtes à lancer : 13 x 5 438 cm² = 70 694 cm² » / « Durée des chasses : 6h » / « Arrivée : 02/12/2026 »
+      // Pas d'heure d'arrivée exacte : on l'estime = heure du post + durée des chasses (approximative).
+      const rd = line.match(/^chasses?\s+pr[eê]tes?\s+[àa]\s+lancer\s*:?\s*(.*)$/i);
+      if (rd) {
+        let area = 0;
+        const tot = rd[1].match(/=\s*(\d[\d\s\u00a0\u202f.]*\d|\d)\s*(?:cm(?:²|2)|tdc)?/i);
+        if (tot) area = parseFrInt(tot[1]) || 0;
+        if (!area) {
+          const mul = rd[1].match(/(\d+)\s*[x×]\s*(\d[\d\s\u00a0\u202f.]*\d|\d)/i);
+          if (mul) area = (Number(mul[1]) || 0) * (parseFrInt(mul[2]) || 0);
+        }
+        if (area <= 0) continue;
+        let ctx2 = "";
+        for (let j = i + 1; j < lines.length && j <= i + 4 && !isStart(lines[j]); j++) ctx2 += "\n" + lines[j];
+        const dm = ctx2.match(/dur[ée]e(?:\s+des\s+chasses?)?\s*:?\s*([^\n]+)/i);
+        const sec = dm ? parseRemainingSeconds("dans " + dm[1].trim().replace(/(\d+\s*(?:heures?|h))\s*(\d+)\s*$/i, "$1 $2m")) : null;
+        if (!sec || sec <= 0) continue;
+        let arrivalAt = postAt + sec * 1000;
+        const dt = ctx2.match(/arriv[ée]e?\s*:?\s*(\d{1,2})\/(\d{1,2})\/(\d{4})/i);
+        if (dt) {
+          const cur = parisParts(arrivalAt);
+          if (cur.y !== +dt[3] || cur.mo !== +dt[2] - 1 || cur.d !== +dt[1]) {
+            const ts = parisWallToTs(+dt[3], +dt[2] - 1, +dt[1], cur.h, cur.mi); // jour indiqué, heure estimée
+            if (ts !== null && Math.abs(ts - arrivalAt) <= 36 * 3600 * 1000) arrivalAt = ts;
+          }
+        }
+        if (arrivalAt <= now) continue;
+        const ap2 = parisParts(arrivalAt);
+        out.push({ area, arrivalAt, arrivalLabel: `≈ à ${pad(ap2.h)}h${pad(ap2.mi)}`, startAt: postAt });
+        continue;
+      }
+
       let m = line.match(/^vos\s+chasseuses?\s+vont\s+conqu[eé]rir\s+(\d[\d\s\u00a0\u202f.]*\d|\d)\s*cm(?:²|2)(.*)$/i);
       if (!m) m = line.match(/^chasse\s*:?\s*(\d[\d\s\u00a0\u202f.]*\d|\d)\s*(?:cm(?:²|2)|tdc)?(.*)$/i);
       if (!m) continue;
@@ -5584,7 +5617,7 @@
   function scanForumMovements() {
     if (!IS_FORUM || forumMovBusy) return;
     const pageText = readPageTextWithoutOwnUi();
-    if (!/vous\s+allez\s+attaquer|chasseuses?\s+vont\s+conqu[eé]rir|(?:^|\n)\s*-?\s*chasse\s*:?\s*\d/i.test(pageText)) return;
+    if (!/vous\s+allez\s+attaquer|chasseuses?\s+vont\s+conqu[eé]rir|(?:^|\n)\s*-?\s*chasse\s*:?\s*\d|chasses?\s+pr[eê]tes?\s+[àa]\s+lancer/i.test(pageText)) return;
     const sig = forumHash(pageText);
     if (sig === forumMovLastSig) return;
 
