@@ -7868,6 +7868,12 @@
   const PROD_MULT_24H = 48;
   const PROD_MULT_3H = 6;
   const PROD_SHARE_RECRUE = 0.35;
+  // Colonies : la colonie reverse automatiquement une part de sa production a son parent.
+  // A modifier ici si une colonie change (pseudos en minuscules).
+  const PROD_COLONIES = [
+    { colony: "legrotteuh", parent: "spartiate61", pct: 0.2 },
+    { colony: "peps", parent: "grenouilleqc101", pct: 0.2 }
+  ];
   const PROD_OPEN_KEY = "fmz_prod_box_open_v1";
   const PROD_BOX_ID = "fmz-prod-box";
   let prodLastSig = "";
@@ -7950,6 +7956,23 @@
       }
     });
 
+    // Colonies : reversement du pourcentage de la colonie vers son parent (le total de l'alliance ne change pas)
+    const byKey = {};
+    rows.forEach((r) => { byKey[r.key] = r; r.tributeOut = 0; r.tributeIn = 0; r.parentName = ""; r.colonyNames = []; });
+    const colonyLinks = [];
+    PROD_COLONIES.forEach((c) => {
+      const col = byKey[normalizePseudo(c.colony)];
+      const par = byKey[normalizePseudo(c.parent)];
+      if (!col || !par || col === par) return;
+      const amount = col.tdc * PROD_MULT_3H * c.pct;
+      col.tributeOut += amount;
+      col.parentName = par.name;
+      col.colonyPct = c.pct;
+      par.tributeIn += amount;
+      par.colonyNames.push(col.name);
+      colonyLinks.push({ colony: col.name, parent: par.name, pct: c.pct, amount });
+    });
+
     const N = rows.length;
     const R = rows.filter((r) => r.role === "R").length;
     const O = N - R;
@@ -7965,18 +7988,19 @@
     rows.forEach((r) => {
       r.p24 = r.tdc * PROD_MULT_24H;
       r.p3 = r.tdc * PROD_MULT_3H;
-      r.dev = r.p3 - avg3;
+      r.net3 = r.p3 - r.tributeOut + r.tributeIn; // production reellement disponible apres colonies
+      r.dev = r.net3 - avg3;
       r.devPct = avg3 ? (r.dev / avg3) * 100 : 0;
       r.shareCoef = r.role === "R" ? recrueShare : otherShare;
       r.due = avg3 * r.shareCoef;
-      r.flow = r.p3 - r.due; // > 0 : doit donner, < 0 : doit recevoir
-      r.state = r.p3 > avg3 ? "up" : r.p3 < avg3 ? "down" : "eq";
+      r.flow = r.net3 - r.due; // > 0 : doit donner, < 0 : doit recevoir
+      r.state = r.net3 > avg3 ? "up" : r.net3 < avg3 ? "down" : "eq";
     });
     rows.sort((a, b) => b.tdc - a.tdc);
 
     const ats = rows.filter((r) => !r.isLive && r.at > 0).map((r) => r.at);
     return {
-      rows, unknown, N, R, O, total24, total3, totalTdc, avg24, avg3, otherShare, recrueShare,
+      rows, unknown, N, R, O, total24, total3, totalTdc, avg24, avg3, otherShare, recrueShare, colonyLinks,
       oldestAt: ats.length ? Math.min.apply(null, ats) : 0,
       now
     };
@@ -7995,7 +8019,7 @@
       #fmz-prod-box .fmz-prod-chip b { color: #f8fafc; }
       #fmz-prod-box .fmz-prod-legend { display: flex; flex-wrap: wrap; gap: 12px; margin: 0 0 8px; font-size: 12px; color: #cbd5e1; }
       #fmz-prod-box .fmz-prod-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; border-radius: 8px; border: 1px solid #1e293b; }
-      #fmz-prod-box table.fmz-prod-t { border-collapse: collapse; width: 100%; min-width: 760px; margin: 0; background: #0b1220; }
+      #fmz-prod-box table.fmz-prod-t { border-collapse: collapse; width: 100%; min-width: 980px; margin: 0; background: #0b1220; }
       #fmz-prod-box table.fmz-prod-t th { position: sticky; top: 0; padding: 7px 8px; background: #0f172a; color: #93c5fd; font-size: 11px; font-weight: 700; text-align: right; white-space: nowrap; border: 0; border-bottom: 1px solid #1e3a5f; }
       #fmz-prod-box table.fmz-prod-t td { padding: 7px 8px; text-align: right; white-space: nowrap; border: 0; border-bottom: 1px solid #16233b; color: #e5e7eb; font-size: 12.5px; font-variant-numeric: tabular-nums; }
       #fmz-prod-box table.fmz-prod-t th:first-child, #fmz-prod-box table.fmz-prod-t td:first-child { position: sticky; left: 0; text-align: left; background: inherit; z-index: 1; }
@@ -8072,7 +8096,7 @@
     html += `<div class="fmz-prod-legend"><span>🟩 Au-dessus de la moyenne</span><span>🟥 En dessous de la moyenne</span></div>`;
 
     html += `<div class="fmz-prod-wrap"><table class="fmz-prod-t"><thead><tr>
-      <th>Joueur</th><th>TDC (cm²)</th><th>Production ×48<br>(24 h)</th><th>Production ×6<br>(3 h)</th><th>Écart à la moyenne<br>(3 h)</th><th>Part due<br>(3 h)</th><th>Partage<br>(3 h)</th>
+      <th>Joueur</th><th>TDC (cm²)</th><th>Production ×48<br>(24 h)</th><th>Production ×6<br>(3 h)</th><th>Colonie<br>(3 h)</th><th>Net après<br>colonie (3 h)</th><th>Écart à la moyenne<br>(3 h)</th><th>Part due<br>(3 h)</th><th>Partage<br>(3 h)</th>
     </tr></thead><tbody>`;
 
     d.rows.forEach((r, i) => {
@@ -8084,24 +8108,33 @@
           ? `<span class="fmz-prod-recv">↙ Reçoit ${formatNumber(-flowR)}</span>`
           : `<span>= Équilibré</span>`;
       const liveTag = r.isLive ? " ✅" : "";
+      let colonyTxt = "—";
+      if (r.tributeOut > 0) {
+        colonyTxt = `<span class="fmz-prod-give">−${formatNumber(Math.round(r.tributeOut))}</span><span class="fmz-prod-sub">${prodFmtPct(r.colonyPct * 100, false)} → ${esc(r.parentName)}</span>`;
+      } else if (r.tributeIn > 0) {
+        colonyTxt = `<span class="fmz-prod-recv">+${formatNumber(Math.round(r.tributeIn))}</span><span class="fmz-prod-sub">de ${r.colonyNames.map(esc).join(", ")}</span>`;
+      }
       html += `<tr class="${cls}">
         <td><span class="fmz-prod-name">${i + 1}. ${esc(r.name)}${liveTag}</span><span class="fmz-prod-role">${esc(prodRoleLabel(r.role))} · ${prodFmtPct(r.shareCoef * 100, false)} de la moyenne</span></td>
         <td>${formatNumber(r.tdc)}</td>
         <td class="fmz-prod-v">${formatNumber(r.p24)}</td>
         <td class="fmz-prod-v">${formatNumber(r.p3)}</td>
+        <td>${colonyTxt}</td>
+        <td class="fmz-prod-v">${formatNumber(Math.round(r.net3))}</td>
         <td class="fmz-prod-v">${prodFmtSigned(r.dev)}<span class="fmz-prod-sub">${prodFmtPct(r.devPct, true)}</span></td>
         <td>${formatNumber(Math.round(r.due))}</td>
         <td>${flowTxt}</td>
       </tr>`;
     });
 
-    html += `<tr class="fmz-prod-sum"><td>Total (${d.N} joueurs)</td><td>${formatNumber(d.totalTdc)}</td><td>${formatNumber(d.total24)}</td><td>${formatNumber(d.total3)}</td><td>—</td><td>${formatNumber(Math.round(d.total3))}</td><td>Σ = 0</td></tr>`;
-    html += `<tr class="fmz-prod-sum"><td>Moyenne</td><td>${formatNumber(Math.round(d.totalTdc / d.N))}</td><td>${formatNumber(Math.round(d.avg24))}</td><td>${formatNumber(Math.round(d.avg3))}</td><td>—</td><td>—</td><td>—</td></tr>`;
+    html += `<tr class="fmz-prod-sum"><td>Total (${d.N} joueurs)</td><td>${formatNumber(d.totalTdc)}</td><td>${formatNumber(d.total24)}</td><td>${formatNumber(d.total3)}</td><td>Σ = 0</td><td>${formatNumber(Math.round(d.total3))}</td><td>—</td><td>${formatNumber(Math.round(d.total3))}</td><td>Σ = 0</td></tr>`;
+    html += `<tr class="fmz-prod-sum"><td>Moyenne</td><td>${formatNumber(Math.round(d.totalTdc / d.N))}</td><td>${formatNumber(Math.round(d.avg24))}</td><td>${formatNumber(Math.round(d.avg3))}</td><td>—</td><td>${formatNumber(Math.round(d.avg3))}</td><td>—</td><td>—</td><td>—</td></tr>`;
     html += `</tbody></table></div>`;
 
     html += `<div class="fmz-prod-note">Production 24 h = TDC × 48 · Production 3 h = TDC × 6 · Moyenne = total ÷ nombre de joueurs.<br>
       Part due : une recrue a droit à ${pctRec} % de la moyenne ; les ${d.O} autres se partagent le reste à égalité (${pctOther} % de la moyenne chacun).<br>
-      Partage = production 3 h − part due : positif, le joueur donne ; négatif, il reçoit.${d.oldestAt ? `<br>Lecture la plus ancienne : ${esc(prodFmtAge(d.now - d.oldestAt))}. ✅ = TDC lu en direct sur cette page.` : ""}</div>`;
+      Colonies : une colonie reverse ${d.colonyLinks.length ? "" : "(aucune détectée) "}une part de sa production à son parent${d.colonyLinks.length ? " (" + d.colonyLinks.map((c) => esc(c.colony) + " → " + esc(c.parent) + " " + prodFmtPct(c.pct * 100, false)).join(", ") + ")" : ""} ; le total de l'alliance ne change pas, seule la production nette de chacun change.<br>
+      Partage = production nette 3 h − part due : positif, le joueur donne ; négatif, il reçoit.${d.oldestAt ? `<br>Lecture la plus ancienne : ${esc(prodFmtAge(d.now - d.oldestAt))}. ✅ = TDC lu en direct sur cette page.` : ""}</div>`;
 
     if (d.unknown.length) {
       html += `<div class="fmz-prod-warn">TDC encore inconnu (exclus du calcul) : ${d.unknown.map(esc).join(", ")}. Ouvre la page Membres pour les ajouter.</div>`;
