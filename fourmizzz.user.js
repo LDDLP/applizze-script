@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.61-worker
+// @version      0.7.0-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
-// @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
+// @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
 // @match        *://s5.fourmizzz.fr/*
 // @run-at       document-end
 // @grant        GM_xmlhttpRequest
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.61-worker";
+  const SCRIPT_VERSION = "0.7.0-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -55,17 +55,13 @@
     huntBenchmarks: "fmz_local_hunt_benchmarks_v1",
     attacks: "fmz_local_attacks_v1",
     movements: "fmz_local_movements_v1",
-    convoyRequests: "fmz_local_convoy_requests_v1",
+    convoyOrders: "fmz_local_convoy_orders_v1",
+    pendingOrderOps: "fmz_pending_order_ops_v1",
     convoyLog: "fmz_local_convoy_log_v1",
     pendingCommerceFill: "fmz_pending_commerce_fill_v1",
     pendingConvoyMatch: "fmz_pending_convoy_match_v1",
-    pendingForumReply: "fmz_pending_forum_reply_v1",
-    forumSeen: "fmz_forum_seen_v1",
     membersAuth: "fmz_members_auth_v1",
     launchedAttacks: "fmz_launched_attacks_v1",
-    deletedRequests: "fmz_deleted_requests_v1",
-    pendingRequestDeletes: "fmz_pending_request_deletes_v1",
-    pendingRequestOps: "fmz_pending_request_ops_v1",
     devUser: "fmz_local_dev_user_v1",
     allianceTdc: "fmz_alliance_tdc_v1",
     allianceStats: "fmz_alliance_stats_v1",
@@ -2718,7 +2714,7 @@
 
   function resolveWorkerEndpoint(kind) {
     if (kind === "hunts" || kind === "attacks" || kind === "movements") return "/api/movements";
-    if (kind === "convoy_requests" || kind === "requests") return "/api/requests";
+    if (kind === "orders") return "/api/orders";
     if (kind === "players") return "/api/players";
     return "/api/state";
   }
@@ -3109,8 +3105,8 @@
     const idle = now - lastUserActivityAt > IDLE_AFTER_MS;
     if (hasUrgentMovement(now)) return idle ? 90000 : 45000;
     if (idle) return 10 * 60 * 1000;
-    const hasOpenRequest = Array.isArray(convoyRequests) && convoyRequests.some((r) => r && r.status !== "done");
-    if (hasOpenRequest) return unchangedStreak >= 4 ? 180000 : 90000;
+    const hasOpenOrder = Array.isArray(convoyOrders) && convoyOrders.some((o) => o && o.status !== "done");
+    if (hasOpenOrder) return unchangedStreak >= 4 ? 180000 : 90000;
     return unchangedStreak >= 4 ? 10 * 60 * 1000 : 3 * 60 * 1000;
   }
 
@@ -3234,30 +3230,18 @@
     mergeRemoteAttacks(allMovements.filter((m) => m && m.type === "attack"));
     mergeRemoteConvoys(allMovements.filter((m) => m && m.type === "convoy"));
 
-    if (Array.isArray(data.requests)) {
-      const deletedIds = new Set(readDeletedRequestIds());
-      const remoteReqs = data.requests.filter((r) => r && !deletedIds.has(String(r.id))).map((r) => ({
-        ...r,
-        deliveries: Array.isArray(r.deliveries) ? r.deliveries : []
+    if (Array.isArray(data.orders)) {
+      const remoteOrders = data.orders.filter((o) => o && o.id).map((o) => ({
+        ...o,
+        deliveries: Array.isArray(o.deliveries) ? o.deliveries : []
       }));
-      applyPendingRequestOps(remoteReqs);
-      const remoteIds = new Set(remoteReqs.map((r) => String(r.id)));
-      const pendingReqs = convoyRequests.filter(
-        (r) => r && r._pending && !remoteIds.has(String(r.id)) && r.status !== "done" &&
-          Date.now() - Number(r.createdAt || 0) < 10 * 60 * 1000
-      );
-      pendingReqs.forEach((r) =>
-        syncWithWorker({ kind: "requests", action: "create", request: r }, false)
-          .then((res) => onRequestCreateResult(r.id, res))
-          .catch(() => {})
-      );
-      convoyRequests = remoteReqs.concat(pendingReqs);
-      writeJsonArray(STORAGE_KEYS.convoyRequests, convoyRequests);
+      applyPendingOrderOps(remoteOrders);
+      convoyOrders = remoteOrders;
+      writeJsonArray(STORAGE_KEYS.convoyOrders, convoyOrders);
     }
 
-    // Suppressions de demandes pas encore confirmées par le Worker : nouvel essai à chaque synchro
-    try { flushPendingRequestDeletes(); } catch (e) {}
-    try { flushPendingRequestOps(); } catch (e) {}
+    // Livraisons pas encore confirmées par le Worker : nouvel essai à chaque synchro
+    try { flushPendingOrderOps(); } catch (e) {}
 
     return true;
   }
@@ -4096,17 +4080,17 @@
       .sort((a, b) => Number(a.arrivalAt || 0) - Number(b.arrivalAt || 0));
   }
 
-  let convoyRequests = readJsonArray(STORAGE_KEYS.convoyRequests);
-  convoyRequests.forEach((r) => {
-    if (!Array.isArray(r.deliveries)) r.deliveries = [];
+  let convoyOrders = readJsonArray(STORAGE_KEYS.convoyOrders);
+  convoyOrders.forEach((o) => {
+    if (!Array.isArray(o.deliveries)) o.deliveries = [];
   });
   let convoyLog = readJsonArray(STORAGE_KEYS.convoyLog);
   const convoyDrafts = {};
   let lastCommerceMessage = "";
   let accountDrawerOpen = false;
 
-  function saveConvoyRequestsLocal() {
-    writeJsonArray(STORAGE_KEYS.convoyRequests, convoyRequests);
+  function saveConvoyOrdersLocal() {
+    writeJsonArray(STORAGE_KEYS.convoyOrders, convoyOrders);
   }
 
   function saveConvoyLog() {
@@ -4141,13 +4125,13 @@
       }
     }
 
-    for (const r of convoyRequests) {
-      if (!r || !Array.isArray(r.deliveries)) continue;
-      for (const d of r.deliveries) {
+    for (const o of convoyOrders) {
+      if (!o || !Array.isArray(o.deliveries)) continue;
+      for (const d of o.deliveries) {
         const arrAt = Number(d && d.arrivalAt || 0);
         if (!arrAt || arrAt <= now) continue;
-        const fromName = playerDisplayName(d.by || d.loggedBy || "Joueur");
-        const toName = playerDisplayName(r.player || "Destinataire");
+        const fromName = playerDisplayName(d.by || d.loggedBy || o.from || "Joueur");
+        const toName = playerDisplayName(o.to || "Destinataire");
         const wood = Number(d.wood) || 0;
         const apples = Number(d.apples) || 0;
         const key = `${normalizePseudo(fromName)}|${normalizePseudo(toName)}|${wood}|${apples}|${Math.round(arrAt / 60000)}`;
@@ -4521,35 +4505,19 @@
     return DEFAULT_PLAYERS.find((p) => normalizePseudo(p.name) === n) || null;
   }
 
-  function reqDelivered(r) {
-    return (r.deliveries || []).reduce(
-      (t, d) => ({
-        wood: t.wood + Math.max(0, Number(d && d.wood) || 0),
-        apples: t.apples + Math.max(0, Number(d && d.apples) || 0)
-      }),
-      { wood: 0, apples: 0 }
-    );
+  function orderDelivered(o) {
+    let wood = 0;
+    let apples = 0;
+    for (const d of (o && o.deliveries) || []) {
+      wood += Math.max(0, Number(d && d.wood) || 0);
+      apples += Math.max(0, Number(d && d.apples) || 0);
+    }
+    return { wood, apples, total: wood + apples };
   }
 
-  function reqRemaining(r) {
-    const del = reqDelivered(r);
-    return {
-      wood: Math.max(0, (Number(r && r.wood) || 0) - del.wood),
-      apples: Math.max(0, (Number(r && r.apples) || 0) - del.apples)
-    };
-  }
-
-  function isPartialRequest(r) {
-    const del = reqDelivered(r);
-    return r.status !== "done" && (del.wood > 0 || del.apples > 0);
-  }
-
-  function getActiveDeliveryArrivalAt(r, now = Date.now()) {
-    const futureTimes = (r.deliveries || [])
-      .map((d) => Number(d && d.arrivalAt || 0))
-      .filter((t) => Number.isFinite(t) && t > now);
-    if (!futureTimes.length) return 0;
-    return Math.min(...futureTimes);
+  // Reste à livrer (bois + pommes confondus : l'ordre porte sur un total de ressources)
+  function orderRemaining(o) {
+    return Math.max(0, (Number(o && o.amount) || 0) - orderDelivered(o).total);
   }
 
   function getOngoingDirectConvoys(now = Date.now()) {
@@ -4564,45 +4532,60 @@
     return Array.from(byKey.values());
   }
 
-  // ---------- Cycle d'une demande de convoi ----------
-  // todo        : ouverte ou livrée en partie (reste dans « À traiter »)
+  // ---------- Cycle d'un ordre de convoi ----------
+  // todo        : à livrer (en tout ou en partie)
   // processing  : tout est couvert par des convois, le dernier n'est pas encore arrivé
-  // treated     : le dernier convoi est arrivé, la demande reste affichée 18 h puis est archivée
-  // hidden      : archivée / clôturée sans livraison / plus de 18 h après l'arrivée
+  // treated     : le dernier convoi est arrivé, l'ordre reste affiché 18 h puis est archivé
+  // hidden      : archivé
   const TREATED_KEEP_MS = 18 * 60 * 60 * 1000;
 
-  function requestLastArrivalAt(r) {
+  function orderLastArrivalAt(o) {
     let max = 0;
-    for (const d of (r && r.deliveries) || []) {
+    for (const d of (o && o.deliveries) || []) {
       const t = Number(d && d.arrivalAt || 0);
       if (Number.isFinite(t) && t > max) max = t;
     }
     return max;
   }
 
-  function getRequestState(r, now = Date.now()) {
-    if (!r) return { state: "hidden" };
-    if (r.status !== "done") return { state: "todo" };
-    const hasDeliveries = Array.isArray(r.deliveries) && r.deliveries.length > 0;
-    if (!hasDeliveries) return { state: "hidden" };
-    const lastArr = requestLastArrivalAt(r);
+  function getOrderState(o, now = Date.now()) {
+    if (!o) return { state: "hidden" };
+    if (o.status !== "done") return { state: "todo" };
+    const lastArr = orderLastArrivalAt(o);
     if (lastArr > now) return { state: "processing", arrivalAt: lastArr };
-    const treatedAt = lastArr || Number(r.doneAt || 0);
+    const treatedAt = lastArr || Number(o.doneAt || 0);
     if (!treatedAt) return { state: "hidden" };
     const expiresAt = treatedAt + TREATED_KEEP_MS;
     if (now >= expiresAt) return { state: "hidden" };
     return { state: "treated", treatedAt, expiresAt };
   }
 
-  function convoyRequestsSig(now = Date.now()) {
-    return convoyRequests
-      .map((r) => `${r && r.id}:${getRequestState(r, now).state}:${r && Array.isArray(r.deliveries) ? r.deliveries.length : 0}`)
+  function convoyOrdersSig(now = Date.now()) {
+    return convoyOrders
+      .map((o) => `${o && o.id}:${getOrderState(o, now).state}:${o && Array.isArray(o.deliveries) ? o.deliveries.length : 0}`)
       .join(",");
   }
 
-  function isOwnRequest(r, currentUser) {
-    if (r && r.source === "forum") return samePseudo(r.player, currentUser);
-    return samePseudo(r && r.player, currentUser) || samePseudo(r && r.createdBy, currentUser);
+  // Seuls le donneur (livraison) et le receveur (réception) sont concernés par un ordre.
+  function isOrderGiver(o, user) {
+    return !!o && samePseudo(o.from, user);
+  }
+
+  function isOrderReceiver(o, user) {
+    return !!o && samePseudo(o.to, user);
+  }
+
+  function getOrdersToDeliver(user) {
+    return convoyOrders.filter((o) => o && o.status !== "done" && isOrderGiver(o, user) && orderRemaining(o) > 0);
+  }
+
+  function sortOrdersByTravel(list) {
+    return list.slice().sort((a, b) => {
+      const ta = Number(a.travelSec) > 0 ? Number(a.travelSec) : Infinity;
+      const tb = Number(b.travelSec) > 0 ? Number(b.travelSec) : Infinity;
+      if (ta !== tb) return ta < tb ? -1 : 1;
+      return Number(a.createdAt || 0) - Number(b.createdAt || 0);
+    });
   }
 
   function clampNonNegativeInt(raw) {
@@ -4734,12 +4717,12 @@
   }
 
   function queuePendingConvoyMatch(payload) {
-    if (!payload || !payload.requestId) return;
+    if (!payload || !payload.orderId) return;
     try {
       localStorage.setItem(
         STORAGE_KEYS.pendingConvoyMatch,
         JSON.stringify({
-          requestId: String(payload.requestId),
+          orderId: String(payload.orderId),
           recipient: String(payload.recipient || ""),
           wood: clampNonNegativeInt(payload.wood),
           apples: clampNonNegativeInt(payload.apples),
@@ -5047,7 +5030,7 @@
         const prevSame = dedupedMovements[idx];
         cv.id = prevSame.id;
         cv.arrivalAt = prevSame.arrivalAt;
-        cv.requestId = prevSame.requestId || "";
+        cv.orderId = prevSame.orderId || "";
         dedupedMovements[idx] = { ...prevSame, ...cv };
       } else {
         dedupedMovements.push(cv);
@@ -5057,8 +5040,7 @@
 
     writeJsonArray(STORAGE_KEYS.movements, dedupedMovements);
 
-    let requestsChanged = false;
-    let forumRedirect = null;
+    let ordersChanged = false;
     for (const cv of newlyDetected) {
       const fromName = (cv.from && cv.from.name) || cv.createdBy || senderName;
       const fromNorm = normalizePseudo(fromName);
@@ -5066,42 +5048,32 @@
       const destNorm = normalizePseudo(destName);
       const pendingMatch = consumePendingConvoyMatch(destNorm);
 
-      let matchingReq = null;
-      if (pendingMatch && pendingMatch.requestId) {
-        matchingReq = convoyRequests.find(
-          (r) => r && r.id === pendingMatch.requestId && r.status !== "done" && !isOwnRequest(r, fromName)
-        );
+      // Un convoi n'est imputé que sur un ordre dont le joueur connecté est le DONNEUR
+      // et dont le destinataire est bien celui du convoi.
+      let matchingOrder = null;
+      if (samePseudo(fromName, senderName) && (cv.wood > 0 || cv.apples > 0)) {
+        const candidates = convoyOrders
+          .filter((o) => o && o.status !== "done" && isOrderGiver(o, fromName) && normalizePseudo(o.to) === destNorm && orderRemaining(o) > 0);
+        if (pendingMatch && pendingMatch.orderId) {
+          matchingOrder = candidates.find((o) => String(o.id) === String(pendingMatch.orderId)) || null;
+        }
+        if (!matchingOrder) {
+          matchingOrder = sortOrdersByTravel(candidates)[0] || null;
+        }
       }
 
-      if (!matchingReq) {
-        matchingReq = convoyRequests
-          .filter((r) => r && r.status !== "done" && normalizePseudo(r.player) === destNorm && !isOwnRequest(r, fromName))
-          .sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0))
-          .find((r) => {
-            const rem = reqRemaining(r);
-            const hasResource = cv.wood > 0 || cv.apples > 0;
-            const okWood = cv.wood > 0 ? rem.wood > 0 : true;
-            const okApples = cv.apples > 0 ? rem.apples > 0 : true;
-            return hasResource && okWood && okApples;
-          });
-      }
-
-      if (matchingReq) {
-        const remBefore = reqRemaining(matchingReq);
-        const appliedWood = cv.wood > 0 ? Math.min(remBefore.wood, cv.wood) : 0;
-        const appliedApples = cv.apples > 0 ? Math.min(remBefore.apples, cv.apples) : 0;
-
-        cv.requestId = matchingReq.id;
+      if (matchingOrder) {
+        cv.orderId = matchingOrder.id;
         const delivery = {
           by: fromName,
           loggedBy: senderName,
-          wood: appliedWood > 0 ? appliedWood : cv.wood,
-          apples: appliedApples > 0 ? appliedApples : cv.apples,
+          wood: cv.wood,
+          apples: cv.apples,
           at: now,
           arrivalAt: cv.arrivalAt,
           movementId: cv.id
         };
-        const dupDelivery = matchingReq.deliveries.some(
+        const dupDelivery = matchingOrder.deliveries.some(
           (d) =>
             d &&
             (String(d.movementId || "") === String(delivery.movementId || "") ||
@@ -5110,38 +5082,16 @@
                 Number(d.apples || 0) === Number(delivery.apples || 0) &&
                 Math.abs(Number(d.arrivalAt || 0) - Number(delivery.arrivalAt || 0)) <= 180000))
         );
-        if (dupDelivery) continue;
-        matchingReq.deliveries.push(delivery);
-
-        const leftAfter = reqRemaining(matchingReq);
-        if (leftAfter.wood <= 0 && leftAfter.apples <= 0) {
-          matchingReq.status = "done";
-          matchingReq.doneAt = requestLastArrivalAt(matchingReq) || now;
+        if (!dupDelivery) {
+          matchingOrder.deliveries.push(delivery);
+          if (orderRemaining(matchingOrder) <= 0) {
+            matchingOrder.status = "done";
+            matchingOrder.doneAt = orderLastArrivalAt(matchingOrder) || now;
+          }
+          delete convoyDrafts[matchingOrder.id];
+          ordersChanged = true;
+          queueOrderOp({ kind: "orders", action: "deliver", id: matchingOrder.id, delivery });
         }
-        delete convoyDrafts[matchingReq.id];
-        requestsChanged = true;
-        if (matchingReq.source === "forum" && samePseudo(fromName, senderName)) {
-          forumRedirect = {
-            url: forumTopicUrl(),
-            requestId: matchingReq.id,
-            forumKey: matchingReq.forumKey || "",
-            text: buildForumReplyText({
-              fromName: canonName(fromName),
-              toName: canonName(destName || matchingReq.player),
-              wood: delivery.wood,
-              apples: delivery.apples,
-              arrivalAt: cv.arrivalAt,
-              remaining: leftAfter
-            })
-          };
-        }
-        queueRequestOp({
-          kind: "requests",
-          action: "deliver",
-          id: matchingReq.id,
-          status: matchingReq.status,
-          delivery
-        });
       }
 
       const alreadyLogged = convoyLog.some(
@@ -5158,7 +5108,7 @@
           to: destName || "Destinataire",
           wood: cv.wood,
           apples: cv.apples,
-          requestId: cv.requestId || "",
+          orderId: cv.orderId || "",
           arrivalAt: cv.arrivalAt
         });
       }
@@ -5167,16 +5117,8 @@
 
     if (newlyDetected.length > 0) {
       saveConvoyLog();
-      if (requestsChanged) {
-        saveConvoyRequestsLocal();
-      }
+      if (ordersChanged) saveConvoyOrdersLocal();
       lastCommerceMessage = `✓ ${newlyDetected.length} convoi(s) importé(s) depuis la page Commerce.`;
-    }
-
-    if (forumRedirect) {
-      queuePendingForumReply(forumRedirect);
-      showImportedToast("Convoi envoyé : retour au forum…");
-      setTimeout(() => { window.location.href = forumRedirect.url; }, 1200);
     }
 
     const snapshotKey = detected.map((c) => convoyDedupeKey(c)).sort().join("||");
@@ -5186,7 +5128,7 @@
   }
 
 
-  // ---------- Forum : demandes de convois postées par les joueurs sans le script ----------
+  // ---------- Forum : lecture des messages ----------
   const FORUM_DATE_RE = /^\d{1,2}\s+[a-zéèêûôîàç]+\.?\s+à\s+\d{1,2}h\d{2}$/i;
   const FORUM_STOP_RE = /^(?:répondre|général|convois|flood)\b/i;
 
@@ -5198,23 +5140,10 @@
     }
   }
 
-  function forumTopicUrl() {
-    return `${window.location.origin}/alliance.php?forum_menu`;
-  }
-
   function forumHash(str) {
     let h = 5381;
     for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) >>> 0;
     return h.toString(36);
-  }
-
-  // « Bois 1 000 000 / pommes 500 000 » (ordre libre, espaces/points acceptés comme séparateurs de milliers)
-  function parseForumResources(text) {
-    const NUM = "(\\d[\\d \\u00a0\\u202f.]*)";
-    const toInt = (m) => (m ? parseInt(String(m[1]).replace(/\D/g, ""), 10) || 0 : 0);
-    const wood = toInt(new RegExp("bois\\s*:?\\s*" + NUM, "i").exec(text));
-    const apples = toInt(new RegExp("pommes?\\s*:?\\s*" + NUM, "i").exec(text));
-    return { wood, apples };
   }
 
   function extractForumMessages(textOverride) {
@@ -5238,160 +5167,11 @@
       cur.body.push(line);
     }
     if (cur) messages.push(cur);
-    // Les rapports « ✅ Convoi envoyé… » peuvent être dans un message à part OU ajoutés (crayon) dans la demande elle-même.
     return messages.map((m) => ({
       ...m,
       body: m.body.filter((l) => !/convoi\s+envoy/i.test(l)).join("\n"),
       reports: m.body.filter((l) => /convoi\s+envoy/i.test(l))
     }));
-  }
-
-  function readForumSeen() {
-    try {
-      const a = JSON.parse(localStorage.getItem(STORAGE_KEYS.forumSeen) || "[]");
-      return Array.isArray(a) ? a : [];
-    } catch (e) {
-      return [];
-    }
-  }
-
-  function writeForumSeen(arr) {
-    try {
-      localStorage.setItem(STORAGE_KEYS.forumSeen, JSON.stringify(arr.slice(-300)));
-    } catch (e) {}
-  }
-
-  let forumScanBusy = false;
-  function scanForumConvoyRequests() {
-    if (!IS_FORUM || forumScanBusy) return;
-    const jt = forumTopicId();
-    if (!jt) return;
-    const pageText = (document.body && document.body.innerText) || "";
-    // On ne lit que les sujets « Demande de convois »
-    if (!/demande\s+de\s+convois?/i.test(pageText)) return;
-
-    forumScanBusy = true;
-    try {
-      const seen = readForumSeen();
-      let seenChanged = false;
-      const messages = extractForumMessages();
-      const escRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const occCount = {}; // n-ième demande identique (même joueur, mêmes quantités) dans ce sujet
-
-      // Statut d'une demande d'après les rapports « ✅ Convoi envoyé par X à JOUEUR : … » postés ensuite dans le sujet.
-      // Un rapport sans « reste à livrer » = demande soldée. Indépendant du stockage local : plus de ré-import.
-      const forumRequestState = (idx, m, wood, apples) => {
-        const toRe = new RegExp("(?:^|\\s)à\\s+" + escRe(m.author) + "\\s*:", "i");
-        let last = null;
-        const takeReports = (o) => {
-          (o.reports || []).forEach((line) => { if (toRe.test(line)) last = { body: line }; });
-        };
-        takeReports(m); // rapports ajoutés dans la demande elle-même
-        for (let j = idx + 1; j < messages.length; j++) {
-          const o = messages[j];
-          takeReports(o);
-          if (o.author.toLowerCase() === m.author.toLowerCase()) {
-            const r = parseForumResources(o.body);
-            if (r.wood > 0 || r.apples > 0) break; // nouvelle demande du même joueur
-          }
-        }
-        if (!last) return { done: false, wood, apples };
-        const mm = /reste\s+à\s+livrer\s*:\s*([\d\s\u00a0\u202f.]*)\s*bois\s*\/\s*([\d\s\u00a0\u202f.]*)\s*pommes?/i.exec(last.body);
-        if (!mm) return { done: true, wood: 0, apples: 0 };
-        const w = parseInt(String(mm[1]).replace(/\D/g, ""), 10) || 0;
-        const a = parseInt(String(mm[2]).replace(/\D/g, ""), 10) || 0;
-        if (w <= 0 && a <= 0) return { done: true, wood: 0, apples: 0 };
-        return { done: false, wood: Math.min(wood, w), apples: Math.min(apples, a) };
-      };
-
-      for (let mi = 0; mi < messages.length; mi++) {
-       try {
-        const m = messages[mi];
-        if (/formulaire|exemple|ci-dessous/i.test(m.body)) continue; // consignes
-        let { wood, apples } = parseForumResources(m.body);
-        if (wood <= 0 && apples <= 0) continue;
-        if (!isCleanPlayerName(m.author)) continue;
-
-        // Clé stable : sans la date affichée (elle peut changer quand un rapport « Convoi envoyé » est ajouté
-        // en éditant le message), sinon une livraison partielle donnait une nouvelle clé = ré-import.
-        const origWood = wood, origApples = apples;
-        const baseKey = `${jt}|${normalizePseudo(m.author)}|${origWood}|${origApples}`;
-        occCount[baseKey] = (occCount[baseKey] || 0) + 1;
-        const key = `${baseKey}|#${occCount[baseKey]}`;
-        const legacyKey = `${jt}|${normalizePseudo(m.author)}|${m.date}|${origWood}|${origApples}`; // ancien format
-        const st = forumRequestState(mi, m, wood, apples);
-
-        if (st.done) {
-          // Déjà traitée sur le forum : on ne l'importe pas, et on clôt celles déjà importées par erreur
-          if (!seen.includes(key)) { seen.push(key); seenChanged = true; writeForumSeen(seen); }
-          convoyRequests
-            .filter((r) => r && (r.forumKey === key || r.forumKey === legacyKey) && r.status !== "done")
-            .forEach((r) => {
-              r.status = "done";
-              r.doneAt = Date.now();
-              saveConvoyRequestsLocal();
-              queueRequestOp({ kind: "requests", action: "archive", id: r.id, doneAt: r.doneAt });
-            });
-          continue;
-        }
-        // Livraison partielle déjà annoncée : on n'importe que le reste à livrer
-        wood = st.wood;
-        apples = st.apples;
-
-        if (seen.includes(key) || seen.includes(legacyKey)) continue;
-        seen.push(key);
-        seenChanged = true;
-        writeForumSeen(seen); // enregistré tout de suite : jamais ré-importé même si la suite échoue
-
-        const known = findPlayerByPseudo(m.author);
-        let player = canonName(known && known.name ? known.name : m.author);
-        if (!known) {
-          // innerText applique les majuscules du CSS : on récupère la vraie casse du pseudo
-          const el = Array.from(document.querySelectorAll("a, b, strong, span, td"))
-            .find((e) => e.children.length === 0 && String(e.textContent || "").trim().toLowerCase() === m.author.toLowerCase());
-          if (el) player = String(el.textContent).trim();
-        }
-
-        // Déjà une demande ouverte identique (le joueur utilise le script) : on ne double pas
-        // (on compare aussi aux quantités d'origine : une demande déjà importée garde son montant initial,
-        // alors que `wood`/`apples` ci-dessus ont pu être réduits par une livraison partielle)
-        const dup = convoyRequests.some(
-          (r) => r && r.status !== "done" && samePseudo(r.player, player) &&
-            ((Number(r.wood || 0) === wood && Number(r.apples || 0) === apples) ||
-              (r.source === "forum" && Number(r.wood || 0) === origWood && Number(r.apples || 0) === origApples))
-        );
-        if (dup) continue;
-
-        const newReq = {
-          id: "forum_" + forumHash(key),
-          player,
-          wood,
-          apples,
-          note: "Forum",
-          source: "forum",
-          forumUrl: forumTopicUrl(),
-          forumKey: key,
-          status: "open",
-          deliveries: [],
-          createdAt: Date.now(),
-          createdBy: getDevUser(),
-          _pending: true
-        };
-        if (convoyRequests.some((r) => r && String(r.id) === newReq.id)) continue;
-        convoyRequests.push(newReq);
-        saveConvoyRequestsLocal();
-        syncWithWorker({ kind: "requests", action: "create", request: newReq }, false)
-          .then((res) => onRequestCreateResult(newReq.id, res))
-          .catch(() => {});
-        showImportedToast(`Demande forum de ${player} ajoutée`);
-       } catch (e) {
-        // une erreur sur un message ne doit pas empêcher d'enregistrer les autres comme « vus »
-       }
-      }
-      if (seenChanged) writeForumSeen(seen);
-    } finally {
-      forumScanBusy = false;
-    }
   }
 
   // ---------- Forum : attaques postées par les joueurs (copiées depuis leur page Armée) ----------
@@ -5725,164 +5505,57 @@
     }
   }
 
-  function queuePendingForumReply({ url, text, requestId, forumKey }) {
-    try {
-      localStorage.setItem(
-        STORAGE_KEYS.pendingForumReply,
-        JSON.stringify({ url, text, requestId: String(requestId || ""), forumKey: String(forumKey || ""), expiresAt: Date.now() + 5 * 60 * 1000 })
-      );
-    } catch (e) {}
-  }
-
-  function buildForumReplyText({ fromName, toName, wood, apples, arrivalAt, remaining }) {
-    const d = new Date(Number(arrivalAt) || Date.now());
-    const hh = String(d.getHours()).padStart(2, "0");
-    const mm = String(d.getMinutes()).padStart(2, "0");
-    const parts = [];
-    if (wood > 0) parts.push(`${formatNumber(wood)} bois`);
-    if (apples > 0) parts.push(`${formatNumber(apples)} pommes`);
-    let txt = `✅ Convoi envoyé par ${fromName} à ${toName || "?"} : ${parts.join(" + ")} (arrivée ${hh}h${mm})`;
-    if (remaining && (remaining.wood > 0 || remaining.apples > 0)) {
-      txt += ` — reste à livrer : ${formatNumber(remaining.wood)} bois / ${formatNumber(remaining.apples)} pommes`;
-    }
-    return txt;
-  }
-
-  function consumePendingForumReply() {
-    if (!IS_FORUM) return;
-    let data = null;
-    try {
-      data = JSON.parse(localStorage.getItem(STORAGE_KEYS.pendingForumReply) || "null");
-    } catch (e) {}
-    if (!data) return;
-    const clear = () => { try { localStorage.removeItem(STORAGE_KEYS.pendingForumReply); } catch (e) {} };
-    const save = () => { try { localStorage.setItem(STORAGE_KEYS.pendingForumReply, JSON.stringify(data)); } catch (e) {} };
-    const now = Date.now();
-    if (Number(data.expiresAt || 0) < now || Number(data.actions || 0) >= 12) { clear(); return; }
-    if (now - Number(data.lastActionAt || 0) < 1500) return; // on laisse la page réagir au clic précédent
-
-    const inScript = (el) => !!(el.closest && (el.closest("#fmz-gb-root") || el.closest("#fmz-gb-left-dock")));
-    const ta = Array.from(document.querySelectorAll("textarea")).find((t) => {
-      if (inScript(t)) return false;
-      const r = t.getBoundingClientRect();
-      return r.width > 0 && r.height > 0;
-    });
-    if (ta) {
-      ta.focus();
-      // Édition (crayon) : on AJOUTE le rapport à la suite du message existant ; réponse vide : on le met tel quel
-      const prev = String(ta.value || "").replace(/\s+$/, "");
-      ta.value = prev ? prev + "\n" + String(data.text || "") : String(data.text || "");
-      ta.dispatchEvent(new Event("input", { bubbles: true }));
-      ta.dispatchEvent(new Event("change", { bubbles: true }));
-      try { ta.scrollIntoView({ block: "center" }); } catch (e) {}
-      clear();
-      showImportedToast(data.pencilClicks ? "Rapport ajouté à la demande : valide la modification" : "Rapport de convoi pré-rempli : clique sur Envoyer");
-      return;
-    }
-
-    const findClickable = (re) =>
-      Array.from(document.querySelectorAll("a, button, input[type=button], input[type=submit], span, div, td, li, b"))
-        .filter((el) => !inScript(el))
-        .filter((el) => el.children.length === 0 || (el.children.length === 1 && el.firstElementChild.tagName === "IMG"))
-        .find((el) => re.test(String(el.value || el.textContent || "").replace(/\s+/g, " ").trim()));
-    const act = (el) => {
-      data.lastActionAt = now;
-      data.actions = Number(data.actions || 0) + 1;
-      save();
-      (el.closest("a, button, input") || el).click();
-    };
-
-    // Dans le sujet : « Répondre » ; dans l'onglet Convois : le sujet ; sinon : l'onglet « Convois »
-    const reply = findClickable(/^répondre$/i);
-    if (reply) return act(reply);
-    const topic = findClickable(/^demande\s+de\s+convois?$/i);
-    if (topic) return act(topic);
-    const tab = findClickable(/^convois$/i);
-    if (tab) return act(tab);
-  }
-
-  // ---------- Suppression d'une demande de convoi (administrateur) ----------
+  // ---------- Administration ----------
   const CONVOY_ADMINS = ["deadkat"];
   function isConvoyAdmin() {
     return CONVOY_ADMINS.includes(normalizePseudo(getDevUser()));
   }
 
-  function readDeletedRequestIds() {
-    try {
-      const a = JSON.parse(localStorage.getItem(STORAGE_KEYS.deletedRequests) || "[]");
-      return Array.isArray(a) ? a.map(String) : [];
-    } catch (e) {
-      return [];
-    }
-  }
+  // ---------- File d'attente des livraisons d'ordres ----------
+  // Une livraison envoyée pendant une coupure ne doit pas être perdue : on la garde dans le navigateur
+  // et on la renvoie à chaque synchro jusqu'à ce que le Worker la confirme.
+  const ORDER_OP_MAX_AGE_MS = 24 * 3600 * 1000;
+  const ORDER_OP_MAX_TRIES = 30;
 
-  function deleteConvoyRequest(reqId) {
-    const id = String(reqId);
-    convoyRequests = convoyRequests.filter((r) => r && String(r.id) !== id);
-    saveConvoyRequestsLocal();
-    // On retient l'identifiant : la demande ne revient pas si une synchro arrive avant la suppression côté serveur
+  function readPendingOrderOps() {
     try {
-      const ids = readDeletedRequestIds().filter((x) => x !== id);
-      ids.push(id);
-      localStorage.setItem(STORAGE_KEYS.deletedRequests, JSON.stringify(ids.slice(-100)));
-    } catch (e) {}
-    // File d'attente persistante : on renvoie la suppression tant que le Worker ne l'a pas confirmée
-    try {
-      const q = readPendingDeleteIds().filter((x) => x !== id);
-      q.push(id);
-      localStorage.setItem(STORAGE_KEYS.pendingRequestDeletes, JSON.stringify(q.slice(-100)));
-    } catch (e) {}
-    flushPendingRequestDeletes();
-  }
-
-  // ---------- File d'attente des opérations sur les demandes (livraison, archivage) ----------
-  // Une livraison ou un archivage envoyé pendant une coupure ne doit pas être perdu : on le garde dans le navigateur
-  // et on le renvoie à chaque synchro jusqu'à ce que le Worker le confirme.
-  const REQUEST_OP_MAX_AGE_MS = 24 * 3600 * 1000;
-  const REQUEST_OP_MAX_TRIES = 30;
-
-  function readPendingRequestOps() {
-    try {
-      const a = JSON.parse(localStorage.getItem(STORAGE_KEYS.pendingRequestOps) || "[]");
+      const a = JSON.parse(localStorage.getItem(STORAGE_KEYS.pendingOrderOps) || "[]");
       return Array.isArray(a) ? a.filter((o) => o && o.key && o.payload) : [];
     } catch (e) {
       return [];
     }
   }
 
-  function writePendingRequestOps(list) {
+  function writePendingOrderOps(list) {
     try {
-      localStorage.setItem(STORAGE_KEYS.pendingRequestOps, JSON.stringify(list.slice(-200)));
+      localStorage.setItem(STORAGE_KEYS.pendingOrderOps, JSON.stringify(list.slice(-200)));
     } catch (e) {}
   }
 
-  function requestOpKey(payload) {
+  function orderOpKey(payload) {
     const id = String(payload && payload.id);
-    if (payload && payload.action === "deliver" && payload.delivery) {
-      const d = payload.delivery;
-      return "deliver:" + id + ":" + (d.movementId || [d.by, d.wood, d.apples, d.arrivalAt].join("|"));
-    }
-    return String(payload && payload.action) + ":" + id;
+    const d = payload && payload.delivery;
+    return "deliver:" + id + ":" + (d ? (d.movementId || [d.by, d.wood, d.apples, d.arrivalAt].join("|")) : "");
   }
 
-  function queueRequestOp(payload) {
-    const key = requestOpKey(payload);
-    const list = readPendingRequestOps().filter((o) => o.key !== key);
+  function queueOrderOp(payload) {
+    const key = orderOpKey(payload);
+    const list = readPendingOrderOps().filter((o) => o.key !== key);
     list.push({ key, payload, at: Date.now(), tries: 0 });
-    writePendingRequestOps(list);
-    flushPendingRequestOps();
+    writePendingOrderOps(list);
+    flushPendingOrderOps();
   }
 
-  let flushingRequestOps = false;
-  async function flushPendingRequestOps() {
-    if (flushingRequestOps) return;
-    if (!readPendingRequestOps().length) return;
-    flushingRequestOps = true;
+  let flushingOrderOps = false;
+  async function flushPendingOrderOps() {
+    if (flushingOrderOps) return;
+    if (!readPendingOrderOps().length) return;
+    flushingOrderOps = true;
     try {
-      const snapshot = readPendingRequestOps();
+      const snapshot = readPendingOrderOps();
       for (const op of snapshot) {
-        const dropOp = () => writePendingRequestOps(readPendingRequestOps().filter((o) => o.key !== op.key));
-        if (Date.now() - Number(op.at || 0) > REQUEST_OP_MAX_AGE_MS || Number(op.tries || 0) >= REQUEST_OP_MAX_TRIES) {
+        const dropOp = () => writePendingOrderOps(readPendingOrderOps().filter((o) => o.key !== op.key));
+        if (Date.now() - Number(op.at || 0) > ORDER_OP_MAX_AGE_MS || Number(op.tries || 0) >= ORDER_OP_MAX_TRIES) {
           dropOp();
           continue;
         }
@@ -5897,199 +5570,140 @@
         }
         const status = res && Number(res.status);
         if (status === 400 || status === 403) {
-          dropOp(); // refus définitif : inutile de réessayer
+          dropOp(); // refus définitif (ex. livraison par un joueur non concerné) : inutile de réessayer
           continue;
         }
         if (status === 404) {
-          // demande pas (ou plus) connue du Worker : on réessaie un peu, puis on abandonne
-          writePendingRequestOps(
-            readPendingRequestOps().map((o) => (o.key === op.key ? { ...o, tries: Number(o.tries || 0) + 1 } : o))
+          // ordre pas (ou plus) connu du Worker : on réessaie un peu, puis on abandonne
+          writePendingOrderOps(
+            readPendingOrderOps().map((o) => (o.key === op.key ? { ...o, tries: Number(o.tries || 0) + 1 } : o))
           );
           continue;
         }
         break; // coupure réseau, pause ou erreur serveur : on réessaiera à la prochaine synchro
       }
     } finally {
-      flushingRequestOps = false;
+      flushingOrderOps = false;
     }
   }
 
-  // Tant qu'une opération n'est pas confirmée, on la réapplique sur la copie venue du Worker,
-  // pour que la livraison ne disparaisse pas de l'écran du joueur.
-  function applyPendingRequestOps(reqs) {
-    const ops = readPendingRequestOps();
-    if (!ops.length) return reqs;
+  // Tant qu'une livraison n'est pas confirmée, on la réapplique sur la copie venue du Worker,
+  // pour qu'elle ne disparaisse pas de l'écran du joueur.
+  function applyPendingOrderOps(orders) {
+    const ops = readPendingOrderOps();
+    if (!ops.length) return orders;
     ops.forEach((op) => {
       const p = op.payload || {};
-      const r = reqs.find((x) => x && String(x.id) === String(p.id));
-      if (!r) return;
-      if (p.action === "deliver" && p.delivery) {
-        if (!Array.isArray(r.deliveries)) r.deliveries = [];
-        const d = p.delivery;
-        const dup = r.deliveries.some(
-          (x) =>
-            x &&
-            ((String(d.movementId || "") && String(x.movementId || "") === String(d.movementId || "")) ||
-              (normalizePseudo(x.by) === normalizePseudo(d.by) &&
-                Number(x.wood || 0) === Number(d.wood || 0) &&
-                Number(x.apples || 0) === Number(d.apples || 0) &&
-                Math.abs(Number(x.arrivalAt || 0) - Number(d.arrivalAt || 0)) <= 180000))
-        );
-        if (!dup) {
-          r.deliveries.push({ ...d });
-          const left = reqRemaining(r);
-          if (left.wood <= 0 && left.apples <= 0 && r.status !== "done") {
-            r.status = "done";
-            r.doneAt = requestLastArrivalAt(r) || Date.now();
-          }
+      const o = orders.find((x) => x && String(x.id) === String(p.id));
+      if (!o || p.action !== "deliver" || !p.delivery) return;
+      if (!Array.isArray(o.deliveries)) o.deliveries = [];
+      const d = p.delivery;
+      const dup = o.deliveries.some(
+        (x) =>
+          x &&
+          ((String(d.movementId || "") && String(x.movementId || "") === String(d.movementId || "")) ||
+            (normalizePseudo(x.by) === normalizePseudo(d.by) &&
+              Number(x.wood || 0) === Number(d.wood || 0) &&
+              Number(x.apples || 0) === Number(d.apples || 0) &&
+              Math.abs(Number(x.arrivalAt || 0) - Number(d.arrivalAt || 0)) <= 180000))
+      );
+      if (!dup) {
+        o.deliveries.push({ ...d });
+        if (orderRemaining(o) <= 0 && o.status !== "done") {
+          o.status = "done";
+          o.doneAt = orderLastArrivalAt(o) || Date.now();
         }
-      } else if (p.action === "archive" && r.status !== "done") {
-        r.status = "done";
-        r.doneAt = Number(p.doneAt) || Date.now();
       }
     });
-    return reqs;
+    return orders;
   }
 
-  function readPendingDeleteIds() {
-    try {
-      const a = JSON.parse(localStorage.getItem(STORAGE_KEYS.pendingRequestDeletes) || "[]");
-      return Array.isArray(a) ? a.map(String) : [];
-    } catch (e) {
-      return [];
-    }
-  }
+  // ---------- Génération / annulation des ordres (panneau Production et partage) ----------
+  let orderBusy = false;
 
-  function removePendingDeleteId(id) {
+  async function publishConvoyOrders() {
+    if (orderBusy) return { ok: false, message: "⏳ Une opération est déjà en cours." };
+    const d = collectProductionData();
+    const orders = computeConvoyOrders(d);
+    if (!orders.length) return { ok: false, message: "ℹ️ Aucun ordre à générer : tout le monde est à l'équilibre." };
+    orderBusy = true;
     try {
-      const q = readPendingDeleteIds().filter((x) => x !== String(id));
-      localStorage.setItem(STORAGE_KEYS.pendingRequestDeletes, JSON.stringify(q));
-    } catch (e) {}
-  }
-
-  let flushingRequestDeletes = false;
-  async function flushPendingRequestDeletes() {
-    if (flushingRequestDeletes) return;
-    const ids = readPendingDeleteIds();
-    if (!ids.length) return;
-    flushingRequestDeletes = true;
-    try {
-      for (const id of ids) {
-        let res = null;
-        try {
-          res = await syncWithWorker({ kind: "requests", action: "delete", id }, false);
-        } catch (e) {}
-        const notSent = !res || !res.ok || ["backoff", "throttled", "unchanged", "auth-failed", "missing-endpoint", "network-error"].includes(res.mode);
-        const refused = !!(res && res.status === 403); // refus définitif : inutile de réessayer
-        if (!notSent || refused) removePendingDeleteId(id);
-        else break; // réseau ou pause : on réessaiera à la prochaine synchro
+      const res = await syncWithWorker({
+        kind: "orders",
+        action: "generate",
+        orders: orders.map((o) => ({ from: o.from, to: o.to, amount: o.amount, travelSec: o.travelSec, distance: o.distance }))
+      }, false);
+      if (!res || !res.ok) {
+        const msg = (res && (res.error || (res.data && res.data.error))) || "Échec de l'envoi";
+        return { ok: false, message: "⚠️ " + msg };
       }
+      await pullFromWorker(true);
+      return { ok: true, message: `✓ ${orders.length} ordre(s) de convoi publié(s).` };
     } finally {
-      flushingRequestDeletes = false;
+      orderBusy = false;
     }
   }
 
-  // Résultat de l'envoi d'une demande de convoi : on retire le marqueur « en attente » une fois confirmée par le Worker,
-  // et on supprime la copie locale si le Worker dit qu'elle a déjà été supprimée / archivée.
-  function onRequestCreateResult(reqId, res) {
-    if (!res || !res.ok) return;
-    if (["backoff", "throttled", "auth-failed", "missing-endpoint", "network-error"].includes(res.mode)) return;
-    const id = String(reqId);
-    const d = res.data || {};
-    if (d.deleted || d.duplicate) {
-      convoyRequests = convoyRequests.filter((r) => !(r && String(r.id) === id));
-      saveConvoyRequestsLocal();
-      try { renderGlobalBubble(true); } catch (e) {}
-      return;
-    }
-    const r = convoyRequests.find((x) => x && String(x.id) === id);
-    if (r && r._pending) {
-      delete r._pending;
-      saveConvoyRequestsLocal();
+  async function adminOrderAction(action, id) {
+    if (!isConvoyAdmin() || orderBusy) return { ok: false, message: "🔒 Action réservée à l'administrateur." };
+    orderBusy = true;
+    try {
+      const res = await syncWithWorker({ kind: "orders", action, id: id || "" }, false);
+      if (!res || !res.ok) return { ok: false, message: "⚠️ " + ((res && res.error) || "Échec de l'opération") };
+      await pullFromWorker(true);
+      return { ok: true, message: action === "clear" ? "🗑️ Ordres en cours annulés." : "🗑️ Ordre annulé." };
+    } finally {
+      orderBusy = false;
     }
   }
 
-  function createConvoyRequest({ wood, apples, note }) {
-    const cleanWood = clampNonNegativeInt(wood);
-    const cleanApples = clampNonNegativeInt(apples);
-    const cleanNote = String(note || "").trim();
-    if (cleanWood <= 0 && cleanApples <= 0) {
-      return { ok: false, message: "⚠️ Indique du bois et/ou des pommes." };
-    }
-    if (!cleanNote) {
-      return { ok: false, message: "⚠️ Le motif est obligatoire." };
-    }
-    const devUser = getDevUser();
-    const newReq = {
-      id: Date.now() + "_" + Math.floor(Math.random() * 1e6),
-      player: devUser,
-      wood: cleanWood,
-      apples: cleanApples,
-      note: cleanNote,
-      status: "open",
-      deliveries: [],
-      createdAt: Date.now(),
-      createdBy: devUser,
-      _pending: true
-    };
-    convoyRequests.push(newReq);
-    saveConvoyRequestsLocal();
-    syncWithWorker({ kind: "requests", action: "create", request: newReq }, false)
-      .then((res) => onRequestCreateResult(newReq.id, res))
-      .catch(() => {});
-    showImportedToast("Demande de convoi envoyée");
-    return { ok: true, message: "✓ Demande de convoi enregistrée." };
+  // Rafraîchit les deux endroits où les ordres sont affichés (bulle Convois + panneau de la page Ressources)
+  function refreshOrdersUi() {
+    try { renderGlobalBubble(true); } catch (e) {}
+    try { prodLastSig = ""; setupProductionShareBox(); } catch (e) {}
   }
 
-  function prepareConvoyDelivery({ requestId, rawWood, rawApples, redirectToCommerce = false }) {
-    const r = convoyRequests.find((item) => item.id === requestId);
-    if (!r) return { ok: false, message: "⚠️ Demande introuvable." };
+  // ---------- Livraison d'un ordre ----------
+  // Seul le donneur de l'ordre peut le livrer.
+  function prepareOrderDelivery({ orderId, rawWood, rawApples, redirectToCommerce = false }) {
+    const o = convoyOrders.find((item) => item && String(item.id) === String(orderId));
+    if (!o) return { ok: false, message: "⚠️ Ordre introuvable." };
 
     const devUser = getDevUser();
-    if (isOwnRequest(r, devUser)) {
-      return { ok: false, message: "🔒 Vous ne pouvez pas livrer votre propre demande." };
+    if (!isOrderGiver(o, devUser)) {
+      return { ok: false, message: `🔒 Seul ${playerDisplayName(o.from)} peut livrer cet ordre.` };
     }
 
-    const rem = reqRemaining(r);
+    const rem = orderRemaining(o);
     const wVal = clampNonNegativeInt(rawWood);
     const aVal = clampNonNegativeInt(rawApples);
 
-    if (wVal > rem.wood || aVal > rem.apples) {
-      return {
-        ok: false,
-        message: `⚠️ Max restant : 🪵 ${formatNumber(rem.wood)} · 🍎 ${formatNumber(rem.apples)}.`
-      };
+    if (wVal + aVal > rem) {
+      return { ok: false, message: `⚠️ Max restant : ${formatNumber(rem)} ressources (bois + pommes).` };
     }
-
-    const wood = Math.min(rem.wood, wVal);
-    const apples = Math.min(rem.apples, aVal);
-
-    if (wood <= 0 && apples <= 0) {
+    if (wVal + aVal <= 0) {
       return { ok: false, message: "⚠️ Indique une quantité supérieure à 0." };
     }
 
-    const destName = r.player;
-    queuePendingConvoyMatch({ requestId: r.id, recipient: destName, wood, apples });
+    const destName = o.to;
+    queuePendingConvoyMatch({ orderId: o.id, recipient: destName, wood: wVal, apples: aVal });
 
     if (IS_COMMERCE) {
-      fillCommerceWithRetries({ recipient: destName, apples, wood });
+      fillCommerceWithRetries({ recipient: destName, apples: aVal, wood: wVal });
       showImportedToast(`Champs remplis pour ${destName}`);
       return {
         ok: true,
-        message: `✓ Champs pré-remplis pour ${destName}. Valide l'envoi sur Fourmizzz pour clôturer la demande.`
+        message: `✓ Champs pré-remplis pour ${destName}. Valide l'envoi sur Fourmizzz pour valider l'ordre.`
       };
     }
 
     if (redirectToCommerce) {
-      queuePendingCommerceFill({ recipient: destName, apples, wood });
+      queuePendingCommerceFill({ recipient: destName, apples: aVal, wood: wVal });
       window.location.href = "/commerce.php";
       return { ok: true, redirected: true, message: "🚚 Redirection vers Commerce…" };
     }
 
-    return {
-      ok: true,
-      message: `✓ Convoi préparé vers ${destName}.`
-    };
+    return { ok: true, message: `✓ Convoi préparé vers ${destName}.` };
   }
 
   function formatTdcChangeBadge(label, beforeVal, afterVal, deltaVal) {
@@ -6987,102 +6601,113 @@
     `;
   }
 
+  function renderOrderCardHtml(o, devUser, now) {
+    const rem = orderRemaining(o);
+    const del = orderDelivered(o);
+    const amount = Number(o.amount) || 0;
+    const pct = amount > 0 ? Math.min(100, Math.round((del.total / amount) * 100)) : 0;
+    const giver = isOrderGiver(o, devUser);
+    const receiver = isOrderReceiver(o, devUser);
+    const travel = Number(o.travelSec) > 0 ? `⏱️ ${formatDuration(Number(o.travelSec))}` : "⏱️ trajet inconnu";
+    const statusText = del.total > 0
+      ? `Livré ${formatNumber(del.total)} (${pct}%) · Reste ${formatNumber(rem)}`
+      : `À livrer : ${formatNumber(rem)} ressources`;
+    const progHtml = del.total > 0 ? `<div class="fmz-gb-prog"><span style="width:${pct}%"></span></div>` : "";
+
+    const dr = convoyDrafts[o.id] || {};
+    const defWood = Math.floor(rem / 2);
+    const wVal = dr.wood !== undefined ? Math.min(dr.wood, rem) : defWood;
+    const aVal = dr.apples !== undefined ? Math.min(dr.apples, Math.max(0, rem - wVal)) : rem - defWood;
+
+    let actionBlock = "";
+    if (giver && rem > 0) {
+      actionBlock = `
+        <div class="fmz-gb-grid2">
+          <div><label class="fmz-gb-lbl">🪵 Bois</label><input class="fmz-gb-inp" data-od-f="wood" data-od-id="${esc(o.id)}" type="number" min="0" max="${rem}" value="${esc(wVal)}"></div>
+          <div><label class="fmz-gb-lbl">🍎 Pommes</label><input class="fmz-gb-inp" data-od-f="apples" data-od-id="${esc(o.id)}" type="number" min="0" max="${rem}" value="${esc(aVal)}"></div>
+        </div>
+        <div class="fmz-gb-actions">
+          <button class="fmz-gb-btn" data-od-act="allwood" data-od-id="${esc(o.id)}" type="button">Tout 🪵</button>
+          <button class="fmz-gb-btn" data-od-act="allapples" data-od-id="${esc(o.id)}" type="button">Tout 🍎</button>
+          <button class="fmz-gb-btn accent" data-od-act="half" data-od-id="${esc(o.id)}" type="button">50/50</button>
+          <button class="fmz-gb-btn primary" data-od-act="send" data-od-id="${esc(o.id)}" type="button">🚚 Livrer</button>
+        </div>`;
+    } else if (receiver) {
+      actionBlock = `<div class="fmz-gb-sub">📥 Vous recevez cet envoi de ${pnHtml(playerDisplayName(o.from))}.</div>`;
+    } else {
+      actionBlock = `<div class="fmz-gb-sub">🔒 Seul ${pnHtml(playerDisplayName(o.from))} peut livrer cet ordre.</div>`;
+    }
+
+    const adminBlock = isConvoyAdmin()
+      ? `<div class="fmz-gb-actions"><button class="fmz-gb-btn" data-od-act="cancel" data-od-id="${esc(o.id)}" type="button">🗑️ Annuler l'ordre</button></div>`
+      : "";
+
+    return `
+      <div class="fmz-gb-row" data-od-card="${esc(o.id)}">
+        <div class="fmz-gb-row-top">
+          <span><b>${pnHtml(playerDisplayName(o.from))}</b> → <b>${pnHtml(playerDisplayName(o.to))}</b></span>
+          <span>${esc(travel)}</span>
+        </div>
+        <div class="fmz-gb-tdc">${esc(statusText)}</div>
+        ${progHtml}
+        ${actionBlock}
+        ${adminBlock}
+      </div>`;
+  }
+
   function buildConvoyBubbleHtml(devUser, now, collapsedMap) {
-    const activeRequests = convoyRequests.filter((r) => r.status !== "done");
-    const openCount = activeRequests.length;
-    const partialRequests = activeRequests.filter((r) => isPartialRequest(r));
+    const withState = convoyOrders.map((o) => ({ o, st: getOrderState(o, now) }));
+    const todo = sortOrdersByTravel(withState.filter((x) => x.st.state === "todo").map((x) => x.o));
+    const myDeliveries = todo.filter((o) => isOrderGiver(o, devUser));
+    const myReceptions = todo.filter((o) => isOrderReceiver(o, devUser));
+    const others = todo.filter((o) => !isOrderGiver(o, devUser) && !isOrderReceiver(o, devUser));
     const ongoingDirectConvoys = getOngoingDirectConvoys(now);
-    const ongoingTotal = partialRequests.length + ongoingDirectConvoys.length;
 
-    const toTreatHtml = !activeRequests.length
-      ? `<div class="fmz-gb-empty">Aucune demande ouverte à traiter.</div>`
-      : activeRequests
-          .slice()
-          .sort((a, b) => a.createdAt - b.createdAt)
-          .map((r) => {
-            const rem = reqRemaining(r);
-            const del = reqDelivered(r);
-            const ownReq = isOwnRequest(r, devUser);
-            const dr = convoyDrafts[r.id] || {};
-            const wVal = dr.wood !== undefined ? dr.wood : rem.wood || 0;
-            const aVal = dr.apples !== undefined ? dr.apples : rem.apples || 0;
-            const hasDelivered = del.wood > 0 || del.apples > 0;
-            const totalReq = (Number(r.wood) || 0) + (Number(r.apples) || 0);
-            const totalDel = (Number(del.wood) || 0) + (Number(del.apples) || 0);
-            const pctDone = totalReq > 0 ? Math.min(100, Math.round((totalDel / totalReq) * 100)) : 0;
+    const listHtml = (list, emptyText) =>
+      list.length ? list.map((o) => renderOrderCardHtml(o, devUser, now)).join("") : `<div class="fmz-gb-empty">${esc(emptyText)}</div>`;
 
-            const statusText = hasDelivered
-              ? `Livré 🪵 ${formatNumber(del.wood)} · 🍎 ${formatNumber(del.apples)} (${pctDone}%) / Reste 🪵 ${formatNumber(rem.wood)} · 🍎 ${formatNumber(rem.apples)}`
-              : `Ouverte · Reste 🪵 ${formatNumber(rem.wood)} · 🍎 ${formatNumber(rem.apples)}`;
+    const myDeliveriesHtml = listHtml(myDeliveries, "Aucune livraison à effectuer.");
+    const myReceptionsHtml = listHtml(myReceptions, "Aucun envoi à recevoir.");
+    const othersHtml = listHtml(others, "Aucun autre ordre en cours.");
 
-            const progHtml = hasDelivered
-              ? `<div class="fmz-gb-prog"><span style="width:${pctDone}%"></span></div>`
-              : "";
+    const processing = withState
+      .filter((x) => x.st.state === "processing")
+      .sort((a, b) => a.st.arrivalAt - b.st.arrivalAt);
+    const treated = withState
+      .filter((x) => x.st.state === "treated")
+      .sort((a, b) => b.st.treatedAt - a.st.treatedAt);
 
-            const actionBlock = ownReq
-              ? `<div class="fmz-gb-sub" style="color:#fca5a5">Votre demande personnelle</div>`
-              : `
-                <div class="fmz-gb-grid2">
-                  ${
-                    rem.wood > 0
-                      ? `<div><label class="fmz-gb-lbl">🪵 Bois (reste ${formatNumber(rem.wood)})</label><input class="fmz-gb-inp" data-cv-df="wood" data-cv-did="${esc(r.id)}" data-cv-max="${rem.wood}" type="number" min="0" max="${rem.wood}" value="${esc(wVal)}"></div>`
-                      : ""
-                  }
-                  ${
-                    rem.apples > 0
-                      ? `<div><label class="fmz-gb-lbl">🍎 Pommes (reste ${formatNumber(rem.apples)})</label><input class="fmz-gb-inp" data-cv-df="apples" data-cv-did="${esc(r.id)}" data-cv-max="${rem.apples}" type="number" min="0" max="${rem.apples}" value="${esc(aVal)}"></div>`
-                      : ""
-                  }
-                </div>
-                <div class="fmz-gb-actions">
-                  <button class="fmz-gb-btn" data-cv-act="half" data-cv-id="${esc(r.id)}" type="button">50%</button>
-                  <button class="fmz-gb-btn accent" data-cv-act="max" data-cv-id="${esc(r.id)}" type="button">Max</button>
-                  <button class="fmz-gb-btn primary" data-cv-act="send" data-cv-id="${esc(r.id)}" type="button">🚚 Lancer</button>
-                </div>
-              `;
-
-            return `
-              <div class="fmz-gb-row" data-cv-card="${esc(r.id)}">
-                <div class="fmz-gb-row-top">
-                  <span><b>${pnHtml(playerDisplayName(r.player))}</b> · 🪵 ${formatNumber(r.wood)} · 🍎 ${formatNumber(r.apples)}</span>
-                </div>
-                <div class="fmz-gb-tdc">${esc(statusText)}</div>
-                ${progHtml}
-                ${r.note ? `<div class="fmz-gb-sub">${esc(r.note)}</div>` : ""}
-                ${actionBlock}
-                ${isConvoyAdmin() ? `<div class="fmz-gb-actions"><button class="fmz-gb-btn" data-cv-act="delete" data-cv-id="${esc(r.id)}" type="button">🗑️ Supprimer la demande</button></div>` : ""}
-              </div>
-            `;
-          })
-          .join("");
-
-    const partialRows = partialRequests
-      .sort((a, b) => a.createdAt - b.createdAt)
-      .map((r) => {
-        const activeArr = getActiveDeliveryArrivalAt(r, now);
-        const leftSec = activeArr > 0 ? Math.max(0, Math.ceil((activeArr - now) / 1000)) : 0;
-        const del = reqDelivered(r);
-        const rem = reqRemaining(r);
-        const totalReq = (Number(r.wood) || 0) + (Number(r.apples) || 0);
-        const totalDel = (Number(del.wood) || 0) + (Number(del.apples) || 0);
-        const pct = totalReq > 0 ? Math.min(100, Math.round((totalDel / totalReq) * 100)) : 0;
-        const lastBy = r.deliveries && r.deliveries.length ? r.deliveries[r.deliveries.length - 1].by : "";
-
+    const processingHtml = processing
+      .map(({ o, st }) => {
+        const leftSec = Math.max(0, Math.ceil((st.arrivalAt - now) / 1000));
         return `
-          <div class="fmz-gb-row">
+          <div class="fmz-gb-row processing">
             <div class="fmz-gb-row-top">
-              <span><b>${pnHtml(playerDisplayName(r.player))}</b>${lastBy ? ` ← ${pnHtml(playerDisplayName(lastBy))}` : ""}</span>
-              ${
-                activeArr > 0
-                  ? `<span class="fmz-gb-cd" data-cd="${activeArr}">${formatDuration(leftSec)}</span>`
-                  : `<span class="fmz-gb-cd">${pct}%</span>`
-              }
+              <span><b>${pnHtml(playerDisplayName(o.from))}</b> → <b>${pnHtml(playerDisplayName(o.to))}</b> · ${formatNumber(o.amount)}</span>
+              <span class="fmz-gb-cd" data-cd="${st.arrivalAt}">${formatDuration(leftSec)}</span>
             </div>
-            <div class="fmz-gb-tdc">Livré 🪵 ${formatNumber(del.wood)} · 🍎 ${formatNumber(del.apples)} (${pct}%) / Reste 🪵 ${formatNumber(rem.wood)} · 🍎 ${formatNumber(rem.apples)}</div>
-            <div class="fmz-gb-prog"><span style="width:${pct}%"></span></div>
-          </div>
-        `;
-      });
+            <div class="fmz-gb-tdc">⏳ Livré, en route</div>
+          </div>`;
+      })
+      .join("");
+
+    const treatedHtml = treated
+      .map(({ o, st }) => {
+        const leftSec = Math.max(0, Math.ceil((st.expiresAt - now) / 1000));
+        const d = new Date(st.treatedAt);
+        const hh = String(d.getHours()).padStart(2, "0");
+        const mm = String(d.getMinutes()).padStart(2, "0");
+        return `
+          <div class="fmz-gb-row treated">
+            <div class="fmz-gb-row-top">
+              <span><b>${pnHtml(playerDisplayName(o.from))}</b> → <b>${pnHtml(playerDisplayName(o.to))}</b> · ${formatNumber(o.amount)}</span>
+              <span>✅</span>
+            </div>
+            <div class="fmz-gb-tdc">Soldé · arrivée à ${hh}h${mm}</div>
+            <div class="fmz-gb-sub">🗄️ Archivé dans <span class="fmz-gb-cd" data-cd="${st.expiresAt}">${formatDuration(leftSec)}</span></div>
+          </div>`;
+      })
+      .join("");
 
     const directRows = ongoingDirectConvoys
       .sort((a, b) => Number(a.arrivalAt || 0) - Number(b.arrivalAt || 0))
@@ -7097,87 +6722,13 @@
               <span class="fmz-gb-cd" data-cd="${m.arrivalAt}">${formatDuration(leftSec)}</span>
             </div>
             <div class="fmz-gb-tdc">🪵 ${formatNumber(m.wood)} · 🍎 ${formatNumber(m.apples)}</div>
-          </div>
-        `;
+          </div>`;
       });
+    const ongoingHtml = !directRows.length ? `<div class="fmz-gb-empty">Aucun convoi en cours.</div>` : directRows.join("");
 
-    const ongoingHtml = !ongoingTotal
-      ? `<div class="fmz-gb-empty">Aucun convoi en cours.</div>`
-      : partialRows.concat(directRows).join("");
-
-    const deliverersOf = (r) => {
-      const names = [];
-      for (const d of r.deliveries || []) {
-        const n = playerDisplayName(d && (d.by || d.loggedBy) || "");
-        if (n && !names.some((x) => normalizePseudo(x) === normalizePseudo(n))) names.push(n);
-      }
-      return names;
-    };
-
-    const processingRequests = convoyRequests
-      .map((r) => ({ r, st: getRequestState(r, now) }))
-      .filter((x) => x.st.state === "processing")
-      .sort((a, b) => a.st.arrivalAt - b.st.arrivalAt);
-    const treatedRequests = convoyRequests
-      .map((r) => ({ r, st: getRequestState(r, now) }))
-      .filter((x) => x.st.state === "treated")
-      .sort((a, b) => b.st.treatedAt - a.st.treatedAt);
-
-    const adminDeleteHtml = (r) =>
-      isConvoyAdmin()
-        ? `<div class="fmz-gb-actions"><button class="fmz-gb-btn" data-cv-act="delete" data-cv-id="${esc(r.id)}" type="button">🗑️ Supprimer la demande</button></div>`
-        : "";
-
-    const processingHtml = processingRequests
-      .map(({ r, st }) => {
-        const leftSec = Math.max(0, Math.ceil((st.arrivalAt - now) / 1000));
-        const by = deliverersOf(r);
-        return `
-          <div class="fmz-gb-row processing">
-            <div class="fmz-gb-row-top">
-              <span><b>${pnHtml(playerDisplayName(r.player))}</b> · 🪵 ${formatNumber(r.wood)} · 🍎 ${formatNumber(r.apples)}</span>
-              <span class="fmz-gb-cd" data-cd="${st.arrivalAt}">${formatDuration(leftSec)}</span>
-            </div>
-            <div class="fmz-gb-tdc">⏳ En cours de traitement${by.length ? ` · ${by.map((n) => pnHtml(n)).join(", ")}` : ""}</div>
-            ${r.note ? `<div class="fmz-gb-sub">${esc(r.note)}</div>` : ""}
-            ${adminDeleteHtml(r)}
-          </div>
-        `;
-      })
-      .join("");
-
-    const treatedHtml = treatedRequests
-      .map(({ r, st }) => {
-        const leftSec = Math.max(0, Math.ceil((st.expiresAt - now) / 1000));
-        const by = deliverersOf(r);
-        const d = new Date(st.treatedAt);
-        const hh = String(d.getHours()).padStart(2, "0");
-        const mm = String(d.getMinutes()).padStart(2, "0");
-        return `
-          <div class="fmz-gb-row treated">
-            <div class="fmz-gb-row-top">
-              <span><b>${pnHtml(playerDisplayName(r.player))}</b> · 🪵 ${formatNumber(r.wood)} · 🍎 ${formatNumber(r.apples)}</span>
-              <span>✅</span>
-            </div>
-            <div class="fmz-gb-tdc">Traitée · arrivée à ${hh}h${mm}${by.length ? ` · ${by.map((n) => pnHtml(n)).join(", ")}` : ""}</div>
-            <div class="fmz-gb-sub">🗄️ Archivée dans <span class="fmz-gb-cd" data-cd="${st.expiresAt}">${formatDuration(leftSec)}</span></div>
-            ${adminDeleteHtml(r)}
-          </div>
-        `;
-      })
-      .join("");
-
-    const createFormHtml = `
-      <label class="fmz-gb-lbl">🪵 Bois demandé</label>
-      <input id="fmz-cv-wood" class="fmz-gb-inp" type="number" min="0" placeholder="0">
-      <label class="fmz-gb-lbl">🍎 Pommes demandées</label>
-      <input id="fmz-cv-apples" class="fmz-gb-inp" type="number" min="0" placeholder="0">
-      <label class="fmz-gb-lbl">Motif (obligatoire)</label>
-      <input id="fmz-cv-note" class="fmz-gb-inp" type="text" placeholder="Ex: ponte reine, bâtiment...">
-      <div class="fmz-gb-actions">
-        <button id="fmz-cv-create" class="fmz-gb-btn primary" type="button">➕ Envoyer la demande</button>
-      </div>
-    `;
+    const adminClearHtml = isConvoyAdmin() && todo.length
+      ? `<div class="fmz-gb-actions"><button class="fmz-gb-btn" data-od-act="clear" type="button">🗑️ Annuler tous les ordres en cours</button></div>`
+      : "";
 
     const msgHtml = lastCommerceMessage
       ? `<div class="fmz-gb-msg ${lastCommerceMessage.startsWith("⚠️") || lastCommerceMessage.startsWith("🔒") ? "warn" : ""}">${esc(lastCommerceMessage)}</div>`
@@ -7194,15 +6745,17 @@
 
       <div class="fmz-gb-status-bar">
         ${renderSyncStatusHtml()}
-        <a class="fmz-gb-link" href="/commerce.php">🛒 Page Commerce</a>
+        <a class="fmz-gb-link" href="/ressources.php">📊 Production et partage</a>
+        <a class="fmz-gb-link" href="/commerce.php">🛒 Commerce</a>
       </div>
 
-      ${renderSectionBlock("cv_treat", "📥 Demandes à traiter", openCount, toTreatHtml, "in", !!collapsedMap.cv_treat)}
-      ${processingRequests.length ? renderSectionBlock("cv_processing", "⏳ Demandes en cours de traitement", processingRequests.length, processingHtml, "out", !!collapsedMap.cv_processing) : ""}
-      ${treatedRequests.length ? renderSectionBlock("cv_treated", "✅ Demandes traitées (18 h)", treatedRequests.length, treatedHtml, "in", !!collapsedMap.cv_treated) : ""}
-      ${renderSectionBlock("cv_create", "➕ Demander des ressources", "", createFormHtml, "hunt", !!collapsedMap.cv_create)}
       ${msgHtml}
-      ${renderSectionBlock("cv_ongoing", "🚚 Convois en cours", ongoingTotal, ongoingHtml, "out", !!collapsedMap.cv_ongoing)}
+      ${renderSectionBlock("cv_give", "📤 Mes livraisons à effectuer", myDeliveries.length, myDeliveriesHtml, "out", !!collapsedMap.cv_give)}
+      ${renderSectionBlock("cv_recv", "📥 Mes ressources à recevoir", myReceptions.length, myReceptionsHtml, "in", !!collapsedMap.cv_recv)}
+      ${renderSectionBlock("cv_others", "📋 Autres ordres de l'alliance", others.length, othersHtml + adminClearHtml, "hunt", !!collapsedMap.cv_others)}
+      ${processing.length ? renderSectionBlock("cv_processing", "⏳ Ordres livrés (en route)", processing.length, processingHtml, "out", !!collapsedMap.cv_processing) : ""}
+      ${treated.length ? renderSectionBlock("cv_treated", "✅ Ordres soldés (18 h)", treated.length, treatedHtml, "in", !!collapsedMap.cv_treated) : ""}
+      ${renderSectionBlock("cv_ongoing", "🚚 Convois en cours", directRows.length, ongoingHtml, "out", !!collapsedMap.cv_ongoing)}
     `;
   }
 
@@ -7405,7 +6958,7 @@
     const allAllianceAttacks = getAllAllianceAttacks(now);
     const incomingToMe = getIncomingAttacksForCurrentUser();
     const hasUrgentIncoming = incomingToMe.some((a) => (Number(a.arrivalAt || 0) - now) <= 30 * 60 * 1000);
-    const openConvoyRequestsCount = convoyRequests.filter((r) => r.status !== "done").length;
+    const openConvoyRequestsCount = getOrdersToDeliver(devUser).length; // livraisons que je dois effectuer
 
     const domeOpen = isGlobalBubbleOpen();
     const convoyOpen = isConvoyBubbleOpen();
@@ -7425,7 +6978,7 @@
       allAllianceAttacks.length,
       getAllActiveHunts(now).length,
       getOngoingDirectConvoys(now).length,
-      convoyRequestsSig(now),
+      convoyOrdersSig(now),
       syncStatus.state,
       syncStatus.label,
       updateAvailableInfo.available ? "1" : "0",
@@ -7564,6 +7117,7 @@
       allHunts.length,
       allAllianceAttacks.length,
       openConvoyRequestsCount,
+      convoyOrdersSig(now),
       hasUrgentIncoming ? "1" : "0",
       syncStatus.state,
       syncStatus.label,
@@ -7844,60 +7398,63 @@
       return;
     }
 
-    if (target.closest("#fmz-cv-create")) {
-      const woodEl = document.getElementById("fmz-cv-wood");
-      const applesEl = document.getElementById("fmz-cv-apples");
-      const noteEl = document.getElementById("fmz-cv-note");
-      const res = createConvoyRequest({
-        wood: woodEl ? woodEl.value : 0,
-        apples: applesEl ? applesEl.value : 0,
-        note: noteEl ? noteEl.value : ""
-      });
-      lastCommerceMessage = res.message;
-      if (res.ok) {
-        if (woodEl) woodEl.value = "";
-        if (applesEl) applesEl.value = "";
-        if (noteEl) noteEl.value = "";
-      }
-      renderGlobalBubble(true);
-      return;
-    }
+    const odBtn = target.closest("[data-od-act]");
+    if (odBtn) {
+      const act = odBtn.getAttribute("data-od-act");
+      const id = odBtn.getAttribute("data-od-id") || "";
 
-    const cvActBtn = target.closest("[data-cv-act]");
-    if (cvActBtn) {
-      const reqId = cvActBtn.getAttribute("data-cv-id");
-      const act = cvActBtn.getAttribute("data-cv-act");
-      const r = convoyRequests.find((item) => item.id === reqId);
-      if (!r) return;
-      if (act === "delete") {
+      if (act === "clear") {
         if (!isConvoyAdmin()) return;
-        if (!window.confirm(`Supprimer la demande de ${playerDisplayName(r.player)} (${formatNumber(r.wood)} bois · ${formatNumber(r.apples)} pommes) ?`)) return;
-        deleteConvoyRequest(reqId);
-        lastCommerceMessage = "🗑️ Demande supprimée.";
-        showImportedToast("Demande supprimée");
+        if (!window.confirm("Annuler tous les ordres de convois en cours ?")) return;
+        adminOrderAction("clear").then((res) => {
+          lastCommerceMessage = res.message;
+          showImportedToast(res.ok ? "Ordres annulés" : "Échec de l'annulation");
+          refreshOrdersUi();
+        });
+        return;
+      }
+
+      const o = convoyOrders.find((item) => item && String(item.id) === String(id));
+      if (!o) return;
+
+      if (act === "cancel") {
+        if (!isConvoyAdmin()) return;
+        if (!window.confirm(`Annuler l'ordre ${playerDisplayName(o.from)} → ${playerDisplayName(o.to)} (${formatNumber(o.amount)}) ?`)) return;
+        adminOrderAction("cancel", id).then((res) => {
+          lastCommerceMessage = res.message;
+          showImportedToast(res.ok ? "Ordre annulé" : "Échec de l'annulation");
+          refreshOrdersUi();
+        });
+        return;
+      }
+
+      // Toute autre action concerne la livraison : réservée au donneur
+      if (!isOrderGiver(o, getDevUser())) {
+        lastCommerceMessage = `🔒 Seul ${playerDisplayName(o.from)} peut livrer cet ordre.`;
         renderGlobalBubble(true);
         return;
       }
-      const rem = reqRemaining(r);
-      const card = target.closest("[data-cv-card]");
-      const woodInp = card ? card.querySelector('[data-cv-df="wood"]') : null;
-      const applesInp = card ? card.querySelector('[data-cv-df="apples"]') : null;
 
-      if (act === "half" || act === "max") {
-        const ratio = act === "half" ? 0.5 : 1;
-        const nextWood = Math.floor(rem.wood * ratio);
-        const nextApples = Math.floor(rem.apples * ratio);
-        convoyDrafts[reqId] = { wood: nextWood, apples: nextApples };
+      const rem = orderRemaining(o);
+      const card = target.closest("[data-od-card]");
+      const woodInp = card ? card.querySelector('[data-od-f="wood"]') : null;
+      const applesInp = card ? card.querySelector('[data-od-f="apples"]') : null;
+
+      if (act === "allwood" || act === "allapples" || act === "half") {
+        const nextWood = act === "allwood" ? rem : act === "half" ? Math.floor(rem / 2) : 0;
+        const nextApples = rem - nextWood;
+        convoyDrafts[id] = { wood: nextWood, apples: nextApples };
         if (woodInp) woodInp.value = String(nextWood);
         if (applesInp) applesInp.value = String(nextApples);
         return;
       }
 
       if (act === "send") {
-        const rawWood = woodInp ? woodInp.value : (convoyDrafts[reqId] && convoyDrafts[reqId].wood !== undefined ? convoyDrafts[reqId].wood : rem.wood);
-        const rawApples = applesInp ? applesInp.value : (convoyDrafts[reqId] && convoyDrafts[reqId].apples !== undefined ? convoyDrafts[reqId].apples : rem.apples);
-        const res = prepareConvoyDelivery({
-          requestId: reqId,
+        const dr = convoyDrafts[id] || {};
+        const rawWood = woodInp ? woodInp.value : (dr.wood !== undefined ? dr.wood : Math.floor(rem / 2));
+        const rawApples = applesInp ? applesInp.value : (dr.apples !== undefined ? dr.apples : rem - Math.floor(rem / 2));
+        const res = prepareOrderDelivery({
+          orderId: id,
           rawWood,
           rawApples,
           redirectToCommerce: true
@@ -7918,18 +7475,23 @@
       return;
     }
 
-    if (target.matches("[data-cv-df]")) {
-      const reqId = target.getAttribute("data-cv-did");
-      const field = target.getAttribute("data-cv-df");
-      const maxVal = Number(target.getAttribute("data-cv-max") || 0);
-      const rawNum = Math.max(0, Math.floor(Number(target.value || 0)));
-      const clamped = Number.isFinite(rawNum) ? Math.min(maxVal, rawNum) : 0;
+    if (target.matches("[data-od-f]")) {
+      const id = target.getAttribute("data-od-id");
+      const field = target.getAttribute("data-od-f");
+      const o = convoyOrders.find((item) => item && String(item.id) === String(id));
+      const rem = o ? orderRemaining(o) : 0;
+      const card = target.closest("[data-od-card]");
+      const otherField = field === "wood" ? "apples" : "wood";
+      const otherInp = card ? card.querySelector(`[data-od-f="${otherField}"]`) : null;
+      const otherVal = otherInp ? clampNonNegativeInt(otherInp.value) : 0;
+      // bois + pommes ne peuvent pas dépasser le reste à livrer de l'ordre
+      const clamped = Math.min(clampNonNegativeInt(target.value), Math.max(0, rem - otherVal));
       if (String(clamped) !== String(target.value)) {
         target.value = String(clamped);
       }
-      convoyDrafts[reqId] = {
-        ...(convoyDrafts[reqId] || {}),
-        [field]: clamped
+      convoyDrafts[id] = {
+        wood: field === "wood" ? clamped : otherVal,
+        apples: field === "apples" ? clamped : otherVal
       };
     }
   }
@@ -7986,7 +7548,7 @@
     { sel: "#fmz-gb-st-fab", title: "📊 Tableau de bord", text: "Touche ici pour ouvrir le classement de l'alliance. Touche ensuite un joueur pour ouvrir sa fiche." },
     { sel: "#fmz-gb-pl-fab", title: "👤 Joueur", text: "Ta fiche, ou celle d'un membre : combats et livraisons." },
     { sel: "#fmz-gb-al-fab", title: "🛡️ Attaques", text: "Toutes les attaques de l'alliance, avec filtres, tri et compte à rebours." },
-    { sel: "#fmz-gb-cv-fab", title: "🚚 Convois", text: "Les demandes de ressources en cours et les livraisons." },
+    { sel: "#fmz-gb-cv-fab", title: "🚚 Convois", text: "Les ordres de convois (partage des ressources) : tes livraisons à effectuer et ce que tu dois recevoir." },
     { sel: "#fmz-gb-fab", title: "🏛️ Dôme", text: "Tes chasses, tes attaques et tes convois en cours. Le ▴ au-dessus d'un bouton indique qu'il ouvre un panneau ; « Réduire ▾ » le referme. Le bouton ❓ rouvre ce guide." }
   ];
   let guideStep = -1;
@@ -8090,15 +7652,14 @@
 
   // ===== Production de ressources et partage (page Ressources) =====
   // Production sur 24 h = TDC x 48 ; sur 3 h = TDC x 6. Moyenne = total / nombre de joueurs.
-  // Part due : une recrue a droit a 35 % de la moyenne, les autres se partagent le reste a egalite.
+  // Part due : une recrue a droit a 30 % de la moyenne, les autres se partagent le reste a egalite.
   const PROD_MULT_24H = 48;
   const PROD_MULT_3H = 6;
-  const PROD_SHARE_RECRUE = 0.35;
+  const PROD_SHARE_RECRUE = 0.3;
   // Colonies : la colonie reverse automatiquement une part de sa production a son parent.
   // A modifier ici si une colonie change (pseudos en minuscules).
   const PROD_COLONIES = [
-    { colony: "legrotteuh", parent: "spartiate61", pct: 0.2 },
-    { colony: "peps", parent: "grenouilleqc101", pct: 0.2 }
+    { colony: "legrotteuh", parent: "spartiate61", pct: 0.2 }
   ];
   const PROD_OPEN_KEY = "fmz_prod_box_open_v1";
   const PROD_BOX_ID = "fmz-prod-box";
@@ -8232,6 +7793,169 @@
     };
   }
 
+  // ===== Ordres de convois : attribution selon le temps de trajet =====
+  // Le panneau calcule pour chaque joueur « Partage (3 h) » : positif = doit donner, négatif = doit recevoir.
+  // On transforme ces soldes en ordres « donneur -> receveur : montant » en traitant d'abord
+  // les paires dont le temps de trajet est le plus court (les plus proches se servent entre eux en premier).
+  let prodOrdersMsg = "";
+
+  function estimateConvoyTravel(fromName, toName) {
+    const va = getPlayerAttackSpeed(fromName);
+    const est = estimateAttackTravelSeconds(fromName, toName, va != null ? va : 0);
+    return est ? { seconds: est.seconds, distance: est.distance } : null;
+  }
+
+  function computeConvoyOrders(d) {
+    const givers = [];
+    const receivers = [];
+    (d.rows || []).forEach((r) => {
+      const f = Math.round(r.flow);
+      if (f > 0) givers.push({ key: r.key, name: r.name, left: f });
+      else if (f < 0) receivers.push({ key: r.key, name: r.name, need: -f });
+    });
+
+    const pairs = [];
+    givers.forEach((g) => {
+      receivers.forEach((rc) => {
+        const tr = estimateConvoyTravel(g.name, rc.name);
+        pairs.push({ g, rc, sec: tr ? tr.seconds : Infinity, dist: tr ? tr.distance : null });
+      });
+    });
+    // Trajet le plus court d'abord ; à égalité (ou trajet inconnu) : ordre alphabétique, donc résultat stable
+    pairs.sort((a, b) => {
+      if (a.sec !== b.sec) return a.sec < b.sec ? -1 : 1;
+      if (a.g.key !== b.g.key) return a.g.key < b.g.key ? -1 : 1;
+      return a.rc.key < b.rc.key ? -1 : a.rc.key > b.rc.key ? 1 : 0;
+    });
+
+    const orders = [];
+    pairs.forEach((p) => {
+      const amt = Math.min(p.g.left, p.rc.need);
+      if (amt <= 0) return;
+      p.g.left -= amt;
+      p.rc.need -= amt;
+      orders.push({
+        from: p.g.name,
+        to: p.rc.name,
+        amount: amt,
+        travelSec: Number.isFinite(p.sec) ? p.sec : null,
+        distance: p.dist
+      });
+    });
+    orders.sort((a, b) => {
+      const n = normalizePseudo(a.from).localeCompare(normalizePseudo(b.from));
+      if (n) return n;
+      return (a.travelSec == null ? Infinity : a.travelSec) - (b.travelSec == null ? Infinity : b.travelSec);
+    });
+    return orders;
+  }
+
+  function prodTravelTxt(sec) {
+    return Number(sec) > 0 ? formatDuration(Number(sec)) : "?";
+  }
+
+  function buildProdOrdersHtml(d) {
+    const me = getDevUser();
+    const now = d.now;
+    const admin = isConvoyAdmin();
+    const live = sortOrdersByTravel(convoyOrders.filter((o) => o && getOrderState(o, now).state !== "hidden"));
+    const pending = convoyOrders.filter((o) => o && o.status !== "done").length;
+    const canPublish = pending === 0 || admin;
+    const proposed = canPublish ? computeConvoyOrders(d) : [];
+
+    let html = `<div class="fmz-prod-orders"><div class="fmz-prod-h">🚚 Ordres de convois</div>`;
+    if (prodOrdersMsg) html += `<div class="fmz-prod-warn">${esc(prodOrdersMsg)}</div>`;
+
+    if (live.length) {
+      html += `<div class="fmz-prod-sub2">Ordres en cours — seul le donneur peut livrer</div>
+        <div class="fmz-prod-wrap"><table class="fmz-prod-t fmz-prod-ot"><thead><tr>
+        <th>Donneur</th><th>Receveur</th><th>Montant</th><th>Trajet</th><th>État</th><th></th>
+        </tr></thead><tbody>`;
+      live.forEach((o) => {
+        const st = getOrderState(o, now).state;
+        const del = orderDelivered(o);
+        const rem = orderRemaining(o);
+        const mineG = isOrderGiver(o, me);
+        const mineR = isOrderReceiver(o, me);
+        const stateTxt = st === "todo"
+          ? (del.total > 0 ? `Reste ${formatNumber(rem)}` : "À livrer")
+          : st === "processing" ? "⏳ En route" : "✅ Soldé";
+        let actions = "";
+        if (mineG && st === "todo") actions += `<button type="button" class="fmz-prod-mini" data-prod-act="open-cv">🚚 Livrer</button>`;
+        if (admin && st === "todo") actions += ` <button type="button" class="fmz-prod-mini" data-prod-act="cancel" data-prod-id="${esc(o.id)}">🗑️</button>`;
+        html += `<tr class="${mineG ? "fmz-prod-mine-give" : mineR ? "fmz-prod-mine-recv" : ""}">
+          <td><span class="fmz-prod-name">${esc(playerDisplayName(o.from))}</span>${mineG ? '<span class="fmz-prod-role">à vous de livrer</span>' : ""}</td>
+          <td><span class="fmz-prod-name">${esc(playerDisplayName(o.to))}</span>${mineR ? '<span class="fmz-prod-role">vous recevez</span>' : ""}</td>
+          <td>${formatNumber(o.amount)}</td>
+          <td>${esc(prodTravelTxt(o.travelSec))}</td>
+          <td>${esc(stateTxt)}</td>
+          <td>${actions}</td>
+        </tr>`;
+      });
+      html += `</tbody></table></div>`;
+    }
+
+    if (!canPublish) {
+      html += `<div class="fmz-prod-note">Des ordres sont encore à livrer (${pending}). Ils doivent être soldés avant d'en publier de nouveaux.</div>`;
+    } else if (!proposed.length) {
+      html += `<div class="fmz-prod-note">Aucun ordre à générer : personne n'a de solde de partage.</div>`;
+    } else {
+      html += `<div class="fmz-prod-sub2">Ordres proposés — chaque donneur est attribué au receveur au trajet le plus court</div>
+        <div class="fmz-prod-wrap"><table class="fmz-prod-t fmz-prod-ot"><thead><tr>
+        <th>Donneur</th><th>Receveur</th><th>Montant</th><th>Trajet</th>
+        </tr></thead><tbody>`;
+      proposed.forEach((o) => {
+        const mineG = isOrderGiver(o, me);
+        html += `<tr class="${mineG ? "fmz-prod-mine-give" : isOrderReceiver(o, me) ? "fmz-prod-mine-recv" : ""}">
+          <td><span class="fmz-prod-name">${esc(o.from)}</span></td>
+          <td><span class="fmz-prod-name">${esc(o.to)}</span></td>
+          <td>${formatNumber(o.amount)}</td>
+          <td>${esc(prodTravelTxt(o.travelSec))}</td>
+        </tr>`;
+      });
+      html += `</tbody></table></div>
+        <div class="fmz-prod-actions">
+          <button type="button" class="fmz-prod-btn2" id="fmz-prod-gen" data-prod-act="generate">${pending ? "🔄 Remplacer les ordres en cours" : "🚚 Publier les ordres"}</button>
+          ${admin && pending ? `<button type="button" class="fmz-prod-btn2 ghost" data-prod-act="clear">🗑️ Annuler les ordres en cours</button>` : ""}
+        </div>`;
+    }
+    if (!proposed.length && admin && pending) {
+      html += `<div class="fmz-prod-actions"><button type="button" class="fmz-prod-btn2 ghost" data-prod-act="clear">🗑️ Annuler les ordres en cours</button></div>`;
+    }
+    html += `<div class="fmz-prod-note">Trajet estimé d'après les coordonnées et la vitesse d'attaque du donneur (⏱️ « ? » si une coordonnée est inconnue : l'ordre est alors attribué en dernier).</div></div>`;
+    return html;
+  }
+
+  async function handleProdOrderAction(el) {
+    const act = el.getAttribute("data-prod-act");
+    if (act === "open-cv") {
+      setConvoyBubbleOpen(true);
+      setPlayersBubbleOpen(false);
+      setStatsBubbleOpen(false);
+      setGlobalBubbleOpen(false);
+      setAllianceBubbleOpen(false);
+      renderGlobalBubble(true);
+      return;
+    }
+    if (act === "generate") {
+      if (!window.confirm("Publier ces ordres de convois pour toute l'alliance ?")) return;
+      prodOrdersMsg = "⏳ Publication en cours…";
+      prodLastSig = ""; setupProductionShareBox();
+      const res = await publishConvoyOrders();
+      prodOrdersMsg = res.ok ? "" : res.message;
+      if (res.ok) showImportedToast(res.message.replace(/^✓\s*/, ""));
+      refreshOrdersUi();
+      return;
+    }
+    if (act === "cancel" || act === "clear") {
+      const id = el.getAttribute("data-prod-id") || "";
+      if (!window.confirm(act === "clear" ? "Annuler tous les ordres de convois en cours ?" : "Annuler cet ordre ?")) return;
+      const res = await adminOrderAction(act, id);
+      prodOrdersMsg = res.ok ? "" : res.message;
+      refreshOrdersUi();
+    }
+  }
+
   function ensureProdStyles() {
     if (document.getElementById("fmz-prod-style")) return;
     const st = document.createElement("style");
@@ -8264,6 +7988,16 @@
       #fmz-prod-box .fmz-prod-recv { color: #38bdf8; font-weight: 700; }
       #fmz-prod-box .fmz-prod-note { margin-top: 8px; font-size: 11.5px; color: #94a3b8; }
       #fmz-prod-box .fmz-prod-warn { margin-top: 8px; padding: 6px 8px; border-radius: 8px; background: #2a2310; border: 1px solid #854d0e; color: #fde68a; font-size: 12px; }
+      #fmz-prod-box .fmz-prod-orders { margin-top: 12px; padding-top: 10px; border-top: 1px solid #1e3a5f; }
+      #fmz-prod-box .fmz-prod-h { font-size: 14px; font-weight: 700; color: #f8fafc; margin-bottom: 6px; }
+      #fmz-prod-box .fmz-prod-sub2 { margin: 8px 0 4px; font-size: 12px; font-weight: 700; color: #93c5fd; }
+      #fmz-prod-box table.fmz-prod-ot { min-width: 520px; }
+      #fmz-prod-box tr.fmz-prod-mine-give { background: #33280f; }
+      #fmz-prod-box tr.fmz-prod-mine-recv { background: #0f2a38; }
+      #fmz-prod-box .fmz-prod-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+      #fmz-prod-box .fmz-prod-btn2 { padding: 8px 12px; border-radius: 8px; border: 1px solid #0e7490; background: #0e7490; color: #f0f9ff; font-size: 13px; font-weight: 700; cursor: pointer; }
+      #fmz-prod-box .fmz-prod-btn2.ghost { background: transparent; color: #fca5a5; border-color: #7f1d1d; }
+      #fmz-prod-box .fmz-prod-mini { padding: 3px 8px; border-radius: 6px; border: 1px solid #854d0e; background: #422006; color: #fde68a; font-size: 12px; font-weight: 700; cursor: pointer; }
     `;
     (document.head || document.documentElement).appendChild(st);
   }
@@ -8362,6 +8096,8 @@
       Colonies : une colonie reverse ${d.colonyLinks.length ? "" : "(aucune détectée) "}une part de sa production à son parent${d.colonyLinks.length ? " (" + d.colonyLinks.map((c) => esc(c.colony) + " → " + esc(c.parent) + " " + prodFmtPct(c.pct * 100, false)).join(", ") + ")" : ""} ; le total de l'alliance ne change pas, seule la production nette de chacun change.<br>
       Partage = production nette 3 h − part due : positif, le joueur donne ; négatif, il reçoit.${d.oldestAt ? `<br>Lecture la plus ancienne : ${esc(prodFmtAge(d.now - d.oldestAt))}. ✅ = TDC lu en direct sur cette page.` : ""}</div>`;
 
+    html += buildProdOrdersHtml(d);
+
     if (d.unknown.length) {
       html += `<div class="fmz-prod-warn">TDC encore inconnu (exclus du calcul) : ${d.unknown.map(esc).join(", ")}. Ouvre la page Membres pour les ajouter.</div>`;
     }
@@ -8381,6 +8117,13 @@
       anchor.parentNode.insertBefore(wrap, anchor);
       prodLastSig = "";
       wrap.addEventListener("click", (ev) => {
+        const actEl = ev.target && ev.target.closest ? ev.target.closest("[data-prod-act]") : null;
+        if (actEl) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          handleProdOrderAction(actEl);
+          return;
+        }
         const b = ev.target && ev.target.closest ? ev.target.closest("#fmz-prod-btn") : null;
         if (!b) return;
         ev.preventDefault();
@@ -8396,7 +8139,7 @@
     try { open = localStorage.getItem(PROD_OPEN_KEY) === "1"; } catch (e) {}
     const d = open ? collectProductionData() : null;
     const sig = open
-      ? JSON.stringify([1, Math.floor(Date.now() / 60000), d.rows.map((r) => [r.key, r.tdc, r.role]), d.unknown])
+      ? JSON.stringify([2, prodOrdersMsg, convoyOrdersSig(d.now), Math.floor(Date.now() / 60000), d.rows.map((r) => [r.key, r.tdc, r.role]), d.unknown])
       : "closed";
     if (sig === prodLastSig && wrap.firstChild) return;
     prodLastSig = sig;
@@ -8428,9 +8171,7 @@
     if (IS_LABORATOIRE) scrapeLaboratoirePage();
     if (IS_REINE) scrapeReinePage();
     if (IS_FORUM) {
-      scanForumConvoyRequests();
       scanForumMovements();
-      consumePendingForumReply();
     }
     scrapeAllianceMembersTdc();
     applyMemberRanks();
@@ -8475,8 +8216,7 @@
         });
       }
       setTimeout(() => {
-        try { flushPendingRequestDeletes(); } catch (e) {}
-        try { flushPendingRequestOps(); } catch (e) {}
+        try { flushPendingOrderOps(); } catch (e) {}
       }, 3000);
       setTimeout(maybeAutoOpenAuth, 1200);
       setTimeout(() => refreshMembersInBackground(false), 4000);
