@@ -5276,6 +5276,7 @@
       let seenChanged = false;
       const messages = extractForumMessages();
       const escRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const occCount = {}; // n-ième demande identique (même joueur, mêmes quantités) dans ce sujet
 
       // Statut d'une demande d'après les rapports « ✅ Convoi envoyé par X à JOUEUR : … » postés ensuite dans le sujet.
       // Un rapport sans « reste à livrer » = demande soldée. Indépendant du stockage local : plus de ré-import.
@@ -5311,14 +5312,20 @@
         if (wood <= 0 && apples <= 0) continue;
         if (!isCleanPlayerName(m.author)) continue;
 
-        const key = `${jt}|${normalizePseudo(m.author)}|${m.date}|${wood}|${apples}`;
+        // Clé stable : sans la date affichée (elle peut changer quand un rapport « Convoi envoyé » est ajouté
+        // en éditant le message), sinon une livraison partielle donnait une nouvelle clé = ré-import.
+        const origWood = wood, origApples = apples;
+        const baseKey = `${jt}|${normalizePseudo(m.author)}|${origWood}|${origApples}`;
+        occCount[baseKey] = (occCount[baseKey] || 0) + 1;
+        const key = `${baseKey}|#${occCount[baseKey]}`;
+        const legacyKey = `${jt}|${normalizePseudo(m.author)}|${m.date}|${origWood}|${origApples}`; // ancien format
         const st = forumRequestState(mi, m, wood, apples);
 
         if (st.done) {
           // Déjà traitée sur le forum : on ne l'importe pas, et on clôt celles déjà importées par erreur
           if (!seen.includes(key)) { seen.push(key); seenChanged = true; writeForumSeen(seen); }
           convoyRequests
-            .filter((r) => r && r.forumKey === key && r.status !== "done")
+            .filter((r) => r && (r.forumKey === key || r.forumKey === legacyKey) && r.status !== "done")
             .forEach((r) => {
               r.status = "done";
               r.doneAt = Date.now();
@@ -5331,7 +5338,7 @@
         wood = st.wood;
         apples = st.apples;
 
-        if (seen.includes(key)) continue;
+        if (seen.includes(key) || seen.includes(legacyKey)) continue;
         seen.push(key);
         seenChanged = true;
         writeForumSeen(seen); // enregistré tout de suite : jamais ré-importé même si la suite échoue
@@ -5346,9 +5353,12 @@
         }
 
         // Déjà une demande ouverte identique (le joueur utilise le script) : on ne double pas
+        // (on compare aussi aux quantités d'origine : une demande déjà importée garde son montant initial,
+        // alors que `wood`/`apples` ci-dessus ont pu être réduits par une livraison partielle)
         const dup = convoyRequests.some(
           (r) => r && r.status !== "done" && samePseudo(r.player, player) &&
-            Number(r.wood || 0) === wood && Number(r.apples || 0) === apples
+            ((Number(r.wood || 0) === wood && Number(r.apples || 0) === apples) ||
+              (r.source === "forum" && Number(r.wood || 0) === origWood && Number(r.apples || 0) === origApples))
         );
         if (dup) continue;
 
