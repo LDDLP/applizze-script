@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.54-worker
+// @version      0.6.55-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.54-worker";
+  const SCRIPT_VERSION = "0.6.55-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -7862,6 +7862,288 @@
     bindAttackLaunchCapture();
   }
 
+  // ===== Production de ressources et partage (page Ressources) =====
+  // Production sur 24 h = TDC x 48 ; sur 3 h = TDC x 6. Moyenne = total / nombre de joueurs.
+  // Part due : une recrue a droit a 35 % de la moyenne, les autres se partagent le reste a egalite.
+  const PROD_MULT_24H = 48;
+  const PROD_MULT_3H = 6;
+  const PROD_SHARE_RECRUE = 0.35;
+  const PROD_OPEN_KEY = "fmz_prod_box_open_v1";
+  const PROD_BOX_ID = "fmz-prod-box";
+  let prodLastSig = "";
+
+  function prodRoleLabel(t) {
+    return ({ G: "Grenier", C: "Chasseur", P: "Passeur", R: "Recrue" })[t] || "Rôle ?";
+  }
+
+  function prodFmtPct(x, signed) {
+    const v = Number(x) || 0;
+    const txt = Math.abs(v).toFixed(1).replace(".", ",") + " %";
+    if (!signed) return txt;
+    return (v > 0 ? "+" : v < 0 ? "−" : "") + txt;
+  }
+
+  function prodFmtSigned(n) {
+    const v = Math.round(Number(n) || 0);
+    return (v > 0 ? "+" : v < 0 ? "−" : "") + formatNumber(Math.abs(v));
+  }
+
+  function prodFmtAge(ms) {
+    const min = Math.max(0, Math.round(ms / 60000));
+    if (min < 1) return "à l'instant";
+    if (min < 60) return "il y a " + min + " min";
+    const h = Math.floor(min / 60);
+    if (h < 24) return "il y a " + h + " h " + (min % 60 ? (min % 60) + " min" : "");
+    return "il y a " + Math.floor(h / 24) + " j";
+  }
+
+  // TDC affiche sur la page Ressources (valeur exacte et a jour du joueur connecte)
+  function readLiveOwnTdc() {
+    try {
+      const m = (document.body.textContent || "").match(/Terrain de [Cc]hasse\s*:\s*([\d\s\u00a0\u202f]+)cm/);
+      if (!m) return 0;
+      const n = parseInt(m[1].replace(/[^\d]/g, ""), 10);
+      return n > 0 ? n : 0;
+    } catch (e) {
+      return 0;
+    }
+  }
+
+  function collectProductionData() {
+    const auth = readMembersAuth();
+    const map = readAllianceTdcMap();
+    const ranks = readRankMap();
+    const me = normalizePseudo(getDevUser());
+    const live = readLiveOwnTdc();
+    const now = Date.now();
+
+    const entries = [];
+    if (auth) {
+      auth.names.forEach((n) => entries.push({ key: normalizePseudo(n), name: playerDisplayName(n) }));
+    } else {
+      Object.keys(map).forEach((k) => {
+        if (!k || k.startsWith("_")) return;
+        entries.push({ key: k, name: playerDisplayName((map[k] && map[k].pseudo) || k) });
+      });
+    }
+
+    const rows = [];
+    const unknown = [];
+    const seen = new Set();
+    entries.forEach((e) => {
+      if (!e.key || seen.has(e.key)) return;
+      seen.add(e.key);
+      const entry = map[e.key];
+      let tdc = entry && Number(entry.tdc) > 0 ? Math.floor(Number(entry.tdc)) : 0;
+      let at = entry && Number(entry.updatedAt) > 0 ? Number(entry.updatedAt) : 0;
+      let isLive = false;
+      if (e.key === me && live > 0) {
+        tdc = live;
+        at = now;
+        isLive = true;
+      }
+      if (tdc > 0) {
+        const rk = ranks[e.key];
+        rows.push({ key: e.key, name: e.name, tdc, at, isLive, role: (rk && rk.t) || "" });
+      } else {
+        unknown.push(e.name);
+      }
+    });
+
+    const N = rows.length;
+    const R = rows.filter((r) => r.role === "R").length;
+    const O = N - R;
+    const total24 = rows.reduce((t, r) => t + r.tdc * PROD_MULT_24H, 0);
+    const total3 = rows.reduce((t, r) => t + r.tdc * PROD_MULT_3H, 0);
+    const totalTdc = rows.reduce((t, r) => t + r.tdc, 0);
+    const avg24 = N ? total24 / N : 0;
+    const avg3 = N ? total3 / N : 0;
+    // Part d'une recrue = 35 % de la moyenne ; les autres se partagent le reste a egalite
+    const recrueShare = O > 0 ? PROD_SHARE_RECRUE : 1;
+    const otherShare = O > 0 ? (N - recrueShare * R) / O : 1;
+
+    rows.forEach((r) => {
+      r.p24 = r.tdc * PROD_MULT_24H;
+      r.p3 = r.tdc * PROD_MULT_3H;
+      r.dev = r.p3 - avg3;
+      r.devPct = avg3 ? (r.dev / avg3) * 100 : 0;
+      r.shareCoef = r.role === "R" ? recrueShare : otherShare;
+      r.due = avg3 * r.shareCoef;
+      r.flow = r.p3 - r.due; // > 0 : doit donner, < 0 : doit recevoir
+      r.state = r.p3 > avg3 ? "up" : r.p3 < avg3 ? "down" : "eq";
+    });
+    rows.sort((a, b) => b.tdc - a.tdc);
+
+    const ats = rows.filter((r) => !r.isLive && r.at > 0).map((r) => r.at);
+    return {
+      rows, unknown, N, R, O, total24, total3, totalTdc, avg24, avg3, otherShare, recrueShare,
+      oldestAt: ats.length ? Math.min.apply(null, ats) : 0,
+      now
+    };
+  }
+
+  function ensureProdStyles() {
+    if (document.getElementById("fmz-prod-style")) return;
+    const st = document.createElement("style");
+    st.id = "fmz-prod-style";
+    st.textContent = `
+      #fmz-prod-box { margin: 8px 0 12px; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+      #fmz-prod-box .fmz-prod-btn { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; box-sizing: border-box; padding: 11px 14px; border-radius: 10px; border: 1px solid #0e7490; background: linear-gradient(180deg, #0f3a4a, #0b2a38); color: #e0f2fe; font-size: 14px; font-weight: 700; text-align: left; cursor: pointer; }
+      #fmz-prod-box .fmz-prod-panel { margin-top: 6px; padding: 10px; border-radius: 10px; border: 1px solid #1e293b; background: #0b1220; color: #e5e7eb; font-size: 13px; line-height: 1.4; }
+      #fmz-prod-box .fmz-prod-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+      #fmz-prod-box .fmz-prod-chip { padding: 4px 8px; border-radius: 8px; background: #111c33; border: 1px solid #1e3a5f; color: #cbd5e1; font-size: 12px; }
+      #fmz-prod-box .fmz-prod-chip b { color: #f8fafc; }
+      #fmz-prod-box .fmz-prod-legend { display: flex; flex-wrap: wrap; gap: 12px; margin: 0 0 8px; font-size: 12px; color: #cbd5e1; }
+      #fmz-prod-box .fmz-prod-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; border-radius: 8px; border: 1px solid #1e293b; }
+      #fmz-prod-box table.fmz-prod-t { border-collapse: collapse; width: 100%; min-width: 760px; margin: 0; background: #0b1220; }
+      #fmz-prod-box table.fmz-prod-t th { position: sticky; top: 0; padding: 7px 8px; background: #0f172a; color: #93c5fd; font-size: 11px; font-weight: 700; text-align: right; white-space: nowrap; border: 0; border-bottom: 1px solid #1e3a5f; }
+      #fmz-prod-box table.fmz-prod-t td { padding: 7px 8px; text-align: right; white-space: nowrap; border: 0; border-bottom: 1px solid #16233b; color: #e5e7eb; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+      #fmz-prod-box table.fmz-prod-t th:first-child, #fmz-prod-box table.fmz-prod-t td:first-child { position: sticky; left: 0; text-align: left; background: inherit; z-index: 1; }
+      #fmz-prod-box table.fmz-prod-t th:first-child { background: #0f172a; z-index: 2; }
+      #fmz-prod-box tr.fmz-prod-up { background: #10301f; }
+      #fmz-prod-box tr.fmz-prod-down { background: #33141a; }
+      #fmz-prod-box tr.fmz-prod-eq { background: #172033; }
+      #fmz-prod-box tr.fmz-prod-up .fmz-prod-v { color: #86efac; font-weight: 700; }
+      #fmz-prod-box tr.fmz-prod-down .fmz-prod-v { color: #fca5a5; font-weight: 700; }
+      #fmz-prod-box tr.fmz-prod-sum { background: #0f172a; }
+      #fmz-prod-box tr.fmz-prod-sum td { font-weight: 700; color: #f8fafc; border-top: 1px solid #1e3a5f; }
+      #fmz-prod-box .fmz-prod-name { font-weight: 700; color: #f8fafc; }
+      #fmz-prod-box .fmz-prod-role { display: block; font-size: 10.5px; color: #94a3b8; font-weight: 400; }
+      #fmz-prod-box .fmz-prod-sub { display: block; font-size: 11px; opacity: .85; }
+      #fmz-prod-box .fmz-prod-give { color: #fbbf24; font-weight: 700; }
+      #fmz-prod-box .fmz-prod-recv { color: #38bdf8; font-weight: 700; }
+      #fmz-prod-box .fmz-prod-note { margin-top: 8px; font-size: 11.5px; color: #94a3b8; }
+      #fmz-prod-box .fmz-prod-warn { margin-top: 8px; padding: 6px 8px; border-radius: 8px; background: #2a2310; border: 1px solid #854d0e; color: #fde68a; font-size: 12px; }
+    `;
+    (document.head || document.documentElement).appendChild(st);
+  }
+
+  // Ou placer le bouton : juste au-dessus du premier cadre de la page Ressources (celui des recoltes)
+  function findProdAnchor() {
+    const body = document.body;
+    const skip = (el) => !el || !el.closest || el.closest("#fmz-gb-root, #fmz-gb-left-dock, #" + PROD_BOX_ID);
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+    let aEl = null;
+    let bEl = null;
+    let n;
+    while ((n = walker.nextNode())) {
+      const v = n.nodeValue || "";
+      if (!aEl && /Ouvri[eè]res\s+r[ée]coltant/i.test(v)) {
+        if (!skip(n.parentElement)) aEl = n.parentElement;
+      } else if (aEl && !bEl && /Terrain de [Cc]hasse/.test(v)) {
+        if (!skip(n.parentElement)) bEl = n.parentElement;
+      }
+      if (aEl && bEl) break;
+    }
+    if (!aEl) return null;
+    let box = aEl;
+    if (bEl) {
+      while (box.parentElement && box.parentElement !== body && !box.parentElement.contains(bEl)) box = box.parentElement;
+    } else {
+      while (box.parentElement && box.parentElement !== body && box.parentElement.children.length === 1) box = box.parentElement;
+    }
+    // On ne peut pas poser un <div> entre des lignes de tableau : on remonte au tableau
+    if (/^(TR|TD|TH|TBODY|THEAD|TFOOT)$/.test(box.tagName)) {
+      const tbl = box.closest("table");
+      if (tbl) box = tbl;
+    }
+    return box;
+  }
+
+  function buildProductionHtml(d, open) {
+    const arrow = open ? "▴" : "▾";
+    let html = `<button type="button" class="fmz-prod-btn" id="fmz-prod-btn"><span>📊 Production de ressource et partage</span><span>${arrow}</span></button>`;
+    if (!open) return html;
+
+    if (!d.N) {
+      html += `<div class="fmz-prod-panel"><div class="fmz-prod-warn">Aucun TDC connu pour le moment. Ouvre la page Membres de l'alliance pour que le script lise les terrains.</div></div>`;
+      return html;
+    }
+
+    const pctOther = (d.otherShare * 100).toFixed(1).replace(".", ",");
+    const pctRec = (d.recrueShare * 100).toFixed(0);
+    html += `<div class="fmz-prod-panel">`;
+    html += `<div class="fmz-prod-chips">
+      <span class="fmz-prod-chip">Joueurs : <b>${d.N}</b></span>
+      <span class="fmz-prod-chip">TDC total : <b>${formatNumber(d.totalTdc)}</b></span>
+      <span class="fmz-prod-chip">Moyenne ×48 (24 h) : <b>${formatNumber(Math.round(d.avg24))}</b></span>
+      <span class="fmz-prod-chip">Moyenne ×6 (3 h) : <b>${formatNumber(Math.round(d.avg3))}</b></span>
+    </div>`;
+    html += `<div class="fmz-prod-legend"><span>🟩 Au-dessus de la moyenne</span><span>🟥 En dessous de la moyenne</span></div>`;
+
+    html += `<div class="fmz-prod-wrap"><table class="fmz-prod-t"><thead><tr>
+      <th>Joueur</th><th>TDC (cm²)</th><th>Production ×48<br>(24 h)</th><th>Production ×6<br>(3 h)</th><th>Écart à la moyenne<br>(3 h)</th><th>Part due<br>(3 h)</th><th>Partage<br>(3 h)</th>
+    </tr></thead><tbody>`;
+
+    d.rows.forEach((r, i) => {
+      const cls = r.state === "up" ? "fmz-prod-up" : r.state === "down" ? "fmz-prod-down" : "fmz-prod-eq";
+      const flowR = Math.round(r.flow);
+      const flowTxt = flowR > 0
+        ? `<span class="fmz-prod-give">↗ Donne ${formatNumber(flowR)}</span>`
+        : flowR < 0
+          ? `<span class="fmz-prod-recv">↙ Reçoit ${formatNumber(-flowR)}</span>`
+          : `<span>= Équilibré</span>`;
+      const liveTag = r.isLive ? " ✅" : "";
+      html += `<tr class="${cls}">
+        <td><span class="fmz-prod-name">${i + 1}. ${esc(r.name)}${liveTag}</span><span class="fmz-prod-role">${esc(prodRoleLabel(r.role))} · ${prodFmtPct(r.shareCoef * 100, false)} de la moyenne</span></td>
+        <td>${formatNumber(r.tdc)}</td>
+        <td class="fmz-prod-v">${formatNumber(r.p24)}</td>
+        <td class="fmz-prod-v">${formatNumber(r.p3)}</td>
+        <td class="fmz-prod-v">${prodFmtSigned(r.dev)}<span class="fmz-prod-sub">${prodFmtPct(r.devPct, true)}</span></td>
+        <td>${formatNumber(Math.round(r.due))}</td>
+        <td>${flowTxt}</td>
+      </tr>`;
+    });
+
+    html += `<tr class="fmz-prod-sum"><td>Total (${d.N} joueurs)</td><td>${formatNumber(d.totalTdc)}</td><td>${formatNumber(d.total24)}</td><td>${formatNumber(d.total3)}</td><td>—</td><td>${formatNumber(Math.round(d.total3))}</td><td>Σ = 0</td></tr>`;
+    html += `<tr class="fmz-prod-sum"><td>Moyenne</td><td>${formatNumber(Math.round(d.totalTdc / d.N))}</td><td>${formatNumber(Math.round(d.avg24))}</td><td>${formatNumber(Math.round(d.avg3))}</td><td>—</td><td>—</td><td>—</td></tr>`;
+    html += `</tbody></table></div>`;
+
+    html += `<div class="fmz-prod-note">Production 24 h = TDC × 48 · Production 3 h = TDC × 6 · Moyenne = total ÷ nombre de joueurs.<br>
+      Part due : une recrue a droit à ${pctRec} % de la moyenne ; les ${d.O} autres se partagent le reste à égalité (${pctOther} % de la moyenne chacun).<br>
+      Partage = production 3 h − part due : positif, le joueur donne ; négatif, il reçoit.${d.oldestAt ? `<br>Lecture la plus ancienne : ${esc(prodFmtAge(d.now - d.oldestAt))}. ✅ = TDC lu en direct sur cette page.` : ""}</div>`;
+
+    if (d.unknown.length) {
+      html += `<div class="fmz-prod-warn">TDC encore inconnu (exclus du calcul) : ${d.unknown.map(esc).join(", ")}. Ouvre la page Membres pour les ajouter.</div>`;
+    }
+    html += `</div>`;
+    return html;
+  }
+
+  function setupProductionShareBox() {
+    if (!IS_RESSOURCES || !document.body) return;
+    let wrap = document.getElementById(PROD_BOX_ID);
+    if (!wrap) {
+      const anchor = findProdAnchor();
+      if (!anchor || !anchor.parentNode) return;
+      ensureProdStyles();
+      wrap = document.createElement("div");
+      wrap.id = PROD_BOX_ID;
+      anchor.parentNode.insertBefore(wrap, anchor);
+      prodLastSig = "";
+      wrap.addEventListener("click", (ev) => {
+        const b = ev.target && ev.target.closest ? ev.target.closest("#fmz-prod-btn") : null;
+        if (!b) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        let cur = false;
+        try { cur = localStorage.getItem(PROD_OPEN_KEY) === "1"; } catch (e) {}
+        try { localStorage.setItem(PROD_OPEN_KEY, cur ? "0" : "1"); } catch (e) {}
+        prodLastSig = "";
+        setupProductionShareBox();
+      });
+    }
+    let open = false;
+    try { open = localStorage.getItem(PROD_OPEN_KEY) === "1"; } catch (e) {}
+    const d = open ? collectProductionData() : null;
+    const sig = open
+      ? JSON.stringify([1, Math.floor(Date.now() / 60000), d.rows.map((r) => [r.key, r.tdc, r.role]), d.unknown])
+      : "closed";
+    if (sig === prodLastSig && wrap.firstChild) return;
+    prodLastSig = sig;
+    wrap.innerHTML = buildProductionHtml(d, open);
+  }
+
   function runPageTick() {
     if (!document.body) return;
     removeLegacyRessourcesPanel();
@@ -7872,6 +8154,7 @@
     bindGlobalBubbleEvents();
 
     if (IS_HUNT_PAGE) reconcileHunts();
+    if (IS_RESSOURCES) setupProductionShareBox();
     if (IS_ACQUERIR_TERRAIN) {
       updateAcquerirTerrainPreview();
       setupAcquerirTerrainGuard();
