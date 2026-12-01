@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.6.56-worker
+// @version      0.6.58-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, convois, fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.6.56-worker";
+  const SCRIPT_VERSION = "0.6.58-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -64,6 +64,8 @@
     membersAuth: "fmz_members_auth_v1",
     launchedAttacks: "fmz_launched_attacks_v1",
     deletedRequests: "fmz_deleted_requests_v1",
+    pendingRequestDeletes: "fmz_pending_request_deletes_v1",
+    pendingRequestOps: "fmz_pending_request_ops_v1",
     devUser: "fmz_local_dev_user_v1",
     allianceTdc: "fmz_alliance_tdc_v1",
     allianceStats: "fmz_alliance_stats_v1",
@@ -3238,15 +3240,24 @@
         ...r,
         deliveries: Array.isArray(r.deliveries) ? r.deliveries : []
       }));
+      applyPendingRequestOps(remoteReqs);
       const remoteIds = new Set(remoteReqs.map((r) => String(r.id)));
       const pendingReqs = convoyRequests.filter(
         (r) => r && r._pending && !remoteIds.has(String(r.id)) && r.status !== "done" &&
           Date.now() - Number(r.createdAt || 0) < 10 * 60 * 1000
       );
-      pendingReqs.forEach((r) => syncWithWorker({ kind: "requests", action: "create", request: r }, false));
+      pendingReqs.forEach((r) =>
+        syncWithWorker({ kind: "requests", action: "create", request: r }, false)
+          .then((res) => onRequestCreateResult(r.id, res))
+          .catch(() => {})
+      );
       convoyRequests = remoteReqs.concat(pendingReqs);
       writeJsonArray(STORAGE_KEYS.convoyRequests, convoyRequests);
     }
+
+    // Suppressions de demandes pas encore confirmées par le Worker : nouvel essai à chaque synchro
+    try { flushPendingRequestDeletes(); } catch (e) {}
+    try { flushPendingRequestOps(); } catch (e) {}
 
     return true;
   }
@@ -5124,16 +5135,13 @@
             })
           };
         }
-        syncWithWorker(
-          {
-            kind: "requests",
-            action: "deliver",
-            id: matchingReq.id,
-            status: matchingReq.status,
-            delivery
-          },
-          false
-        );
+        queueRequestOp({
+          kind: "requests",
+          action: "deliver",
+          id: matchingReq.id,
+          status: matchingReq.status,
+          delivery
+        });
       }
 
       const alreadyLogged = convoyLog.some(
@@ -5315,7 +5323,7 @@
               r.status = "done";
               r.doneAt = Date.now();
               saveConvoyRequestsLocal();
-              syncWithWorker({ kind: "requests", action: "archive", id: r.id, doneAt: r.doneAt }, false);
+              queueRequestOp({ kind: "requests", action: "archive", id: r.id, doneAt: r.doneAt });
             });
           continue;
         }
@@ -5363,14 +5371,7 @@
         convoyRequests.push(newReq);
         saveConvoyRequestsLocal();
         syncWithWorker({ kind: "requests", action: "create", request: newReq }, false)
-          .then((res) => {
-            if (res && res.ok && res.data && res.data.duplicate) {
-              // Déjà archivée côté serveur : on ne la garde pas
-              convoyRequests = convoyRequests.filter((r) => !(r && String(r.id) === newReq.id));
-              saveConvoyRequestsLocal();
-              try { renderGlobalBubble(true); } catch (e) {}
-            }
-          })
+          .then((res) => onRequestCreateResult(newReq.id, res))
           .catch(() => {});
         showImportedToast(`Demande forum de ${player} ajoutée`);
        } catch (e) {
@@ -5782,7 +5783,187 @@
       ids.push(id);
       localStorage.setItem(STORAGE_KEYS.deletedRequests, JSON.stringify(ids.slice(-100)));
     } catch (e) {}
-    syncWithWorker({ kind: "requests", action: "delete", id }, false);
+    // File d'attente persistante : on renvoie la suppression tant que le Worker ne l'a pas confirmée
+    try {
+      const q = readPendingDeleteIds().filter((x) => x !== id);
+      q.push(id);
+      localStorage.setItem(STORAGE_KEYS.pendingRequestDeletes, JSON.stringify(q.slice(-100)));
+    } catch (e) {}
+    flushPendingRequestDeletes();
+  }
+
+  // ---------- File d'attente des opérations sur les demandes (livraison, archivage) ----------
+  // Une livraison ou un archivage envoyé pendant une coupure ne doit pas être perdu : on le garde dans le navigateur
+  // et on le renvoie à chaque synchro jusqu'à ce que le Worker le confirme.
+  const REQUEST_OP_MAX_AGE_MS = 24 * 3600 * 1000;
+  const REQUEST_OP_MAX_TRIES = 30;
+
+  function readPendingRequestOps() {
+    try {
+      const a = JSON.parse(localStorage.getItem(STORAGE_KEYS.pendingRequestOps) || "[]");
+      return Array.isArray(a) ? a.filter((o) => o && o.key && o.payload) : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function writePendingRequestOps(list) {
+    try {
+      localStorage.setItem(STORAGE_KEYS.pendingRequestOps, JSON.stringify(list.slice(-200)));
+    } catch (e) {}
+  }
+
+  function requestOpKey(payload) {
+    const id = String(payload && payload.id);
+    if (payload && payload.action === "deliver" && payload.delivery) {
+      const d = payload.delivery;
+      return "deliver:" + id + ":" + (d.movementId || [d.by, d.wood, d.apples, d.arrivalAt].join("|"));
+    }
+    return String(payload && payload.action) + ":" + id;
+  }
+
+  function queueRequestOp(payload) {
+    const key = requestOpKey(payload);
+    const list = readPendingRequestOps().filter((o) => o.key !== key);
+    list.push({ key, payload, at: Date.now(), tries: 0 });
+    writePendingRequestOps(list);
+    flushPendingRequestOps();
+  }
+
+  let flushingRequestOps = false;
+  async function flushPendingRequestOps() {
+    if (flushingRequestOps) return;
+    if (!readPendingRequestOps().length) return;
+    flushingRequestOps = true;
+    try {
+      const snapshot = readPendingRequestOps();
+      for (const op of snapshot) {
+        const dropOp = () => writePendingRequestOps(readPendingRequestOps().filter((o) => o.key !== op.key));
+        if (Date.now() - Number(op.at || 0) > REQUEST_OP_MAX_AGE_MS || Number(op.tries || 0) >= REQUEST_OP_MAX_TRIES) {
+          dropOp();
+          continue;
+        }
+        let res = null;
+        try {
+          res = await syncWithWorker(op.payload, false);
+        } catch (e) {}
+        const notSentModes = ["backoff", "throttled", "unchanged", "auth-failed", "missing-endpoint", "network-error"];
+        if (res && res.ok && !notSentModes.includes(res.mode)) {
+          dropOp(); // confirmé par le Worker
+          continue;
+        }
+        const status = res && Number(res.status);
+        if (status === 400 || status === 403) {
+          dropOp(); // refus définitif : inutile de réessayer
+          continue;
+        }
+        if (status === 404) {
+          // demande pas (ou plus) connue du Worker : on réessaie un peu, puis on abandonne
+          writePendingRequestOps(
+            readPendingRequestOps().map((o) => (o.key === op.key ? { ...o, tries: Number(o.tries || 0) + 1 } : o))
+          );
+          continue;
+        }
+        break; // coupure réseau, pause ou erreur serveur : on réessaiera à la prochaine synchro
+      }
+    } finally {
+      flushingRequestOps = false;
+    }
+  }
+
+  // Tant qu'une opération n'est pas confirmée, on la réapplique sur la copie venue du Worker,
+  // pour que la livraison ne disparaisse pas de l'écran du joueur.
+  function applyPendingRequestOps(reqs) {
+    const ops = readPendingRequestOps();
+    if (!ops.length) return reqs;
+    ops.forEach((op) => {
+      const p = op.payload || {};
+      const r = reqs.find((x) => x && String(x.id) === String(p.id));
+      if (!r) return;
+      if (p.action === "deliver" && p.delivery) {
+        if (!Array.isArray(r.deliveries)) r.deliveries = [];
+        const d = p.delivery;
+        const dup = r.deliveries.some(
+          (x) =>
+            x &&
+            ((String(d.movementId || "") && String(x.movementId || "") === String(d.movementId || "")) ||
+              (normalizePseudo(x.by) === normalizePseudo(d.by) &&
+                Number(x.wood || 0) === Number(d.wood || 0) &&
+                Number(x.apples || 0) === Number(d.apples || 0) &&
+                Math.abs(Number(x.arrivalAt || 0) - Number(d.arrivalAt || 0)) <= 180000))
+        );
+        if (!dup) {
+          r.deliveries.push({ ...d });
+          const left = reqRemaining(r);
+          if (left.wood <= 0 && left.apples <= 0 && r.status !== "done") {
+            r.status = "done";
+            r.doneAt = requestLastArrivalAt(r) || Date.now();
+          }
+        }
+      } else if (p.action === "archive" && r.status !== "done") {
+        r.status = "done";
+        r.doneAt = Number(p.doneAt) || Date.now();
+      }
+    });
+    return reqs;
+  }
+
+  function readPendingDeleteIds() {
+    try {
+      const a = JSON.parse(localStorage.getItem(STORAGE_KEYS.pendingRequestDeletes) || "[]");
+      return Array.isArray(a) ? a.map(String) : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function removePendingDeleteId(id) {
+    try {
+      const q = readPendingDeleteIds().filter((x) => x !== String(id));
+      localStorage.setItem(STORAGE_KEYS.pendingRequestDeletes, JSON.stringify(q));
+    } catch (e) {}
+  }
+
+  let flushingRequestDeletes = false;
+  async function flushPendingRequestDeletes() {
+    if (flushingRequestDeletes) return;
+    const ids = readPendingDeleteIds();
+    if (!ids.length) return;
+    flushingRequestDeletes = true;
+    try {
+      for (const id of ids) {
+        let res = null;
+        try {
+          res = await syncWithWorker({ kind: "requests", action: "delete", id }, false);
+        } catch (e) {}
+        const notSent = !res || !res.ok || ["backoff", "throttled", "unchanged", "auth-failed", "missing-endpoint", "network-error"].includes(res.mode);
+        const refused = !!(res && res.status === 403); // refus définitif : inutile de réessayer
+        if (!notSent || refused) removePendingDeleteId(id);
+        else break; // réseau ou pause : on réessaiera à la prochaine synchro
+      }
+    } finally {
+      flushingRequestDeletes = false;
+    }
+  }
+
+  // Résultat de l'envoi d'une demande de convoi : on retire le marqueur « en attente » une fois confirmée par le Worker,
+  // et on supprime la copie locale si le Worker dit qu'elle a déjà été supprimée / archivée.
+  function onRequestCreateResult(reqId, res) {
+    if (!res || !res.ok) return;
+    if (["backoff", "throttled", "auth-failed", "missing-endpoint", "network-error"].includes(res.mode)) return;
+    const id = String(reqId);
+    const d = res.data || {};
+    if (d.deleted || d.duplicate) {
+      convoyRequests = convoyRequests.filter((r) => !(r && String(r.id) === id));
+      saveConvoyRequestsLocal();
+      try { renderGlobalBubble(true); } catch (e) {}
+      return;
+    }
+    const r = convoyRequests.find((x) => x && String(x.id) === id);
+    if (r && r._pending) {
+      delete r._pending;
+      saveConvoyRequestsLocal();
+    }
   }
 
   function createConvoyRequest({ wood, apples, note }) {
@@ -5810,7 +5991,9 @@
     };
     convoyRequests.push(newReq);
     saveConvoyRequestsLocal();
-    syncWithWorker({ kind: "requests", action: "create", request: newReq }, false);
+    syncWithWorker({ kind: "requests", action: "create", request: newReq }, false)
+      .then((res) => onRequestCreateResult(newReq.id, res))
+      .catch(() => {});
     showImportedToast("Demande de convoi envoyée");
     return { ok: true, message: "✓ Demande de convoi enregistrée." };
   }
@@ -8248,6 +8431,10 @@
           schedulePull(computeSyncDelay());
         });
       }
+      setTimeout(() => {
+        try { flushPendingRequestDeletes(); } catch (e) {}
+        try { flushPendingRequestOps(); } catch (e) {}
+      }, 3000);
       setTimeout(maybeAutoOpenAuth, 1200);
       setTimeout(() => refreshMembersInBackground(false), 4000);
       setInterval(() => { if (!document.hidden) refreshMembersInBackground(false); }, 2 * 60 * 1000);
