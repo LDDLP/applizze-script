@@ -886,11 +886,22 @@
     return cleaned;
   }
 
+  // Historique du TDC reçu du Worker : liste de points [horodatage, tdc], triée, nettoyée
+  function cleanTdcHist(raw) {
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((h) => Array.isArray(h) && Number(h[0]) > 0 && Number(h[1]) > 0)
+      .map((h) => [Number(h[0]), Math.floor(Number(h[1]))])
+      .sort((a, b) => a[0] - b[0])
+      .slice(-40);
+  }
+
   function ingestRemotePlayersTdc(remotePlayers) {
     if (!Array.isArray(remotePlayers) || !remotePlayers.length) return;
     const map = readAllianceTdcMap();
     const now = Date.now();
     let updated = false;
+    let histUpdated = false;
 
     for (const p of remotePlayers) {
       if (!p || typeof p !== "object") continue;
@@ -910,15 +921,25 @@
           tdc: Math.floor(num),
           alliance: OWN_ALLIANCE_TAG,
           source: localEntry && localEntry.source === "alliance_page" ? "alliance_page" : "worker",
-          updatedAt: remoteUpdated || now
+          updatedAt: remoteUpdated || now,
+          ...(localEntry && Array.isArray(localEntry.hist) ? { hist: localEntry.hist } : {})
         };
         updated = true;
+      }
+      // L'historique est mis à jour même si le TDC lui-même est déjà à jour en local
+      const rh = cleanTdcHist(p.tdcHist);
+      const ent = map[norm];
+      if (rh.length && ent && JSON.stringify(ent.hist || []) !== JSON.stringify(rh)) {
+        ent.hist = rh;
+        histUpdated = true;
       }
     }
 
     if (updated) {
       writeAllianceTdcMap(map);
       computeAndStoreAllianceStatsFromMap(map, now);
+    } else if (histUpdated) {
+      writeAllianceTdcMap(map);
     }
 
     ingestRemotePlayerProfiles(remotePlayers);
@@ -3520,12 +3541,14 @@
         if (!isCleanPlayerName(rawPseudo)) continue;
         registerAllianceMemberPseudo(rawPseudo);
 
+        const prevHist = map[norm] && Array.isArray(map[norm].hist) ? map[norm].hist : null;
         map[norm] = {
           pseudo: rawPseudo,
           tdc: Math.floor(tdcVal),
           alliance: OWN_ALLIANCE_TAG,
           source: "alliance_page",
-          updatedAt: now
+          updatedAt: now,
+          ...(prevHist ? { hist: prevHist } : {})
         };
         count++;
       }
@@ -7720,6 +7743,26 @@
     }
   }
 
+  // TDC moyen sur les dernières 24 h, pondéré par le temps passé à chaque valeur.
+  // hist = points [horodatage, tdc] ; cur = TDC actuel ; curAt = moment où cur a été relevé.
+  // Avant le premier point connu on suppose la première valeur ; sans historique, le TDC actuel est supposé constant.
+  // Retourne { avg, coverMs } : coverMs = durée réellement couverte par l'historique (0 = aucun historique).
+  function prodTdcAverage(hist, cur, curAt, now) {
+    const W = 24 * 60 * 60 * 1000;
+    let pts = cleanTdcHist(hist).map((h) => [Math.min(h[0], now), h[1]]);
+    if (!pts.length) return { avg: cur, coverMs: 0 };
+    const last = pts[pts.length - 1];
+    if (last[1] !== cur) pts.push([Math.min(Math.max(curAt || now, last[0]), now), cur]);
+    const start = now - W;
+    let total = 0;
+    for (let i = 0; i < pts.length; i++) {
+      const s = i === 0 ? start : Math.max(pts[i][0], start);
+      const e = i < pts.length - 1 ? Math.min(pts[i + 1][0], now) : now;
+      if (e > s) total += pts[i][1] * (e - s);
+    }
+    return { avg: total / W, coverMs: Math.min(W, Math.max(0, now - pts[0][0])) };
+  }
+
   function collectProductionData() {
     const auth = readMembersAuth();
     const map = readAllianceTdcMap();
@@ -7755,7 +7798,8 @@
       }
       if (tdc > 0) {
         const rk = ranks[e.key];
-        rows.push({ key: e.key, name: e.name, tdc, at, isLive, role: (rk && rk.t) || "" });
+        const av = prodTdcAverage(entry && entry.hist, tdc, at, now);
+        rows.push({ key: e.key, name: e.name, tdc, at, isLive, role: (rk && rk.t) || "", avgTdc: av.avg, coverMs: av.coverMs });
       } else {
         unknown.push(e.name);
       }
@@ -7769,7 +7813,7 @@
       const col = byKey[normalizePseudo(c.colony)];
       const par = byKey[normalizePseudo(c.parent)];
       if (!col || !par || col === par) return;
-      const amount = col.tdc * PROD_MULT_24H * c.pct;
+      const amount = col.avgTdc * PROD_MULT_24H * c.pct;
       col.tributeOut += amount;
       col.parentName = par.name;
       col.colonyPct = c.pct;
@@ -7781,8 +7825,10 @@
     const N = rows.length;
     const R = rows.filter((r) => r.role === "R").length;
     const O = N - R;
-    const total24 = rows.reduce((t, r) => t + r.tdc * PROD_MULT_24H, 0);
+    const total24 = rows.reduce((t, r) => t + r.avgTdc * PROD_MULT_24H, 0);
     const totalTdc = rows.reduce((t, r) => t + r.tdc, 0);
+    const totalAvgTdc = rows.reduce((t, r) => t + r.avgTdc, 0);
+    const partialHist = rows.filter((r) => r.coverMs < 23.5 * 3600 * 1000).length;
     const avg24 = N ? total24 / N : 0;
     // Part d'une recrue = 35 % de la moyenne ; les autres se partagent le reste a egalite
     const recrueShare = O > 0 ? PROD_SHARE_RECRUE : 1;
@@ -7792,7 +7838,7 @@
     const lateOrders = convoyOrders.filter((o) => isOrderLate(o, now) && orderRemaining(o) > 0);
 
     rows.forEach((r) => {
-      r.p24 = r.tdc * PROD_MULT_24H;
+      r.p24 = r.avgTdc * PROD_MULT_24H; // production = TDC moyen des 24 dernières heures x 48
       r.net = r.p24 - r.tributeOut + r.tributeIn; // production reellement disponible apres colonies (24 h)
       r.dev = r.net - avg24;
       r.devPct = avg24 ? (r.dev / avg24) * 100 : 0;
@@ -7807,7 +7853,7 @@
 
     const ats = rows.filter((r) => !r.isLive && r.at > 0).map((r) => r.at);
     return {
-      rows, unknown, N, R, O, total24, totalTdc, avg24, otherShare, recrueShare, colonyLinks,
+      rows, unknown, N, R, O, total24, totalTdc, totalAvgTdc, partialHist, avg24, otherShare, recrueShare, colonyLinks,
       oldestAt: ats.length ? Math.min.apply(null, ats) : 0,
       now
     };
@@ -8088,7 +8134,7 @@
     html += `<div class="fmz-prod-legend"><span>🟩 Au-dessus de la moyenne</span><span>🟥 En dessous de la moyenne</span></div>`;
 
     html += `<div class="fmz-prod-wrap"><table class="fmz-prod-t"><thead><tr>
-      <th>Joueur</th><th>TDC (cm²)</th><th>Production ×48<br>(24 h)</th><th>Colonie<br>(24 h)</th><th>Net après<br>colonie (24 h)</th><th>Écart à la<br>moyenne</th><th>Part due<br>(24 h)</th><th>Partage<br>(24 h)</th>
+      <th>Joueur</th><th>TDC actuel<br>(cm²)</th><th>TDC moyen<br>(24 h)</th><th>Production ×48<br>(24 h)</th><th>Colonie<br>(24 h)</th><th>Net après<br>colonie (24 h)</th><th>Écart à la<br>moyenne</th><th>Part due<br>(24 h)</th><th>Partage<br>(24 h)</th>
     </tr></thead><tbody>`;
 
     d.rows.forEach((r, i) => {
@@ -8100,6 +8146,9 @@
           ? `<span class="fmz-prod-recv">↙ Reçoit ${formatNumber(-flowR)}</span>`
           : `<span>= Équilibré</span>`;
       const liveTag = r.isLive ? " ✅" : "";
+      let coverTxt = "";
+      if (r.coverMs <= 0) coverTxt = `<span class="fmz-prod-sub">pas d'historique</span>`;
+      else if (r.coverMs < 23.5 * 3600 * 1000) coverTxt = `<span class="fmz-prod-sub">sur ${esc(formatDuration(Math.floor(r.coverMs / 1000)))}</span>`;
       let lateTxt = "";
       if (r.lateGive > 0) lateTxt += `<span class="fmz-prod-sub fmz-prod-late">⚠️ + ${formatNumber(r.lateGive)} en retard à donner</span>`;
       if (r.lateRecv > 0) lateTxt += `<span class="fmz-prod-sub fmz-prod-late">⚠️ + ${formatNumber(r.lateRecv)} en retard à recevoir</span>`;
@@ -8112,7 +8161,8 @@
       html += `<tr class="${cls}">
         <td><span class="fmz-prod-name">${i + 1}. ${esc(r.name)}${liveTag}</span><span class="fmz-prod-role">${esc(prodRoleLabel(r.role))} · ${prodFmtPct(r.shareCoef * 100, false)} de la moyenne</span></td>
         <td>${formatNumber(r.tdc)}</td>
-        <td class="fmz-prod-v">${formatNumber(r.p24)}</td>
+        <td>${formatNumber(Math.round(r.avgTdc))}${coverTxt}</td>
+        <td class="fmz-prod-v">${formatNumber(Math.round(r.p24))}</td>
         <td>${colonyTxt}</td>
         <td class="fmz-prod-v">${formatNumber(Math.round(r.net))}</td>
         <td class="fmz-prod-v">${prodFmtSigned(r.dev)}<span class="fmz-prod-sub">${prodFmtPct(r.devPct, true)}</span></td>
@@ -8121,11 +8171,11 @@
       </tr>`;
     });
 
-    html += `<tr class="fmz-prod-sum"><td>Total (${d.N} joueurs)</td><td>${formatNumber(d.totalTdc)}</td><td>${formatNumber(d.total24)}</td><td>Σ = 0</td><td>${formatNumber(Math.round(d.total24))}</td><td>—</td><td>${formatNumber(Math.round(d.total24))}</td><td>Σ = 0</td></tr>`;
-    html += `<tr class="fmz-prod-sum"><td>Moyenne</td><td>${formatNumber(Math.round(d.totalTdc / d.N))}</td><td>${formatNumber(Math.round(d.avg24))}</td><td>—</td><td>${formatNumber(Math.round(d.avg24))}</td><td>—</td><td>—</td><td>—</td></tr>`;
+    html += `<tr class="fmz-prod-sum"><td>Total (${d.N} joueurs)</td><td>${formatNumber(d.totalTdc)}</td><td>${formatNumber(Math.round(d.totalAvgTdc))}</td><td>${formatNumber(Math.round(d.total24))}</td><td>Σ = 0</td><td>${formatNumber(Math.round(d.total24))}</td><td>—</td><td>${formatNumber(Math.round(d.total24))}</td><td>Σ = 0</td></tr>`;
+    html += `<tr class="fmz-prod-sum"><td>Moyenne</td><td>${formatNumber(Math.round(d.totalTdc / d.N))}</td><td>${formatNumber(Math.round(d.totalAvgTdc / d.N))}</td><td>${formatNumber(Math.round(d.avg24))}</td><td>—</td><td>${formatNumber(Math.round(d.avg24))}</td><td>—</td><td>—</td><td>—</td></tr>`;
     html += `</tbody></table></div>`;
 
-    html += `<div class="fmz-prod-note">Tout est calculé sur 24 h : production = TDC × 48 · Moyenne = total ÷ nombre de joueurs.<br>
+    html += `<div class="fmz-prod-note">Tout est calculé sur 24 h : production = TDC moyen des 24 dernières heures (pondéré par la durée de chaque valeur) × 48 · Moyenne = total ÷ nombre de joueurs.${d.partialHist ? `<br>Historique du TDC incomplet pour ${d.partialHist} joueur(s) : avant le premier relevé, leur TDC connu est supposé constant. Il se complète tout seul au fil des relevés.` : ""}<br>
       Part due : une recrue a droit à ${pctRec} % de la moyenne ; les ${d.O} autres se partagent le reste à égalité (${pctOther} % de la moyenne chacun).<br>
       Colonies : une colonie reverse ${d.colonyLinks.length ? "" : "(aucune détectée) "}une part de sa production à son parent${d.colonyLinks.length ? " (" + d.colonyLinks.map((c) => esc(c.colony) + " → " + esc(c.parent) + " " + prodFmtPct(c.pct * 100, false)).join(", ") + ")" : ""} ; le total de l'alliance ne change pas, seule la production nette de chacun change.<br>
       Partage = production nette 24 h − part due : positif, le joueur donne ; négatif, il reçoit.${d.oldestAt ? `<br>Lecture la plus ancienne : ${esc(prodFmtAge(d.now - d.oldestAt))}. ✅ = TDC lu en direct sur cette page.` : ""}</div>`;
