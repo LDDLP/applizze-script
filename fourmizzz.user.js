@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.8.6-worker
+// @version      0.9.0-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.8.6-worker";
+  const SCRIPT_VERSION = "0.9.0-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -4564,9 +4564,9 @@
   // late        : à livrer, lot de plus de 24 h non soldé : reste visible, ne bloque plus le lot suivant
   //               et le reste dû vient EN PLUS des ordres du nouveau lot (report)
   // processing  : tout est couvert par des convois, le dernier n'est pas encore arrivé
-  // treated     : le dernier convoi est arrivé, l'ordre reste affiché 18 h puis est archivé
+  // treated     : le dernier convoi est arrivé, l'ordre reste affiché 24 h puis est archivé
   // hidden      : archivé
-  const TREATED_KEEP_MS = 18 * 60 * 60 * 1000;
+  const TREATED_KEEP_MS = 24 * 60 * 60 * 1000;
   const ORDER_LATE_MS = 24 * 60 * 60 * 1000;
 
   function isOrderLate(o, now = Date.now()) {
@@ -6088,6 +6088,7 @@
       }
       .fmz-gb-row.soon{background:rgba(239,68,68,.14);padding:6px 7px;border-radius:8px}
       .fmz-gb-row.late{border-left:2px solid #f87171;padding-left:7px;background:rgba(248,113,113,.08)}
+      .fmz-gb-row.hunt{border-left:2px solid #34d399;padding-left:7px;background:rgba(52,211,153,.07)}
       .fmz-gb-row.processing{border-left:2px solid #60a5fa;padding-left:7px}
       .fmz-gb-row.treated{opacity:.6;border-left:2px solid #4ade80;padding-left:7px}
       .fmz-gb-row.targeted-me{border-left:2px solid #f87171;padding-left:7px}
@@ -6472,7 +6473,7 @@
   }
 
   // Carte de chasse unique (Dôme + fiche joueur) : TDC actuel, à l'arrivée, vols d'ici là.
-  function renderHuntCardHtml(h, now) {
+  function renderHuntCardHtml(h, now, compact = false) {
     const leftSec = Math.max(0, Math.ceil((Number(h.arrivalAt || 0) - now) / 1000));
     const player = playerDisplayName(h.player || getDevUser());
     const playerKey = normalizePseudo(player);
@@ -6509,14 +6510,14 @@
       : `<div class="fmz-gb-sub">TDC non chargé · <a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.membersUrl)}">ouvrir Membres</a></div>`;
 
     const notes = [];
-    if (baseNow > 0) notes.push(`TDC actuel : ${formatNumber(baseNow)} cm²`);
+    if (!compact && baseNow > 0) notes.push(`TDC actuel : ${formatNumber(baseNow)} cm²`);
     if (stolen > 0) notes.push(`<span style="color:#fca5a5">Volé d'ici l'arrivée : -${formatNumber(stolen)} cm² (${stolenCount} attaque${stolenCount > 1 ? "s" : ""})</span>`);
-    else if (baseNow > 0) notes.push("Aucun vol prévu d'ici l'arrivée");
+    else if (!compact && baseNow > 0) notes.push("Aucun vol prévu d'ici l'arrivée");
     if (won > 0) notes.push(`<span style="color:#6ee7b7">Gagné en attaquant : +${formatNumber(won)} cm² (${wonCount})</span>`);
-    if (afterHunt != null) notes.push(`<b>TDC à l'arrivée : ${formatNumber(afterHunt)} cm²</b>`);
+    if (!compact && afterHunt != null) notes.push(`<b>TDC à l'arrivée : ${formatNumber(afterHunt)} cm²</b>`);
 
     return `
-      <div class="fmz-gb-row">
+      <div class="fmz-gb-row${compact ? " hunt" : ""}">
         <div class="fmz-gb-row-top">
           <span>🏹 <b>${pnHtml(player)}</b> · +${formatNumber(gain)} cm²</span>
           <span class="fmz-gb-cd" data-cd="${arrivalAt}">${formatDuration(leftSec)}</span>
@@ -6600,17 +6601,24 @@
       })
       .sort((a, b) => Number(a.arrivalAt || 0) - Number(b.arrivalAt || 0));
 
+    // Chasses de l'alliance : mêlées aux attaques, triées par heure d'arrivée (masquées si le filtre ne garde que les attaques reçues)
+    const allHunts = getAllActiveHunts(now);
+    const shownHunts = allianceAttackFilter === "incoming" ? [] : allHunts;
+    const timeline = filteredAttacks.map((a) => ({ at: Number(a.arrivalAt || 0), kind: "attack", item: a }))
+      .concat(shownHunts.map((h) => ({ at: Number(h.arrivalAt || 0), kind: "hunt", item: h })))
+      .sort((x, y) => x.at - y.at);
+
     const hasUrgent = filteredAttacks.some((a) => (Number(a.arrivalAt || 0) - now) <= 30 * 60 * 1000);
     const outOfRangeCount = filteredAttacks.filter((a) => getAttackTdcSummary(a).willFail).length;
 
-    const summaryLine = filteredAttacks.length
-      ? `<div class="fmz-gb-summary">⚔️ <b>${filteredAttacks.length}</b> attaque(s) affichée(s)${outOfRangeCount > 0 ? ` · <span style="color:#fbbf24;font-weight:700">${outOfRangeCount} hors plage</span>` : ""}</div>`
+    const summaryLine = timeline.length
+      ? `<div class="fmz-gb-summary">⚔️ <b>${filteredAttacks.length}</b> attaque(s)${shownHunts.length ? ` · 🏹 <b>${shownHunts.length}</b> chasse(s)` : ""} affichée(s)${outOfRangeCount > 0 ? ` · <span style="color:#fbbf24;font-weight:700">${outOfRangeCount} hors plage</span>` : ""}</div>`
       : "";
 
-    const attacksListHtml = !filteredAttacks.length
-      ? `<div class="fmz-gb-empty">Aucune attaque correspondant à ce filtre.</div>`
-      : filteredAttacks
-          .map((a) => renderAttackCardHtml(a, now, devUser))
+    const attacksListHtml = !timeline.length
+      ? `<div class="fmz-gb-empty">Aucune attaque ni chasse correspondant à ce filtre.</div>`
+      : timeline
+          .map((e) => (e.kind === "hunt" ? renderHuntCardHtml(e.item, now, true) : renderAttackCardHtml(e.item, now, devUser)))
           .join("");
 
     return `
@@ -6630,13 +6638,13 @@
       ${summaryLine}
 
       <div class="fmz-gb-filters">
-        <button class="fmz-gb-filter-btn ${allianceAttackFilter !== "incoming" ? "active" : ""}" data-al-filter="all" type="button">Tout (${rawAttacks.length})</button>
+        <button class="fmz-gb-filter-btn ${allianceAttackFilter !== "incoming" ? "active" : ""}" data-al-filter="all" type="button">Tout (${rawAttacks.length + allHunts.length})</button>
       </div>
 
       ${renderSectionBlock(
         "al_attacks",
-        "⚔️ Attaques en cours",
-        filteredAttacks.length,
+        "⚔️🏹 Attaques et chasses en cours",
+        timeline.length,
         attacksListHtml,
         `danger ${hasUrgent ? "urgent" : ""}`,
         !!collapsedMap.al_attacks
@@ -6800,7 +6808,7 @@
       ${renderSectionBlock("cv_recv", "📥 Mes ressources à recevoir", myReceptions.length, myReceptionsHtml, "in", !!collapsedMap.cv_recv)}
       ${renderSectionBlock("cv_others", "📋 Autres ordres de l'alliance", others.length, othersHtml + adminClearHtml, "hunt", !!collapsedMap.cv_others)}
       ${processing.length ? renderSectionBlock("cv_processing", "⏳ Ordres livrés (en route)", processing.length, processingHtml, "out", !!collapsedMap.cv_processing) : ""}
-      ${treated.length ? renderSectionBlock("cv_treated", "✅ Ordres soldés (18 h)", treated.length, treatedHtml, "in", !!collapsedMap.cv_treated) : ""}
+      ${treated.length ? renderSectionBlock("cv_treated", "✅ Ordres soldés (24 h)", treated.length, treatedHtml, "in", !!collapsedMap.cv_treated) : ""}
       ${renderSectionBlock("cv_ongoing", "🚚 Convois en cours", directRows.length, ongoingHtml, "out", !!collapsedMap.cv_ongoing)}
     `;
   }
