@@ -8230,6 +8230,132 @@
     wrap.innerHTML = buildProductionHtml(d, open);
   }
 
+  // ===== Page Membres : suivi des ordres de convois sous le tableau =====
+  // 1) Ordres en attente de traitement  2) Ordres en cours de livraison  3) Livraisons terminées
+  // 100 % local : lit les ordres déjà synchronisés, aucun appel réseau.
+  const MO_BOX_ID = "fmz-mo-box";
+
+  function moFmtDur(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    if (d > 0) return d + "j " + h + "h";
+    if (h > 0) return h + "h " + m + "min";
+    return Math.max(1, m) + "min";
+  }
+
+  function moFmtClock(ts, now) {
+    const d = new Date(ts);
+    const n = new Date(now);
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const sameDay = d.getFullYear() === n.getFullYear() && d.getMonth() === n.getMonth() && d.getDate() === n.getDate();
+    const day = sameDay ? "" : String(d.getDate()).padStart(2, "0") + "/" + String(d.getMonth() + 1).padStart(2, "0") + " ";
+    return day + hh + "h" + mm;
+  }
+
+  function moInflight(o, now) {
+    let t = 0;
+    for (const d of (o && o.deliveries) || []) {
+      if (Number(d && d.arrivalAt) > now) t += (Number(d.wood) || 0) + (Number(d.apples) || 0);
+    }
+    return t;
+  }
+
+  function ensureMoStyles() {
+    if (document.getElementById("fmz-mo-style")) return;
+    const st = document.createElement("style");
+    st.id = "fmz-mo-style";
+    st.textContent = `
+      #fmz-mo-box { margin: 14px 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #e5e7eb; }
+      #fmz-mo-box .fmz-mo-sec { margin: 0 0 10px; padding: 10px; border-radius: 10px; border: 1px solid #1e293b; background: #0b1220; }
+      #fmz-mo-box .fmz-mo-h { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 0 0 8px; font-size: 14px; font-weight: 700; color: #f8fafc; }
+      #fmz-mo-box .fmz-mo-count { padding: 1px 8px; border-radius: 999px; background: #111c33; border: 1px solid #1e3a5f; font-size: 12px; font-weight: 700; color: #93c5fd; }
+      #fmz-mo-box .fmz-mo-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+      #fmz-mo-box table.fmz-mo-t { border-collapse: collapse; width: 100%; margin: 0; background: transparent; }
+      #fmz-mo-box table.fmz-mo-t th { padding: 6px 8px; background: #0f172a; color: #93c5fd; font-size: 11px; font-weight: 700; text-align: left; white-space: nowrap; border: 0; border-bottom: 1px solid #1e3a5f; }
+      #fmz-mo-box table.fmz-mo-t td { padding: 6px 8px; text-align: left; border: 0; border-bottom: 1px solid #16233b; color: #e5e7eb; font-size: 12.5px; background: transparent; }
+      #fmz-mo-box table.fmz-mo-t td.fmz-mo-num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+      #fmz-mo-box tr.fmz-mo-late td { background: #33141a; }
+      #fmz-mo-box tr.fmz-mo-mine td { box-shadow: inset 2px 0 0 #fbbf24; }
+      #fmz-mo-box .fmz-mo-red { color: #fca5a5; font-weight: 700; }
+      #fmz-mo-box .fmz-mo-sub { display: block; font-size: 11px; color: #94a3b8; }
+      #fmz-mo-box .fmz-mo-empty { font-size: 12.5px; color: #94a3b8; }
+    `;
+    document.head.appendChild(st);
+  }
+
+  function buildMembersOrdersHtml(now) {
+    const me = getDevUser();
+    const withState = convoyOrders.filter(Boolean).map((o) => ({ o, st: getOrderState(o, now) }));
+    const pend = sortOrdersByTravel(withState.filter((x) => x.st.state === "todo" || x.st.state === "late").map((x) => x.o));
+    const proc = withState.filter((x) => x.st.state === "processing").sort((a, b) => a.st.arrivalAt - b.st.arrivalAt);
+    const done = withState.filter((x) => x.st.state === "treated").sort((a, b) => b.st.treatedAt - a.st.treatedAt);
+
+    const names = (o) => `<td>${pnHtml(playerDisplayName(o.from))}</td><td>${pnHtml(playerDisplayName(o.to))}</td><td class="fmz-mo-num">${formatNumber(o.amount)}</td>`;
+    const section = (title, count, head, rowsHtml, emptyTxt) => `
+      <div class="fmz-mo-sec">
+        <div class="fmz-mo-h"><span>${title}</span><span class="fmz-mo-count">${count}</span></div>
+        ${count
+          ? `<div class="fmz-mo-wrap"><table class="fmz-mo-t"><thead><tr>${head}</tr></thead><tbody>${rowsHtml}</tbody></table></div>`
+          : `<div class="fmz-mo-empty">${esc(emptyTxt)}</div>`}
+      </div>`;
+
+    const pendRows = pend.map((o) => {
+      const st = getOrderState(o, now);
+      const del = orderDelivered(o);
+      const rem = orderRemaining(o);
+      const fly = moInflight(o, now);
+      let stateHtml;
+      if (st.state === "late") {
+        stateHtml = `<span class="fmz-mo-red">⚠️ En retard</span><span class="fmz-mo-sub">Reste ${formatNumber(rem)}${fly ? " · " + formatNumber(fly) + " en route" : ""}</span>`;
+      } else {
+        const lateIn = st.lateAt ? `<span class="fmz-mo-sub">retard dans ${esc(moFmtDur((st.lateAt - now) / 1000))}</span>` : "";
+        stateHtml = (del.total > 0 ? `Reste ${formatNumber(rem)}` : "À livrer") + (fly ? ` <span class="fmz-mo-sub">${formatNumber(fly)} en route</span>` : "") + lateIn;
+      }
+      const cls = (st.state === "late" ? "fmz-mo-late " : "") + (isOrderGiver(o, me) ? "fmz-mo-mine" : "");
+      return `<tr class="${cls}">${names(o)}<td>${stateHtml}</td></tr>`;
+    }).join("");
+
+    const procRows = proc.map(({ o, st }) => {
+      const cls = isOrderGiver(o, me) ? "fmz-mo-mine" : "";
+      return `<tr class="${cls}">${names(o)}<td>${esc(moFmtClock(st.arrivalAt, now))}<span class="fmz-mo-sub">dans ${esc(moFmtDur((st.arrivalAt - now) / 1000))}</span></td></tr>`;
+    }).join("");
+
+    const doneRows = done.map(({ o, st }) => {
+      const cls = isOrderGiver(o, me) ? "fmz-mo-mine" : "";
+      return `<tr class="${cls}">${names(o)}<td>${esc(moFmtClock(st.treatedAt, now))}<span class="fmz-mo-sub">archivé dans ${esc(moFmtDur((st.expiresAt - now) / 1000))}</span></td></tr>`;
+    }).join("");
+
+    return section("📥 Ordres en attente de traitement", pend.length, "<th>Donneur</th><th>Receveur</th><th>Montant</th><th>État</th>", pendRows, "Aucun ordre en attente.")
+      + section("🚚 Ordres en cours de livraison", proc.length, "<th>Donneur</th><th>Receveur</th><th>Montant</th><th>Arrivée</th>", procRows, "Aucun ordre en cours de livraison.")
+      + section("✅ Livraison terminée", done.length, "<th>Donneur</th><th>Receveur</th><th>Montant</th><th>Arrivée</th>", doneRows, "Aucune livraison terminée récemment.");
+  }
+
+  function setupMembersOrdersBox() {
+    if (!document.body || !isMembersPageView() || !isOwnMembersUrl()) return;
+    const tables = Array.from(document.querySelectorAll("table")).filter(
+      (tbl) => !(tbl.closest && tbl.closest("#fmz-gb-root, #fmz-gb-left-dock, #" + MO_BOX_ID)) && memberTableCols(tbl)
+    );
+    if (!tables.length) return;
+    const anchor = tables[tables.length - 1];
+    let el = document.getElementById(MO_BOX_ID);
+    if (!el) {
+      ensureMoStyles();
+      el = document.createElement("div");
+      el.id = MO_BOX_ID;
+    }
+    if (el.parentNode !== anchor.parentNode || el.previousSibling !== anchor) {
+      anchor.parentNode.insertBefore(el, anchor.nextSibling);
+    }
+    const now = Date.now();
+    const sig = JSON.stringify([convoyOrdersSig(now), Math.floor(now / 60000), getDevUser()]);
+    if (el.dataset.sig === sig && el.firstChild) return;
+    el.dataset.sig = sig;
+    el.innerHTML = buildMembersOrdersHtml(now);
+  }
+
   function runPageTick() {
     if (!document.body) return;
     removeLegacyRessourcesPanel();
@@ -8259,6 +8385,7 @@
     }
     scrapeAllianceMembersTdc();
     applyMemberRanks();
+    try { setupMembersOrdersBox(); } catch (e) {}
     try { recordAllianceHistory(); } catch (e) {}
     renderGlobalBubble();
   }
