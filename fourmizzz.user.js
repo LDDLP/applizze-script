@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.9.1-worker
+// @version      0.9.2-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.9.1-worker";
+  const SCRIPT_VERSION = "0.9.2-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -3818,6 +3818,26 @@
     return count;
   }
 
+  // Nombre d'ouvrières lu dans un texte : « 135 782 », « 1 234 567 », « 1.234.567 », « 1,234,567 »
+  // et formes abrégées au-delà du million (« 1,2 M », « 1.5M », « 1,5 million »).
+  function parseWorkersFromText(text) {
+    const m = String(text || "").match(
+      /Ouvri[èe]re(?!s)[\s\u00a0\u202f:]*(\d[\d\u00a0\u202f.,]*(?: \d{3})*)\s*(millions?|M|k)?(?![\p{L}\d])/iu
+    );
+    if (!m) return null;
+    const raw = m[1];
+    const unit = (m[2] || "").toLowerCase();
+    let n;
+    if (unit) {
+      const dec = parseFloat(raw.replace(/[\s\u00a0\u202f]/g, "").replace(",", "."));
+      if (!Number.isFinite(dec)) return null;
+      n = Math.round(dec * (unit === "k" ? 1e3 : 1e6));
+    } else {
+      n = parseInt(raw.replace(/[^\d]/g, ""), 10);
+    }
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+
   // Page Reine : « Ouvrière 135 782 » = nombre d'ouvrières du joueur connecté
   function scrapeReinePage(forceScan = false) {
     if (!IS_REINE || !document.body) return 0;
@@ -3825,10 +3845,21 @@
     const sig = text.replace(/\s+/g, " ").trim();
     if (!forceScan && sig && sig === lastReineSig) return 0;
     lastReineSig = sig;
-    const m = text.match(/Ouvri[èe]re[\s\u00a0\u202f]+(\d{1,3}(?:[\u00a0\u202f ]\d{3})+|\d+)/);
-    if (!m) return 0;
-    const n = parseInt(String(m[1]).replace(/[^\d]/g, ""), 10);
-    if (!Number.isFinite(n) || n < 0) return 0;
+
+    // 1) Lecture par cellule du tableau (« Ouvrière » | nombre) : indépendante de la mise en forme du texte
+    let n = null;
+    document.querySelectorAll("tr").forEach((tr) => {
+      if (n != null) return;
+      const cells = Array.from(tr.children || []);
+      const idx = cells.findIndex((c) => /^\s*Ouvri[èe]re\s*$/i.test(c.textContent || ""));
+      if (idx < 0) return;
+      for (let i = idx + 1; i < cells.length && n == null; i++) {
+        n = parseWorkersFromText("Ouvrière " + (cells[i].textContent || ""));
+      }
+    });
+    // 2) Sinon, lecture du texte de la page
+    if (n == null) n = parseWorkersFromText(text);
+    if (n == null) return 0;
     updatePlayerProfile(getDevUser(), { workers: n }, true);
     return n;
   }
