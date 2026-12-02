@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.9.5-worker
+// @version      0.9.2-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.9.5-worker";
+  const SCRIPT_VERSION = "0.9.2-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -1612,21 +1612,42 @@
       });
     };
 
-    let halfBtn = document.getElementById("fmz-attack-half-btn");
-    if (!halfBtn) {
-      halfBtn = document.createElement("button");
-      halfBtn.id = "fmz-attack-half-btn";
-      halfBtn.type = "button";
-      halfBtn.textContent = "50 %";
-      halfBtn.title = "Mettre la moitié du max récupérable dans l'armée";
-      halfBtn.style.cssText = "display:inline-block;vertical-align:middle;margin:4px 0 4px 8px;padding:5px 10px;border:1px solid #64748b;border-radius:8px;background:#172033;color:#f8fafc;font-size:12px;font-weight:700;cursor:pointer;";
-      halfBtn.addEventListener("click", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        const max = Number(bubble.dataset.fmzMax) || 0;
-        if (max > 0) fillArmy(Math.floor(max * 0.5));
+    // ---- Boutons 10 % / 25 % / 50 % / 75 % / Auto (Auto = quantité maximale recommandée) ----
+    let pctBar = document.getElementById("fmz-attack-pct-bar");
+    if (!pctBar) {
+      const old = document.getElementById("fmz-attack-half-btn");
+      if (old) old.remove();
+      pctBar = document.createElement("span");
+      pctBar.id = "fmz-attack-pct-bar";
+      pctBar.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 6px 0;align-items:center;";
+      [
+        { label: "10 %", pct: 0.1 },
+        { label: "25 %", pct: 0.25 },
+        { label: "50 %", pct: 0.5 },
+        { label: "75 %", pct: 0.75 },
+        { label: "Auto", pct: 1 }
+      ].forEach(({ label, pct }) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "fmz-attack-pct-btn";
+        btn.textContent = label;
+        btn.title = pct === 1
+          ? "Mettre le nombre de fourmis recommandé (max récupérable sans casser les autres attaques)"
+          : `Mettre ${label} du nombre de fourmis recommandé`;
+        const isAuto = pct === 1;
+        btn.style.cssText = "padding:6px 12px;border:1px solid " + (isAuto ? "#34d399" : "#64748b") +
+          ";border-radius:8px;background:" + (isAuto ? "#064e3b" : "#172033") +
+          ";color:#f8fafc;font-size:13px;font-weight:700;cursor:pointer;min-width:52px;";
+        btn.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const max = Number(bubble.dataset.fmzMax) || 0;
+          if (max > 0) fillArmy(Math.max(1, Math.floor(max * pct)));
+          setTimeout(update, 50);
+        });
+        pctBar.appendChild(btn);
       });
-      bubble.insertAdjacentElement("afterend", halfBtn);
+      bubble.insertAdjacentElement("afterend", pctBar);
     }
 
     const update = () => {
