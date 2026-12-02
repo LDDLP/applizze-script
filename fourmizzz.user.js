@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.9.0-worker
+// @version      0.9.1-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.9.0-worker";
+  const SCRIPT_VERSION = "0.9.1-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -1321,10 +1321,12 @@
       });
     });
 
-    readJsonArray(STORAGE_KEYS.movements).forEach((m) => {
+    const liveConvoyIds = new Set();
+    dedupeConvoyList(readJsonArray(STORAGE_KEYS.movements)).forEach((m) => {
       if (!m || m.type !== "convoy") return;
       const at = Number(m.arrivalAt || 0);
       if (!at) return;
+      liveConvoyIds.add("c:" + convoyDedupeKey(m));
       upsert("c:" + convoyDedupeKey(m), {
         k: "c",
         p: playerDisplayName((m.from && m.from.name) || m.createdBy || ""),
@@ -1333,6 +1335,12 @@
         n: Number(m.apples) || 0,
         at
       });
+    });
+
+    // Convois pas encore arrivés qui ne sont plus dans la liste (doublons ingérés avant correctif) : retirés.
+    // Les convois arrivés restent figés dans l'historique.
+    Object.keys(ev).forEach((id) => {
+      if (id.startsWith("c:") && Number(ev[id].at) > now && !liveConvoyIds.has(id)) { delete ev[id]; changed = true; }
     });
 
     const limit = now - (HISTORY_DAYS + 1) * 86400000;
@@ -2987,10 +2995,65 @@
     return `${fromN}|${toN}|${Number(m.wood || 0)}|${Number(m.apples || 0)}`;
   }
 
+  // Un même convoi ne doit exister qu'une fois (même règle que le Worker) :
+  //  - mêmes parties + arrivées à moins de 3 min (bruit de mesure) ;
+  //  - ou même durée affichée (+/- 5 s) : une relecture d'un compte à rebours figé garde la même durée,
+  //    alors que deux vrais convois envoyés à des moments différents ont des durées restantes différentes ;
+  //  - ou, si la durée est inconnue, arrivées à moins de 10 min.
+  const CONVOY_SAME_TOL_MS = 180000;
+  const CONVOY_LEGACY_TOL_MS = 10 * 60 * 1000;
+  const CONVOY_SAME_DURATION_S = 5;
+  const CONVOY_SAME_DURATION_MAX_GAP_MS = 12 * 3600 * 1000;
+
+  // aLast : arrivée la plus tardive des copies déjà absorbées par `a` (la dérive répétée reste dans la tolérance)
+  function convoySameCore(keyA, arrA, durA, keyB, arrB, durB, aLast) {
+    if (keyA !== keyB) return false;
+    const lo = Number(arrA || 0);
+    const hi = Math.max(lo, Number(aLast || 0));
+    const arr = Number(arrB || 0);
+    const gap = arr < lo ? lo - arr : arr > hi ? arr - hi : 0;
+    if (gap <= CONVOY_SAME_TOL_MS) return true;
+    const da = Number(durA);
+    const db = Number(durB);
+    if (da > 0 && db > 0) return Math.abs(da - db) <= CONVOY_SAME_DURATION_S && gap <= CONVOY_SAME_DURATION_MAX_GAP_MS;
+    return gap <= CONVOY_LEGACY_TOL_MS;
+  }
+
   function isSameConvoy(a, b) {
-    return (
-      convoyPartiesKey(a) === convoyPartiesKey(b) &&
-      Math.abs(Number(a.arrivalAt || 0) - Number(b.arrivalAt || 0)) <= 180000
+    if (!a || !b) return false;
+    if (a.id !== undefined && b.id !== undefined && String(a.id) === String(b.id)) return true;
+    return convoySameCore(convoyPartiesKey(a), a.arrivalAt, a.duration, convoyPartiesKey(b), b.arrivalAt, b.duration);
+  }
+
+  // Garde, pour chaque convoi, la copie à l'arrivée la plus précoce (la dérive ne va que vers le futur).
+  // keyOf / arrOf / durOf permettent de l'appliquer aussi bien aux mouvements qu'aux lignes d'affichage.
+  function dedupeByConvoy(list, keyOf, arrOf, durOf, isConvoy = () => true) {
+    const items = list.filter((x) => x && isConvoy(x));
+    items.sort((x, y) => Number(arrOf(x)) - Number(arrOf(y)));
+    const keptByKey = new Map();
+    const dropped = new Set();
+    for (const x of items) {
+      const k = keyOf(x);
+      const kept = keptByKey.get(k) || [];
+      const same = kept.find((e) => convoySameCore(k, arrOf(e.item), durOf(e.item), k, arrOf(x), durOf(x), e.last));
+      if (same) {
+        dropped.add(x);
+        same.last = Math.max(same.last, Number(arrOf(x)) || 0);
+      } else {
+        kept.push({ item: x, last: Number(arrOf(x)) || 0 });
+        keptByKey.set(k, kept);
+      }
+    }
+    return list.filter((x) => !dropped.has(x));
+  }
+
+  function dedupeConvoyList(list) {
+    return dedupeByConvoy(
+      list,
+      convoyPartiesKey,
+      (m) => m.arrivalAt,
+      (m) => m.duration,
+      (m) => m.type === "convoy"
     );
   }
 
@@ -3007,17 +3070,16 @@
     const now = Date.now();
     checkFinishedConvoysCelebration(now);
     const localList = readCleanTimedArray(STORAGE_KEYS.movements, now);
-    const merged = [];
-
+    const combined = [];
     for (const m of localList) {
-      if (!m || Number(m.arrivalAt) <= now) continue;
-      if (!merged.some((x) => isSameConvoy(x, m))) merged.push(m);
+      if (m && Number(m.arrivalAt) > now) combined.push(m);
     }
-
     for (const m of remoteConvoys) {
-      if (!m || m.id === undefined || Number(m.arrivalAt) <= now) continue;
-      if (!merged.some((x) => isSameConvoy(x, m))) merged.push(m);
+      if (m && m.id !== undefined && Number(m.arrivalAt) > now) combined.push(m);
     }
+    // Le Worker est la référence : ses convois sont déjà sans doublon, mais un cache local pollué par un
+    // ancien script est nettoyé ici à chaque synchro.
+    const merged = dedupeConvoyList(combined);
 
     writeJsonArray(STORAGE_KEYS.movements, merged);
     return merged;
@@ -4147,7 +4209,8 @@
           toName,
           wood,
           apples,
-          arrivalAt
+          arrivalAt,
+          duration: Number(m.duration) || 0
         });
       }
     }
@@ -4175,7 +4238,12 @@
       }
     }
 
-    const all = Array.from(byKey.values()).sort((a, b) => a.arrivalAt - b.arrivalAt);
+    const all = dedupeByConvoy(
+      Array.from(byKey.values()),
+      (c) => `${normalizePseudo(c.fromName)}|${normalizePseudo(c.toName)}|${Number(c.wood || 0)}|${Number(c.apples || 0)}`,
+      (c) => c.arrivalAt,
+      (c) => c.duration
+    ).sort((a, b) => a.arrivalAt - b.arrivalAt);
     return {
       incoming: all.filter((c) => normalizePseudo(c.toName) === meNorm),
       outgoing: all.filter((c) => normalizePseudo(c.fromName) === meNorm)
@@ -4551,12 +4619,7 @@
     const raw = readCleanTimedArray(STORAGE_KEYS.movements, now).filter(
       (m) => m && m.type === "convoy" && Number(m.arrivalAt || 0) > now
     );
-    const byKey = new Map();
-    for (const m of raw) {
-      const k = convoyDedupeKey(m);
-      if (!byKey.has(k)) byKey.set(k, m);
-    }
-    return Array.from(byKey.values());
+    return dedupeConvoyList(raw);
   }
 
   // ---------- Cycle d'un ordre de convoi ----------
@@ -4984,6 +5047,27 @@
     fillCommerceWithRetries(data);
   }
 
+  // Mémoire (durée de vie de la page) du premier instant où une ligne de convoi a été lue avec CE temps restant.
+  // Si la page n'actualise pas son compte à rebours (onglet en arrière-plan, texte figé), relire la même ligne
+  // plus tard ne doit pas repousser l'arrivée : arrivée = première lecture + temps restant lu.
+  const convoyLineFirstSeen = new Map();
+
+  function anchoredConvoyReadTime(lineKey, remSec, now) {
+    // Les lectures qui n'ont pas été revues depuis 10 min (compte à rebours qui bouge à chaque lecture) sont oubliées
+    if (convoyLineFirstSeen.size > 50) {
+      for (const [k, v] of convoyLineFirstSeen) {
+        if (now - v.last > 10 * 60 * 1000) convoyLineFirstSeen.delete(k);
+      }
+    }
+    let e = convoyLineFirstSeen.get(lineKey);
+    if (!e || now - e.first > remSec * 1000) {
+      e = { first: now, last: now };
+      convoyLineFirstSeen.set(lineKey, e);
+    }
+    e.last = now;
+    return e.first;
+  }
+
   function extractOngoingConvoysFromCommercePage() {
     if (!IS_COMMERCE || !document.body) return [];
     const now = Date.now();
@@ -5027,7 +5111,8 @@
       const { wood, apples } = extractResourceAmounts(resPart);
       if (apples <= 0 && wood <= 0) continue;
 
-      const arrivalAt = computeArrivalTimestamp(remSec, now, existingArrivals);
+      const readAt = anchoredConvoyReadTime(`${fromNorm}|${toNorm}|${wood}|${apples}|${remSec}`, remSec, now);
+      const arrivalAt = computeArrivalTimestamp(remSec, readAt, existingArrivals);
       const minuteBucket = Math.round(arrivalAt / 60000);
       const dedupeKey = `${fromNorm}|${toNorm}|${wood}|${apples}|${minuteBucket}`;
       if (seenKeys.has(dedupeKey)) continue;
@@ -5041,7 +5126,7 @@
         from: findPlayerByPseudo(fromName) || { name: fromName, x: 0, y: 0, va: 0 },
         to: findPlayerByPseudo(toName) || { name: toName, x: 0, y: 0, va: 0 },
         duration: remSec,
-        startAt: now,
+        startAt: readAt,
         arrivalAt,
         wood,
         apples,
