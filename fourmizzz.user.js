@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.7.0-worker
+// @version      0.8.0-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.7.0-worker";
+  const SCRIPT_VERSION = "0.8.0-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -4533,11 +4533,18 @@
   }
 
   // ---------- Cycle d'un ordre de convoi ----------
-  // todo        : à livrer (en tout ou en partie)
+  // todo        : à livrer (en tout ou en partie), lot de moins de 24 h
+  // late        : à livrer, lot de plus de 24 h non soldé : reste visible, ne bloque plus le lot suivant
+  //               et le reste dû vient EN PLUS des ordres du nouveau lot (report)
   // processing  : tout est couvert par des convois, le dernier n'est pas encore arrivé
   // treated     : le dernier convoi est arrivé, l'ordre reste affiché 18 h puis est archivé
   // hidden      : archivé
   const TREATED_KEEP_MS = 18 * 60 * 60 * 1000;
+  const ORDER_LATE_MS = 24 * 60 * 60 * 1000;
+
+  function isOrderLate(o, now = Date.now()) {
+    return !!o && o.status !== "done" && Number(o.createdAt) > 0 && now - Number(o.createdAt) >= ORDER_LATE_MS;
+  }
 
   function orderLastArrivalAt(o) {
     let max = 0;
@@ -4550,7 +4557,11 @@
 
   function getOrderState(o, now = Date.now()) {
     if (!o) return { state: "hidden" };
-    if (o.status !== "done") return { state: "todo" };
+    if (o.status !== "done") {
+      const lateAt = Number(o.createdAt) > 0 ? Number(o.createdAt) + ORDER_LATE_MS : 0;
+      if (lateAt && now >= lateAt) return { state: "late", lateAt, lateMs: now - lateAt };
+      return { state: "todo", lateAt };
+    }
     const lastArr = orderLastArrivalAt(o);
     if (lastArr > now) return { state: "processing", arrivalAt: lastArr };
     const treatedAt = lastArr || Number(o.doneAt || 0);
@@ -4580,7 +4591,11 @@
   }
 
   function sortOrdersByTravel(list) {
+    const nowTs = Date.now();
     return list.slice().sort((a, b) => {
+      const la = isOrderLate(a, nowTs) ? 0 : 1;
+      const lb = isOrderLate(b, nowTs) ? 0 : 1;
+      if (la !== lb) return la - lb; // les ordres en retard passent en premier
       const ta = Number(a.travelSec) > 0 ? Number(a.travelSec) : Infinity;
       const tb = Number(b.travelSec) > 0 ? Number(b.travelSec) : Infinity;
       if (ta !== tb) return ta < tb ? -1 : 1;
@@ -6045,6 +6060,7 @@
         padding:6px 4px;border-top:1px solid rgba(148,163,184,.12);line-height:1.35;
       }
       .fmz-gb-row.soon{background:rgba(239,68,68,.14);padding:6px 7px;border-radius:8px}
+      .fmz-gb-row.late{border-left:2px solid #f87171;padding-left:7px;background:rgba(248,113,113,.08)}
       .fmz-gb-row.processing{border-left:2px solid #60a5fa;padding-left:7px}
       .fmz-gb-row.treated{opacity:.6;border-left:2px solid #4ade80;padding-left:7px}
       .fmz-gb-row.targeted-me{border-left:2px solid #f87171;padding-left:7px}
@@ -6609,9 +6625,12 @@
     const giver = isOrderGiver(o, devUser);
     const receiver = isOrderReceiver(o, devUser);
     const travel = Number(o.travelSec) > 0 ? `⏱️ ${formatDuration(Number(o.travelSec))}` : "⏱️ trajet inconnu";
-    const statusText = del.total > 0
+    const lateInfo = getOrderState(o, now);
+    const isLate = lateInfo.state === "late";
+    const lateTxt = isLate ? `⚠️ En retard de ${formatDuration(Math.floor(lateInfo.lateMs / 1000))} · ` : "";
+    const statusText = lateTxt + (del.total > 0
       ? `Livré ${formatNumber(del.total)} (${pct}%) · Reste ${formatNumber(rem)}`
-      : `À livrer : ${formatNumber(rem)} ressources`;
+      : `À livrer : ${formatNumber(rem)} ressources`);
     const progHtml = del.total > 0 ? `<div class="fmz-gb-prog"><span style="width:${pct}%"></span></div>` : "";
 
     const dr = convoyDrafts[o.id] || {};
@@ -6643,7 +6662,7 @@
       : "";
 
     return `
-      <div class="fmz-gb-row" data-od-card="${esc(o.id)}">
+      <div class="fmz-gb-row${isLate ? " late" : ""}" data-od-card="${esc(o.id)}">
         <div class="fmz-gb-row-top">
           <span><b>${pnHtml(playerDisplayName(o.from))}</b> → <b>${pnHtml(playerDisplayName(o.to))}</b></span>
           <span>${esc(travel)}</span>
@@ -6657,7 +6676,7 @@
 
   function buildConvoyBubbleHtml(devUser, now, collapsedMap) {
     const withState = convoyOrders.map((o) => ({ o, st: getOrderState(o, now) }));
-    const todo = sortOrdersByTravel(withState.filter((x) => x.st.state === "todo").map((x) => x.o));
+    const todo = sortOrdersByTravel(withState.filter((x) => x.st.state === "todo" || x.st.state === "late").map((x) => x.o));
     const myDeliveries = todo.filter((o) => isOrderGiver(o, devUser));
     const myReceptions = todo.filter((o) => isOrderReceiver(o, devUser));
     const others = todo.filter((o) => !isOrderGiver(o, devUser) && !isOrderReceiver(o, devUser));
@@ -7651,10 +7670,9 @@
   }
 
   // ===== Production de ressources et partage (page Ressources) =====
-  // Production sur 24 h = TDC x 48 ; sur 3 h = TDC x 6. Moyenne = total / nombre de joueurs.
+  // Tout le panneau est calcule sur une tranche de 24 h : production = TDC x 48. Moyenne = total / nombre de joueurs.
   // Part due : une recrue a droit a 30 % de la moyenne, les autres se partagent le reste a egalite.
   const PROD_MULT_24H = 48;
-  const PROD_MULT_3H = 6;
   const PROD_SHARE_RECRUE = 0.3;
   // Colonies : la colonie reverse automatiquement une part de sa production a son parent.
   // A modifier ici si une colonie change (pseudos en minuscules).
@@ -7751,7 +7769,7 @@
       const col = byKey[normalizePseudo(c.colony)];
       const par = byKey[normalizePseudo(c.parent)];
       if (!col || !par || col === par) return;
-      const amount = col.tdc * PROD_MULT_3H * c.pct;
+      const amount = col.tdc * PROD_MULT_24H * c.pct;
       col.tributeOut += amount;
       col.parentName = par.name;
       col.colonyPct = c.pct;
@@ -7764,37 +7782,39 @@
     const R = rows.filter((r) => r.role === "R").length;
     const O = N - R;
     const total24 = rows.reduce((t, r) => t + r.tdc * PROD_MULT_24H, 0);
-    const total3 = rows.reduce((t, r) => t + r.tdc * PROD_MULT_3H, 0);
     const totalTdc = rows.reduce((t, r) => t + r.tdc, 0);
     const avg24 = N ? total24 / N : 0;
-    const avg3 = N ? total3 / N : 0;
     // Part d'une recrue = 35 % de la moyenne ; les autres se partagent le reste a egalite
     const recrueShare = O > 0 ? PROD_SHARE_RECRUE : 1;
     const otherShare = O > 0 ? (N - recrueShare * R) / O : 1;
 
+    // Ordres en retard (lot > 24 h non solde) : le reste du est reporte, il s'ajoute au nouveau lot
+    const lateOrders = convoyOrders.filter((o) => isOrderLate(o, now) && orderRemaining(o) > 0);
+
     rows.forEach((r) => {
       r.p24 = r.tdc * PROD_MULT_24H;
-      r.p3 = r.tdc * PROD_MULT_3H;
-      r.net3 = r.p3 - r.tributeOut + r.tributeIn; // production reellement disponible apres colonies
-      r.dev = r.net3 - avg3;
-      r.devPct = avg3 ? (r.dev / avg3) * 100 : 0;
+      r.net = r.p24 - r.tributeOut + r.tributeIn; // production reellement disponible apres colonies (24 h)
+      r.dev = r.net - avg24;
+      r.devPct = avg24 ? (r.dev / avg24) * 100 : 0;
       r.shareCoef = r.role === "R" ? recrueShare : otherShare;
-      r.due = avg3 * r.shareCoef;
-      r.flow = r.net3 - r.due; // > 0 : doit donner, < 0 : doit recevoir
-      r.state = r.net3 > avg3 ? "up" : r.net3 < avg3 ? "down" : "eq";
+      r.due = avg24 * r.shareCoef;
+      r.flow = r.net - r.due; // > 0 : doit donner, < 0 : doit recevoir
+      r.state = r.net > avg24 ? "up" : r.net < avg24 ? "down" : "eq";
+      r.lateGive = lateOrders.filter((o) => normalizePseudo(o.from) === r.key).reduce((t, o) => t + orderRemaining(o), 0);
+      r.lateRecv = lateOrders.filter((o) => normalizePseudo(o.to) === r.key).reduce((t, o) => t + orderRemaining(o), 0);
     });
     rows.sort((a, b) => b.tdc - a.tdc);
 
     const ats = rows.filter((r) => !r.isLive && r.at > 0).map((r) => r.at);
     return {
-      rows, unknown, N, R, O, total24, total3, totalTdc, avg24, avg3, otherShare, recrueShare, colonyLinks,
+      rows, unknown, N, R, O, total24, totalTdc, avg24, otherShare, recrueShare, colonyLinks,
       oldestAt: ats.length ? Math.min.apply(null, ats) : 0,
       now
     };
   }
 
   // ===== Ordres de convois : attribution selon le temps de trajet =====
-  // Le panneau calcule pour chaque joueur « Partage (3 h) » : positif = doit donner, négatif = doit recevoir.
+  // Le panneau calcule pour chaque joueur « Partage (24 h) » : positif = doit donner, négatif = doit recevoir.
   // On transforme ces soldes en ordres « donneur -> receveur : montant » en traitant d'abord
   // les paires dont le temps de trajet est le plus court (les plus proches se servent entre eux en premier).
   let prodOrdersMsg = "";
@@ -7860,7 +7880,10 @@
     const admin = isConvoyAdmin();
     const live = sortOrdersByTravel(convoyOrders.filter((o) => o && getOrderState(o, now).state !== "hidden"));
     const pending = convoyOrders.filter((o) => o && o.status !== "done").length;
-    const canPublish = pending === 0 || admin;
+    const lateCount = convoyOrders.filter((o) => isOrderLate(o, now)).length;
+    const lateRest = convoyOrders.filter((o) => isOrderLate(o, now)).reduce((t, o) => t + orderRemaining(o), 0);
+    const fresh = pending - lateCount; // ordres du lot en cours (moins de 24 h)
+    const canPublish = fresh === 0 || admin;
     const proposed = canPublish ? computeConvoyOrders(d) : [];
 
     let html = `<div class="fmz-prod-orders"><div class="fmz-prod-h">🚚 Ordres de convois</div>`;
@@ -7877,13 +7900,16 @@
         const rem = orderRemaining(o);
         const mineG = isOrderGiver(o, me);
         const mineR = isOrderReceiver(o, me);
-        const stateTxt = st === "todo"
-          ? (del.total > 0 ? `Reste ${formatNumber(rem)}` : "À livrer")
-          : st === "processing" ? "⏳ En route" : "✅ Soldé";
+        const isTodo = st === "todo" || st === "late";
+        const stateTxt = st === "late"
+          ? `⚠️ En retard · Reste ${formatNumber(rem)}`
+          : st === "todo"
+            ? (del.total > 0 ? `Reste ${formatNumber(rem)}` : "À livrer")
+            : st === "processing" ? "⏳ En route" : "✅ Soldé";
         let actions = "";
-        if (mineG && st === "todo") actions += `<button type="button" class="fmz-prod-mini" data-prod-act="open-cv">🚚 Livrer</button>`;
-        if (admin && st === "todo") actions += ` <button type="button" class="fmz-prod-mini" data-prod-act="cancel" data-prod-id="${esc(o.id)}">🗑️</button>`;
-        html += `<tr class="${mineG ? "fmz-prod-mine-give" : mineR ? "fmz-prod-mine-recv" : ""}">
+        if (mineG && isTodo) actions += `<button type="button" class="fmz-prod-mini" data-prod-act="open-cv">🚚 Livrer</button>`;
+        if (admin && isTodo) actions += ` <button type="button" class="fmz-prod-mini" data-prod-act="cancel" data-prod-id="${esc(o.id)}">🗑️</button>`;
+        html += `<tr class="${st === "late" ? "fmz-prod-ordlate " : ""}${mineG ? "fmz-prod-mine-give" : mineR ? "fmz-prod-mine-recv" : ""}">
           <td><span class="fmz-prod-name">${esc(playerDisplayName(o.from))}</span>${mineG ? '<span class="fmz-prod-role">à vous de livrer</span>' : ""}</td>
           <td><span class="fmz-prod-name">${esc(playerDisplayName(o.to))}</span>${mineR ? '<span class="fmz-prod-role">vous recevez</span>' : ""}</td>
           <td>${formatNumber(o.amount)}</td>
@@ -7895,8 +7921,13 @@
       html += `</tbody></table></div>`;
     }
 
+    if (lateCount > 0) {
+      html += `<div class="fmz-prod-warn">⚠️ ${lateCount} ordre(s) en retard (reste ${formatNumber(lateRest)} à livrer). Ils restent à livrer en plus du prochain lot.</div>`;
+    }
     if (!canPublish) {
-      html += `<div class="fmz-prod-note">Des ordres sont encore à livrer (${pending}). Ils doivent être soldés avant d'en publier de nouveaux.</div>`;
+      const lateAts = convoyOrders.filter((o) => o && o.status !== "done" && !isOrderLate(o, now) && Number(o.createdAt) > 0).map((o) => Number(o.createdAt) + ORDER_LATE_MS);
+      const nextIn = lateAts.length ? Math.max(0, Math.ceil((Math.min.apply(null, lateAts) - now) / 1000)) : 0;
+      html += `<div class="fmz-prod-note">Le lot en cours a moins de 24 h (${fresh} ordre(s) à livrer). Nouveau lot possible dès que tout est soldé${nextIn ? " ou dans " + esc(formatDuration(nextIn)) : ""}.</div>`;
     } else if (!proposed.length) {
       html += `<div class="fmz-prod-note">Aucun ordre à générer : personne n'a de solde de partage.</div>`;
     } else {
@@ -7915,7 +7946,7 @@
       });
       html += `</tbody></table></div>
         <div class="fmz-prod-actions">
-          <button type="button" class="fmz-prod-btn2" id="fmz-prod-gen" data-prod-act="generate">${pending ? "🔄 Remplacer les ordres en cours" : "🚚 Publier les ordres"}</button>
+          <button type="button" class="fmz-prod-btn2" id="fmz-prod-gen" data-prod-act="generate">${fresh ? "🔄 Remplacer les ordres en cours" : "🚚 Publier les ordres"}</button>
           ${admin && pending ? `<button type="button" class="fmz-prod-btn2 ghost" data-prod-act="clear">🗑️ Annuler les ordres en cours</button>` : ""}
         </div>`;
     }
@@ -7984,6 +8015,8 @@
       #fmz-prod-box .fmz-prod-name { font-weight: 700; color: #f8fafc; }
       #fmz-prod-box .fmz-prod-role { display: block; font-size: 10.5px; color: #94a3b8; font-weight: 400; }
       #fmz-prod-box .fmz-prod-sub { display: block; font-size: 11px; opacity: .85; }
+      #fmz-prod-box .fmz-prod-late { color: #fca5a5; font-weight: 700; }
+      #fmz-prod-box tr.fmz-prod-ordlate { background: #33141a; }
       #fmz-prod-box .fmz-prod-give { color: #fbbf24; font-weight: 700; }
       #fmz-prod-box .fmz-prod-recv { color: #38bdf8; font-weight: 700; }
       #fmz-prod-box .fmz-prod-note { margin-top: 8px; font-size: 11.5px; color: #94a3b8; }
@@ -8051,12 +8084,11 @@
       <span class="fmz-prod-chip">Joueurs : <b>${d.N}</b></span>
       <span class="fmz-prod-chip">TDC total : <b>${formatNumber(d.totalTdc)}</b></span>
       <span class="fmz-prod-chip">Moyenne ×48 (24 h) : <b>${formatNumber(Math.round(d.avg24))}</b></span>
-      <span class="fmz-prod-chip">Moyenne ×6 (3 h) : <b>${formatNumber(Math.round(d.avg3))}</b></span>
     </div>`;
     html += `<div class="fmz-prod-legend"><span>🟩 Au-dessus de la moyenne</span><span>🟥 En dessous de la moyenne</span></div>`;
 
     html += `<div class="fmz-prod-wrap"><table class="fmz-prod-t"><thead><tr>
-      <th>Joueur</th><th>TDC (cm²)</th><th>Production ×48<br>(24 h)</th><th>Production ×6<br>(3 h)</th><th>Colonie<br>(3 h)</th><th>Net après<br>colonie (3 h)</th><th>Écart à la moyenne<br>(3 h)</th><th>Part due<br>(3 h)</th><th>Partage<br>(3 h)</th>
+      <th>Joueur</th><th>TDC (cm²)</th><th>Production ×48<br>(24 h)</th><th>Colonie<br>(24 h)</th><th>Net après<br>colonie (24 h)</th><th>Écart à la<br>moyenne</th><th>Part due<br>(24 h)</th><th>Partage<br>(24 h)</th>
     </tr></thead><tbody>`;
 
     d.rows.forEach((r, i) => {
@@ -8068,6 +8100,9 @@
           ? `<span class="fmz-prod-recv">↙ Reçoit ${formatNumber(-flowR)}</span>`
           : `<span>= Équilibré</span>`;
       const liveTag = r.isLive ? " ✅" : "";
+      let lateTxt = "";
+      if (r.lateGive > 0) lateTxt += `<span class="fmz-prod-sub fmz-prod-late">⚠️ + ${formatNumber(r.lateGive)} en retard à donner</span>`;
+      if (r.lateRecv > 0) lateTxt += `<span class="fmz-prod-sub fmz-prod-late">⚠️ + ${formatNumber(r.lateRecv)} en retard à recevoir</span>`;
       let colonyTxt = "—";
       if (r.tributeOut > 0) {
         colonyTxt = `<span class="fmz-prod-give">−${formatNumber(Math.round(r.tributeOut))}</span><span class="fmz-prod-sub">${prodFmtPct(r.colonyPct * 100, false)} → ${esc(r.parentName)}</span>`;
@@ -8078,23 +8113,22 @@
         <td><span class="fmz-prod-name">${i + 1}. ${esc(r.name)}${liveTag}</span><span class="fmz-prod-role">${esc(prodRoleLabel(r.role))} · ${prodFmtPct(r.shareCoef * 100, false)} de la moyenne</span></td>
         <td>${formatNumber(r.tdc)}</td>
         <td class="fmz-prod-v">${formatNumber(r.p24)}</td>
-        <td class="fmz-prod-v">${formatNumber(r.p3)}</td>
         <td>${colonyTxt}</td>
-        <td class="fmz-prod-v">${formatNumber(Math.round(r.net3))}</td>
+        <td class="fmz-prod-v">${formatNumber(Math.round(r.net))}</td>
         <td class="fmz-prod-v">${prodFmtSigned(r.dev)}<span class="fmz-prod-sub">${prodFmtPct(r.devPct, true)}</span></td>
         <td>${formatNumber(Math.round(r.due))}</td>
-        <td>${flowTxt}</td>
+        <td>${flowTxt}${lateTxt}</td>
       </tr>`;
     });
 
-    html += `<tr class="fmz-prod-sum"><td>Total (${d.N} joueurs)</td><td>${formatNumber(d.totalTdc)}</td><td>${formatNumber(d.total24)}</td><td>${formatNumber(d.total3)}</td><td>Σ = 0</td><td>${formatNumber(Math.round(d.total3))}</td><td>—</td><td>${formatNumber(Math.round(d.total3))}</td><td>Σ = 0</td></tr>`;
-    html += `<tr class="fmz-prod-sum"><td>Moyenne</td><td>${formatNumber(Math.round(d.totalTdc / d.N))}</td><td>${formatNumber(Math.round(d.avg24))}</td><td>${formatNumber(Math.round(d.avg3))}</td><td>—</td><td>${formatNumber(Math.round(d.avg3))}</td><td>—</td><td>—</td><td>—</td></tr>`;
+    html += `<tr class="fmz-prod-sum"><td>Total (${d.N} joueurs)</td><td>${formatNumber(d.totalTdc)}</td><td>${formatNumber(d.total24)}</td><td>Σ = 0</td><td>${formatNumber(Math.round(d.total24))}</td><td>—</td><td>${formatNumber(Math.round(d.total24))}</td><td>Σ = 0</td></tr>`;
+    html += `<tr class="fmz-prod-sum"><td>Moyenne</td><td>${formatNumber(Math.round(d.totalTdc / d.N))}</td><td>${formatNumber(Math.round(d.avg24))}</td><td>—</td><td>${formatNumber(Math.round(d.avg24))}</td><td>—</td><td>—</td><td>—</td></tr>`;
     html += `</tbody></table></div>`;
 
-    html += `<div class="fmz-prod-note">Production 24 h = TDC × 48 · Production 3 h = TDC × 6 · Moyenne = total ÷ nombre de joueurs.<br>
+    html += `<div class="fmz-prod-note">Tout est calculé sur 24 h : production = TDC × 48 · Moyenne = total ÷ nombre de joueurs.<br>
       Part due : une recrue a droit à ${pctRec} % de la moyenne ; les ${d.O} autres se partagent le reste à égalité (${pctOther} % de la moyenne chacun).<br>
       Colonies : une colonie reverse ${d.colonyLinks.length ? "" : "(aucune détectée) "}une part de sa production à son parent${d.colonyLinks.length ? " (" + d.colonyLinks.map((c) => esc(c.colony) + " → " + esc(c.parent) + " " + prodFmtPct(c.pct * 100, false)).join(", ") + ")" : ""} ; le total de l'alliance ne change pas, seule la production nette de chacun change.<br>
-      Partage = production nette 3 h − part due : positif, le joueur donne ; négatif, il reçoit.${d.oldestAt ? `<br>Lecture la plus ancienne : ${esc(prodFmtAge(d.now - d.oldestAt))}. ✅ = TDC lu en direct sur cette page.` : ""}</div>`;
+      Partage = production nette 24 h − part due : positif, le joueur donne ; négatif, il reçoit.${d.oldestAt ? `<br>Lecture la plus ancienne : ${esc(prodFmtAge(d.now - d.oldestAt))}. ✅ = TDC lu en direct sur cette page.` : ""}</div>`;
 
     html += buildProdOrdersHtml(d);
 
