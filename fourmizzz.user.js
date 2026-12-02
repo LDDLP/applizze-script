@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.8.2-worker
+// @version      0.8.3-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.8.2-worker";
+  const SCRIPT_VERSION = "0.8.3-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -3312,7 +3312,11 @@
     if (gw) return { type: "G", tag: "G" + (gw[1] || "") };
     const pw = t.match(new RegExp(edge + "passeur" + "s?(?:\\s*(\\d{1,2}))?" + end, "i"));
     if (pw) return { type: "P", tag: "P" + (pw[1] || "") };
-    if (/recrue/i.test(t)) return { type: "R", tag: "recrue" };
+    if (/recrue/i.test(t)) {
+      // Palier de part : une lettre isolee S, M ou X dans le grade (ex. "S Recrue 5")
+      const lv = t.match(new RegExp(edge + "([SMX])" + end));
+      return { type: "R", tag: "recrue", lv: lv ? lv[1] : "" };
+    }
     return { type: "", tag: "" };
   }
   /* RANK-CORE-END */
@@ -3352,7 +3356,7 @@
   function rankBadgeText(r) {
     if (!r || !r.t) return "";
     if (r.t === "G" || r.t === "P") return `[${r.tag}]`;
-    if (r.t === "R") return "[R]";
+    if (r.t === "R") return r.lv ? `[R-${r.lv}]` : "[R]";
     return `[${r.t}]`;
   }
 
@@ -3440,7 +3444,7 @@
         if (!key) continue;
         total++;
         if (rk.type) {
-          next[key] = { t: rk.type, tag: rk.tag };
+          next[key] = { t: rk.type, tag: rk.tag, ...(rk.lv ? { lv: rk.lv } : {}) };
           counts[rk.type]++;
         } else {
           counts.other++;
@@ -7697,6 +7701,8 @@
   // Part due : une recrue a droit a 30 % de la moyenne, les autres se partagent le reste a egalite.
   const PROD_MULT_24H = 48;
   const PROD_SHARE_RECRUE = 0.3;
+  // Recrues avec une lettre dans leur grade : S = 3 %, M = 15 %, X = 30 % de la moyenne.
+  const PROD_SHARE_RECRUE_TIERS = { S: 0.03, M: 0.15, X: 0.3 };
   // Colonies : la colonie reverse automatiquement une part de sa production a son parent.
   // A modifier ici si une colonie change (pseudos en minuscules).
   const PROD_COLONIES = [
@@ -7706,7 +7712,8 @@
   const PROD_BOX_ID = "fmz-prod-box";
   let prodLastSig = "";
 
-  function prodRoleLabel(t) {
+  function prodRoleLabel(t, lv) {
+    if (t === "R" && lv) return "Recrue " + lv;
     return ({ G: "Grenier", C: "Chasseur", P: "Passeur", R: "Recrue" })[t] || "Rôle ?";
   }
 
@@ -7799,7 +7806,7 @@
       if (tdc > 0) {
         const rk = ranks[e.key];
         const av = prodTdcAverage(entry && entry.hist, tdc, at, now);
-        rows.push({ key: e.key, name: e.name, tdc, at, isLive, role: (rk && rk.t) || "", avgTdc: av.avg, coverMs: av.coverMs });
+        rows.push({ key: e.key, name: e.name, tdc, at, isLive, role: (rk && rk.t) || "", lv: (rk && rk.t === "R" && rk.lv) || "", avgTdc: av.avg, coverMs: av.coverMs });
       } else {
         unknown.push(e.name);
       }
@@ -7831,8 +7838,11 @@
     const partialHist = rows.filter((r) => r.coverMs < 23.5 * 3600 * 1000).length;
     const avg24 = N ? total24 / N : 0;
     // Part d'une recrue = 35 % de la moyenne ; les autres se partagent le reste a egalite
+    // Chaque recrue a sa part (palier S / M / X, sinon part par defaut) ; les autres se partagent le reste.
+    const recCoef = (r) => (O > 0 ? (PROD_SHARE_RECRUE_TIERS[r.lv] !== undefined ? PROD_SHARE_RECRUE_TIERS[r.lv] : PROD_SHARE_RECRUE) : 1);
     const recrueShare = O > 0 ? PROD_SHARE_RECRUE : 1;
-    const otherShare = O > 0 ? (N - recrueShare * R) / O : 1;
+    const recSum = rows.filter((r) => r.role === "R").reduce((t, r) => t + recCoef(r), 0);
+    const otherShare = O > 0 ? (N - recSum) / O : 1;
 
     // Ordres en retard (lot > 24 h non solde) : le reste du est reporte, il s'ajoute au nouveau lot
     const lateOrders = convoyOrders.filter((o) => isOrderLate(o, now) && orderRemaining(o) > 0);
@@ -7842,7 +7852,7 @@
       r.net = r.p24 - r.tributeOut + r.tributeIn; // production reellement disponible apres colonies (24 h)
       r.dev = r.net - avg24;
       r.devPct = avg24 ? (r.dev / avg24) * 100 : 0;
-      r.shareCoef = r.role === "R" ? recrueShare : otherShare;
+      r.shareCoef = r.role === "R" ? recCoef(r) : otherShare;
       r.due = avg24 * r.shareCoef;
       r.flow = r.net - r.due; // > 0 : doit donner, < 0 : doit recevoir
       r.state = r.net > avg24 ? "up" : r.net < avg24 ? "down" : "eq";
@@ -8159,7 +8169,7 @@
         colonyTxt = `<span class="fmz-prod-recv">+${formatNumber(Math.round(r.tributeIn))}</span><span class="fmz-prod-sub">de ${r.colonyNames.map(esc).join(", ")}</span>`;
       }
       html += `<tr class="${cls}">
-        <td><span class="fmz-prod-name">${i + 1}. ${esc(r.name)}${liveTag}</span><span class="fmz-prod-role">${esc(prodRoleLabel(r.role))} · ${prodFmtPct(r.shareCoef * 100, false)} de la moyenne</span></td>
+        <td><span class="fmz-prod-name">${i + 1}. ${esc(r.name)}${liveTag}</span><span class="fmz-prod-role">${esc(prodRoleLabel(r.role, r.lv))} · ${prodFmtPct(r.shareCoef * 100, false)} de la moyenne</span></td>
         <td>${formatNumber(r.tdc)}</td>
         <td>${formatNumber(Math.round(r.avgTdc))}${coverTxt}</td>
         <td class="fmz-prod-v">${formatNumber(Math.round(r.p24))}</td>
@@ -8176,7 +8186,7 @@
     html += `</tbody></table></div>`;
 
     html += `<div class="fmz-prod-note">Tout est calculé sur 24 h : production = TDC moyen des 24 dernières heures (pondéré par la durée de chaque valeur) × 48 · Moyenne = total ÷ nombre de joueurs.${d.partialHist ? `<br>Historique du TDC incomplet pour ${d.partialHist} joueur(s) : avant le premier relevé, leur TDC connu est supposé constant. Il se complète tout seul au fil des relevés.` : ""}<br>
-      Part due : une recrue a droit à ${pctRec} % de la moyenne ; les ${d.O} autres se partagent le reste à égalité (${pctOther} % de la moyenne chacun).<br>
+      Part due : une recrue a droit à ${pctRec} % de la moyenne ; avec une lettre dans son grade : S = ${Math.round(PROD_SHARE_RECRUE_TIERS.S * 100)} %, M = ${Math.round(PROD_SHARE_RECRUE_TIERS.M * 100)} %, X = ${Math.round(PROD_SHARE_RECRUE_TIERS.X * 100)} %. Les ${d.O} autres se partagent le reste à égalité (${pctOther} % de la moyenne chacun).<br>
       Colonies : une colonie reverse ${d.colonyLinks.length ? "" : "(aucune détectée) "}une part de sa production à son parent${d.colonyLinks.length ? " (" + d.colonyLinks.map((c) => esc(c.colony) + " → " + esc(c.parent) + " " + prodFmtPct(c.pct * 100, false)).join(", ") + ")" : ""} ; le total de l'alliance ne change pas, seule la production nette de chacun change.<br>
       Partage = production nette 24 h − part due : positif, le joueur donne ; négatif, il reçoit.${d.oldestAt ? `<br>Lecture la plus ancienne : ${esc(prodFmtAge(d.now - d.oldestAt))}. ✅ = TDC lu en direct sur cette page.` : ""}</div>`;
 
@@ -8255,12 +8265,22 @@
     return day + hh + "h" + mm;
   }
 
-  function moInflight(o, now) {
-    let t = 0;
+  // Convois d'un ordre encore en route : total, nombre, prochaine et derniere arrivee
+  function moFlights(o, now) {
+    const r = { total: 0, n: 0, nextAt: 0, lastAt: 0 };
     for (const d of (o && o.deliveries) || []) {
-      if (Number(d && d.arrivalAt) > now) t += (Number(d.wood) || 0) + (Number(d.apples) || 0);
+      const at = Number(d && d.arrivalAt);
+      if (!(at > now)) continue;
+      r.total += (Number(d.wood) || 0) + (Number(d.apples) || 0);
+      r.n++;
+      r.nextAt = r.nextAt ? Math.min(r.nextAt, at) : at;
+      r.lastAt = Math.max(r.lastAt, at);
     }
-    return t;
+    return r;
+  }
+
+  function moInflight(o, now) {
+    return moFlights(o, now).total;
   }
 
   function ensureMoStyles() {
@@ -8290,7 +8310,11 @@
     const me = getDevUser();
     const withState = convoyOrders.filter(Boolean).map((o) => ({ o, st: getOrderState(o, now) }));
     const pend = sortOrdersByTravel(withState.filter((x) => x.st.state === "todo" || x.st.state === "late").map((x) => x.o));
-    const proc = withState.filter((x) => x.st.state === "processing").sort((a, b) => a.st.arrivalAt - b.st.arrivalAt);
+    // En cours de livraison : tout ordre qui a au moins un convoi encore en route (livre en entier ou en partie)
+    const proc = convoyOrders.filter(Boolean)
+      .map((o) => ({ o, fl: moFlights(o, now) }))
+      .filter((x) => x.fl.total > 0)
+      .sort((a, b) => a.fl.nextAt - b.fl.nextAt);
     const done = withState.filter((x) => x.st.state === "treated").sort((a, b) => b.st.treatedAt - a.st.treatedAt);
 
     const names = (o) => `<td>${pnHtml(playerDisplayName(o.from))}</td><td>${pnHtml(playerDisplayName(o.to))}</td><td class="fmz-mo-num">${formatNumber(o.amount)}</td>`;
@@ -8318,9 +8342,14 @@
       return `<tr class="${cls}">${names(o)}<td>${stateHtml}</td></tr>`;
     }).join("");
 
-    const procRows = proc.map(({ o, st }) => {
+    const procRows = proc.map(({ o, fl }) => {
       const cls = isOrderGiver(o, me) ? "fmz-mo-mine" : "";
-      return `<tr class="${cls}">${names(o)}<td>${esc(moFmtClock(st.arrivalAt, now))}<span class="fmz-mo-sub">dans ${esc(moFmtDur((st.arrivalAt - now) / 1000))}</span></td></tr>`;
+      const sub = fl.n > 1
+        ? `${fl.n} convois · dernier à ${esc(moFmtClock(fl.lastAt, now))}`
+        : esc(moFmtClock(fl.nextAt, now));
+      return `<tr class="${cls}"><td>${pnHtml(playerDisplayName(o.from))}</td><td>${pnHtml(playerDisplayName(o.to))}</td>`
+        + `<td class="fmz-mo-num">${formatNumber(fl.total)}<span class="fmz-mo-sub">sur ${formatNumber(o.amount)}</span></td>`
+        + `<td>dans ${esc(moFmtDur((fl.nextAt - now) / 1000))}<span class="fmz-mo-sub">${sub}</span></td></tr>`;
     }).join("");
 
     const doneRows = done.map(({ o, st }) => {
@@ -8329,7 +8358,7 @@
     }).join("");
 
     return section("📥 Ordres en attente de traitement", pend.length, "<th>Donneur</th><th>Receveur</th><th>Montant</th><th>État</th>", pendRows, "Aucun ordre en attente.")
-      + section("🚚 Ordres en cours de livraison", proc.length, "<th>Donneur</th><th>Receveur</th><th>Montant</th><th>Arrivée</th>", procRows, "Aucun ordre en cours de livraison.")
+      + section("🚚 Ordres en cours de livraison", proc.length, "<th>Donneur</th><th>Receveur</th><th>En route</th><th>Arrivée</th>", procRows, "Aucun ordre en cours de livraison.")
       + section("✅ Livraison terminée", done.length, "<th>Donneur</th><th>Receveur</th><th>Montant</th><th>Arrivée</th>", doneRows, "Aucune livraison terminée récemment.");
   }
 
