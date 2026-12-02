@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.8.3-worker
+// @version      0.8.5-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.8.3-worker";
+  const SCRIPT_VERSION = "0.8.5-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -7703,10 +7703,14 @@
   const PROD_SHARE_RECRUE = 0.3;
   // Recrues avec une lettre dans leur grade : S = 3 %, M = 15 %, X = 30 % de la moyenne.
   const PROD_SHARE_RECRUE_TIERS = { S: 0.03, M: 0.15, X: 0.3 };
+  // Hors recrues : un chasseur a droit a 125 % de la moyenne de l'alliance (+25 %), un grenier a 110 % (+10 %).
+  // Les passeurs se partagent ce qui reste, pour que le total de l'alliance reste equilibre.
+  const PROD_ROLE_WEIGHT = { C: 1.25, G: 1.1 };
+  const prodRoleWeight = (role) => (PROD_ROLE_WEIGHT[role] !== undefined ? PROD_ROLE_WEIGHT[role] : 1);
   // Colonies : la colonie reverse automatiquement une part de sa production a son parent.
   // A modifier ici si une colonie change (pseudos en minuscules).
   const PROD_COLONIES = [
-    { colony: "legrotteuh", parent: "spartiate61", pct: 0.2 }
+    { colony: "legrotteuh", parent: "spartiate61", pct: 0.29 }
   ];
   const PROD_OPEN_KEY = "fmz_prod_box_open_v1";
   const PROD_BOX_ID = "fmz-prod-box";
@@ -7842,7 +7846,19 @@
     const recCoef = (r) => (O > 0 ? (PROD_SHARE_RECRUE_TIERS[r.lv] !== undefined ? PROD_SHARE_RECRUE_TIERS[r.lv] : PROD_SHARE_RECRUE) : 1);
     const recrueShare = O > 0 ? PROD_SHARE_RECRUE : 1;
     const recSum = rows.filter((r) => r.role === "R").reduce((t, r) => t + recCoef(r), 0);
-    const otherShare = O > 0 ? (N - recSum) / O : 1;
+    // Chasseurs et greniers : part fixe en % de la moyenne de l'alliance. Les passeurs (et roles inconnus) se partagent le reste.
+    const nC = rows.filter((r) => r.role === "C").length;
+    const nG = rows.filter((r) => r.role === "G").length;
+    const nP = O - nC - nG;
+    const fixedSum = nC * PROD_ROLE_WEIGHT.C + nG * PROD_ROLE_WEIGHT.G;
+    let roleCoef = { C: PROD_ROLE_WEIGHT.C, G: PROD_ROLE_WEIGHT.G, P: nP > 0 ? (N - recSum - fixedSum) / nP : 1 };
+    if (O > 0 && (nP === 0 || roleCoef.P <= 0)) {
+      // Repli (aucun passeur, ou parts fixes trop grandes) : le reste est reparti au prorata des poids de role
+      const wsum = nC * PROD_ROLE_WEIGHT.C + nG * PROD_ROLE_WEIGHT.G + nP;
+      const unit = wsum > 0 ? (N - recSum) / wsum : 1;
+      roleCoef = { C: unit * PROD_ROLE_WEIGHT.C, G: unit * PROD_ROLE_WEIGHT.G, P: unit };
+    }
+    const otherShare = roleCoef.P; // part d'un passeur
 
     // Ordres en retard (lot > 24 h non solde) : le reste du est reporte, il s'ajoute au nouveau lot
     const lateOrders = convoyOrders.filter((o) => isOrderLate(o, now) && orderRemaining(o) > 0);
@@ -7852,7 +7868,7 @@
       r.net = r.p24 - r.tributeOut + r.tributeIn; // production reellement disponible apres colonies (24 h)
       r.dev = r.net - avg24;
       r.devPct = avg24 ? (r.dev / avg24) * 100 : 0;
-      r.shareCoef = r.role === "R" ? recCoef(r) : otherShare;
+      r.shareCoef = r.role === "R" ? recCoef(r) : (O > 0 ? (roleCoef[r.role] !== undefined ? roleCoef[r.role] : roleCoef.P) : 1);
       r.due = avg24 * r.shareCoef;
       r.flow = r.net - r.due; // > 0 : doit donner, < 0 : doit recevoir
       r.state = r.net > avg24 ? "up" : r.net < avg24 ? "down" : "eq";
@@ -7863,7 +7879,7 @@
 
     const ats = rows.filter((r) => !r.isLive && r.at > 0).map((r) => r.at);
     return {
-      rows, unknown, N, R, O, total24, totalTdc, totalAvgTdc, partialHist, avg24, otherShare, recrueShare, colonyLinks,
+      rows, unknown, N, R, O, total24, totalTdc, totalAvgTdc, partialHist, avg24, otherShare, roleCoef, recrueShare, colonyLinks,
       oldestAt: ats.length ? Math.min.apply(null, ats) : 0,
       now
     };
@@ -8186,7 +8202,7 @@
     html += `</tbody></table></div>`;
 
     html += `<div class="fmz-prod-note">Tout est calculé sur 24 h : production = TDC moyen des 24 dernières heures (pondéré par la durée de chaque valeur) × 48 · Moyenne = total ÷ nombre de joueurs.${d.partialHist ? `<br>Historique du TDC incomplet pour ${d.partialHist} joueur(s) : avant le premier relevé, leur TDC connu est supposé constant. Il se complète tout seul au fil des relevés.` : ""}<br>
-      Part due : une recrue a droit à ${pctRec} % de la moyenne ; avec une lettre dans son grade : S = ${Math.round(PROD_SHARE_RECRUE_TIERS.S * 100)} %, M = ${Math.round(PROD_SHARE_RECRUE_TIERS.M * 100)} %, X = ${Math.round(PROD_SHARE_RECRUE_TIERS.X * 100)} %. Les ${d.O} autres se partagent le reste à égalité (${pctOther} % de la moyenne chacun).<br>
+      Part due : une recrue a droit à ${pctRec} % de la moyenne ; avec une lettre dans son grade : S = ${Math.round(PROD_SHARE_RECRUE_TIERS.S * 100)} %, M = ${Math.round(PROD_SHARE_RECRUE_TIERS.M * 100)} %, X = ${Math.round(PROD_SHARE_RECRUE_TIERS.X * 100)} %. Hors recrues : un chasseur a droit à ${(d.roleCoef.C * 100).toFixed(0)} % de la moyenne de l'alliance (+25 %), un grenier à ${(d.roleCoef.G * 100).toFixed(0)} % (+10 %) ; les passeurs se partagent le reste (${pctOther} % de la moyenne chacun).<br>
       Colonies : une colonie reverse ${d.colonyLinks.length ? "" : "(aucune détectée) "}une part de sa production à son parent${d.colonyLinks.length ? " (" + d.colonyLinks.map((c) => esc(c.colony) + " → " + esc(c.parent) + " " + prodFmtPct(c.pct * 100, false)).join(", ") + ")" : ""} ; le total de l'alliance ne change pas, seule la production nette de chacun change.<br>
       Partage = production nette 24 h − part due : positif, le joueur donne ; négatif, il reçoit.${d.oldestAt ? `<br>Lecture la plus ancienne : ${esc(prodFmtAge(d.now - d.oldestAt))}. ✅ = TDC lu en direct sur cette page.` : ""}</div>`;
 
