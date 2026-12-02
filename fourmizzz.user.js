@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.9.2-worker
+// @version      0.9.3-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.9.2-worker";
+  const SCRIPT_VERSION = "0.9.3-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -74,7 +74,9 @@
     statsBubbleOpen: "fmz_stats_bubble_open_v1",
     playersBubbleOpen: "fmz_players_bubble_open_v1",
     bubbleSections: "fmz_global_bubble_sections_v1",
-    remoteVersionCache: "fmz_remote_version_cache_v1"
+    remoteVersionCache: "fmz_remote_version_cache_v1",
+    notesCache: "fmz_notes_cache_v1",
+    notesSeen: "fmz_notes_seen_v1"
   };
 
   const DEFAULT_DEV_USER = "DEADKAT";
@@ -8517,6 +8519,352 @@
     el.innerHTML = buildMembersOrdersHtml(now);
   }
 
+  // ---------- Notes importantes (publiées par DEADKAT, lues par tous les membres) ----------
+  const NOTES_AUTHOR = "DEADKAT";
+  const NOTES_BOX_ID = "fmz-notes-box";
+  const NOTES_BANNER_ID = "fmz-notes-banner";
+  const NOTES_POLL_MS = 3 * 60 * 1000;
+  const NOTES_CACHE_FRESH_MS = 60 * 1000;
+  const NOTES_FORUM_URL = "/alliance.php?forum_menu";
+  let notesState = { notes: [], fetchedAt: 0, busy: false, error: "", info: "" };
+  let notesNewIds = {};
+  let notesSeenTimer = null;
+  let notesDraft = "";
+  let notesStylesDone = false;
+
+  function notesIsAuthor() {
+    return hasStoredDevUser() && samePseudo(getDevUser(), NOTES_AUTHOR);
+  }
+
+  function notesReadSeen() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.notesSeen);
+      if (raw === null) return null;
+      const arr = JSON.parse(raw);
+      return Array.isArray(arr) ? arr : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function notesWriteSeen(ids) {
+    try { localStorage.setItem(STORAGE_KEYS.notesSeen, JSON.stringify(ids.slice(-200))); } catch (e) {}
+  }
+
+  function notesLoadCache() {
+    try {
+      const c = JSON.parse(localStorage.getItem(STORAGE_KEYS.notesCache) || "null");
+      if (c && Array.isArray(c.notes)) {
+        notesState.notes = c.notes;
+        notesState.fetchedAt = Number(c.fetchedAt) || 0;
+      }
+    } catch (e) {}
+  }
+
+  function notesSaveCache() {
+    try {
+      localStorage.setItem(STORAGE_KEYS.notesCache, JSON.stringify({ notes: notesState.notes, fetchedAt: notesState.fetchedAt }));
+    } catch (e) {}
+  }
+
+  // Notes pas encore vues par ce navigateur. Premier lancement : on considère l'existant comme déjà connu (pas d'avalanche d'alertes).
+  function notesUnseen() {
+    const seen = notesReadSeen();
+    if (seen === null) {
+      if (notesState.fetchedAt > 0) notesWriteSeen(notesState.notes.map((n) => n.id));
+      return [];
+    }
+    return notesState.notes.filter((n) => n && n.id && !seen.includes(n.id));
+  }
+
+  function notesMarkAllSeen() {
+    const seen = notesReadSeen() || [];
+    const merged = Array.from(new Set(seen.concat(notesState.notes.map((n) => n.id))));
+    notesWriteSeen(merged);
+    renderNotesBanner();
+  }
+
+  async function notesRequest(method, body) {
+    const baseUrl = String(WORKER_CONFIG.endpoint || "").replace(/\/+$/, "");
+    if (!WORKER_CONFIG.enabled || !baseUrl) return { ok: false, error: "Synchro désactivée" };
+    let token = await ensureWorkerToken(baseUrl, false);
+    if (!token) return { ok: false, error: "Connexion requise (bouton 🔐 Connexion)" };
+    const url = `${baseUrl}/api/notes`;
+    let res = await httpJsonRequest(method, url, body, token);
+    if (!res.ok && res.status === 401) {
+      setStoredToken("");
+      token = await ensureWorkerToken(baseUrl, true);
+      if (token) res = await httpJsonRequest(method, url, body, token);
+    }
+    return res;
+  }
+
+  function notesApply(list) {
+    notesState.notes = (Array.isArray(list) ? list : []).filter((n) => n && n.id && n.text);
+    notesState.fetchedAt = Date.now();
+    notesSaveCache();
+  }
+
+  async function fetchNotes(force = false) {
+    if (notesState.busy) return;
+    if (!force && Date.now() - notesState.fetchedAt < NOTES_CACHE_FRESH_MS) return;
+    notesState.busy = true;
+    try {
+      const res = await notesRequest("GET");
+      if (res.ok && res.data && Array.isArray(res.data.notes)) {
+        notesApply(res.data.notes);
+        notesState.error = "";
+      } else if (!res.ok && res.status !== 401) {
+        notesState.error = res.error || "";
+      }
+    } catch (e) {}
+    notesState.busy = false;
+    renderNotesBanner();
+    setupNotesBoard();
+  }
+
+  async function publishNote(text) {
+    const clean = String(text || "").trim();
+    if (!clean) { notesState.error = "Écris une note avant de publier."; notesState.info = ""; setupNotesBoard(true); return; }
+    if (notesState.busy) return;
+    notesState.busy = true; notesState.error = ""; notesState.info = ""; setupNotesBoard(true);
+    const res = await notesRequest("POST", { action: "add", text: clean });
+    notesState.busy = false;
+    if (res.ok && res.data && Array.isArray(res.data.notes)) {
+      notesApply(res.data.notes);
+      notesDraft = "";
+      notesState.info = "Note publiée ✓";
+      notesMarkAllSeen();
+    } else {
+      notesState.error = res.error || "Échec de la publication";
+    }
+    setupNotesBoard(true);
+  }
+
+  async function deleteNote(id) {
+    if (notesState.busy || !id) return;
+    notesState.busy = true; notesState.error = ""; notesState.info = ""; setupNotesBoard(true);
+    const res = await notesRequest("POST", { action: "delete", id });
+    notesState.busy = false;
+    if (res.ok && res.data && Array.isArray(res.data.notes)) {
+      notesApply(res.data.notes);
+      notesState.info = "Note supprimée ✓";
+    } else {
+      notesState.error = res.error || "Échec de la suppression";
+    }
+    renderNotesBanner();
+    setupNotesBoard(true);
+  }
+
+  function notesFormatDate(ts) {
+    try {
+      return new Date(Number(ts)).toLocaleString("fr-FR", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+    } catch (e) {
+      return "";
+    }
+  }
+
+  function notesTextHtml(text) {
+    return esc(text)
+      .replace(/https?:\/\/[^\s<>]+?(?=&quot;|&#39;|&lt;|&gt;|\s|$)/g, (u) => `<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`)
+      .replace(/\n/g, "<br>");
+  }
+
+  function ensureNotesStyles() {
+    if (notesStylesDone || document.getElementById("fmz-notes-style")) { notesStylesDone = true; return; }
+    const st = document.createElement("style");
+    st.id = "fmz-notes-style";
+    st.textContent = `
+      #${NOTES_BOX_ID}{display:block;clear:both;box-sizing:border-box;width:calc(100% - 16px);margin:14px 8px 10px;padding:10px;background:#efe3b4;border:2px solid #8a6a1f;border-radius:8px;color:#2b2208;font-size:14px;line-height:1.4;text-align:left}
+      #${NOTES_BOX_ID} .fmz-nt-head{font-weight:700;font-size:15px;margin-bottom:8px;font-variant:small-caps}
+      #${NOTES_BOX_ID} .fmz-nt-sub{font-weight:400;font-size:11px;opacity:.7;margin-left:6px;font-variant:normal}
+      #${NOTES_BOX_ID} .fmz-nt-item{background:#fbf5da;border:1px solid #b99a4a;border-radius:6px;padding:8px 10px;margin-top:8px;word-break:break-word}
+      #${NOTES_BOX_ID} .fmz-nt-item.new{border-color:#c0392b;box-shadow:0 0 0 2px rgba(192,57,43,.25)}
+      #${NOTES_BOX_ID} .fmz-nt-meta{display:flex;align-items:center;gap:6px;font-size:11px;opacity:.8;margin-bottom:4px}
+      #${NOTES_BOX_ID} .fmz-nt-new{background:#c0392b;color:#fff;border-radius:999px;padding:1px 7px;font-weight:700;font-size:10px}
+      #${NOTES_BOX_ID} .fmz-nt-del{margin-left:auto;background:none;border:1px solid #b99a4a;border-radius:4px;cursor:pointer;padding:1px 6px;font-size:12px}
+      #${NOTES_BOX_ID} textarea{box-sizing:border-box;width:100%;min-height:70px;padding:6px;border:1px solid #8a6a1f;border-radius:6px;font:inherit;background:#fffdf1;color:#2b2208;resize:vertical}
+      #${NOTES_BOX_ID} .fmz-nt-pub{margin-top:6px;padding:6px 14px;background:#8a6a1f;color:#fff;border:0;border-radius:6px;font-weight:700;cursor:pointer}
+      #${NOTES_BOX_ID} .fmz-nt-pub[disabled],#${NOTES_BOX_ID} .fmz-nt-del[disabled]{opacity:.5;cursor:default}
+      #${NOTES_BOX_ID} .fmz-nt-status{font-size:12px;margin-top:6px;min-height:14px}
+      #${NOTES_BOX_ID} .fmz-nt-status.err{color:#b00020}
+      #${NOTES_BOX_ID} .fmz-nt-status.ok{color:#1b6b2f}
+      #${NOTES_BOX_ID} .fmz-nt-empty{opacity:.7;font-style:italic;margin-top:6px}
+      #${NOTES_BANNER_ID}{position:fixed;left:8px;right:8px;top:8px;z-index:2147482000;max-width:460px;margin:0 auto;box-sizing:border-box;display:flex;align-items:center;gap:8px;padding:9px 10px;background:#7a1f14;color:#fff;border:2px solid #ffd27a;border-radius:10px;box-shadow:0 4px 18px rgba(0,0,0,.45);font:600 13px/1.3 system-ui,sans-serif;animation:fmzNotesPop .35s ease-out}
+      #${NOTES_BANNER_ID} .fmz-nb-txt{flex:1;min-width:0}
+      #${NOTES_BANNER_ID} .fmz-nb-prev{display:block;font-weight:400;font-size:12px;opacity:.9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+      #${NOTES_BANNER_ID} button{border:0;border-radius:6px;padding:6px 10px;font:700 12px system-ui,sans-serif;cursor:pointer}
+      #${NOTES_BANNER_ID} .fmz-nb-see{background:#ffd27a;color:#3a2600}
+      #${NOTES_BANNER_ID} .fmz-nb-x{background:rgba(255,255,255,.18);color:#fff}
+      @keyframes fmzNotesPop{from{transform:translateY(-14px);opacity:0}to{transform:none;opacity:1}}
+    `;
+    (document.head || document.documentElement).appendChild(st);
+    notesStylesDone = true;
+  }
+
+  // Bandeau d'alerte (toutes les pages Fourmizzz) tant qu'il y a une note non vue
+  function renderNotesBanner() {
+    if (!document.body) return;
+    const unseen = notesUnseen();
+    let el = document.getElementById(NOTES_BANNER_ID);
+    if (!unseen.length) {
+      if (el) el.remove();
+      return;
+    }
+    ensureNotesStyles();
+    const latest = unseen[0];
+    const title = unseen.length > 1 ? `📌 ${unseen.length} nouvelles notes de ${NOTES_AUTHOR}` : `📌 Nouvelle note de ${NOTES_AUTHOR}`;
+    const sig = unseen.map((n) => n.id).join("|");
+    if (el && el.dataset.sig === sig) return;
+    if (!el) {
+      el = document.createElement("div");
+      el.id = NOTES_BANNER_ID;
+      el.setAttribute("role", "alert");
+      el.addEventListener("click", (ev) => {
+        const t = ev.target;
+        if (!t || !t.closest) return;
+        if (t.closest(".fmz-nb-x")) {
+          notesMarkAllSeen();
+        } else if (t.closest(".fmz-nb-see")) {
+          const box = document.getElementById(NOTES_BOX_ID);
+          if (IS_FORUM && box) {
+            box.scrollIntoView({ behavior: "smooth", block: "center" });
+            notesMarkAllSeen();
+          } else {
+            window.location.href = NOTES_FORUM_URL;
+          }
+        }
+      });
+      document.body.appendChild(el);
+    }
+    el.dataset.sig = sig;
+    const preview = String(latest.text || "").replace(/\s+/g, " ").slice(0, 120);
+    el.innerHTML = `<div class="fmz-nb-txt">${esc(title)}<span class="fmz-nb-prev">${esc(preview)}</span></div><button class="fmz-nb-see" type="button">Voir</button><button class="fmz-nb-x" type="button" title="Marquer comme lu">✕</button>`;
+  }
+
+  function notesFindAnchorContainer() {
+    const tabs = Array.from(document.querySelectorAll("a")).filter(
+      (a) => !(a.closest && a.closest("#fmz-gb-root, #fmz-gb-left-dock")) && /^g[eé]n[eé]ral$/i.test((a.textContent || "").trim())
+    );
+    if (tabs.length) {
+      const last = tabs[tabs.length - 1];
+      if (last.parentElement && last.parentElement !== document.documentElement) return { parent: last.parentElement, after: null };
+    }
+    const tables = Array.from(document.querySelectorAll("table")).filter((t) => !(t.closest && t.closest("#fmz-gb-root, #fmz-gb-left-dock")));
+    if (tables.length) {
+      const t = tables[tables.length - 1];
+      return { parent: t.parentNode, after: t };
+    }
+    return { parent: document.body, after: null };
+  }
+
+  // Encart en bas de la page forum
+  function setupNotesBoard(forceRender = false) {
+    if (!IS_FORUM || !document.body) return;
+    ensureNotesStyles();
+    const isAuthor = notesIsAuthor();
+    let box = document.getElementById(NOTES_BOX_ID);
+    let created = false;
+    if (!box) {
+      box = document.createElement("div");
+      box.id = NOTES_BOX_ID;
+      box.addEventListener("click", (ev) => {
+        const t = ev.target;
+        if (!t || !t.closest) return;
+        if (t.closest(".fmz-nt-pub")) {
+          const ta = box.querySelector("textarea");
+          publishNote(ta ? ta.value : "");
+        } else if (t.closest(".fmz-nt-del")) {
+          const id = t.closest(".fmz-nt-del").getAttribute("data-id");
+          if (id && window.confirm("Supprimer cette note pour tout le monde ?")) deleteNote(id);
+        }
+      });
+      box.addEventListener("input", (ev) => {
+        if (ev.target && ev.target.tagName === "TEXTAREA") notesDraft = ev.target.value;
+      });
+      created = true;
+    }
+    // (Re)place l'encart tout en bas du forum s'il n'y est pas ou si Fourmizzz l'a retiré
+    if (created || !document.body.contains(box)) {
+      const a = notesFindAnchorContainer();
+      if (a.after) a.parent.insertBefore(box, a.after.nextSibling);
+      else a.parent.appendChild(box);
+    } else {
+      const a = notesFindAnchorContainer();
+      if (!a.after && a.parent !== box.parentNode) a.parent.appendChild(box);
+    }
+
+    const unseenIds = notesUnseen().map((n) => n.id);
+    unseenIds.forEach((id) => { notesNewIds[id] = true; });
+
+    const sig = JSON.stringify([notesState.notes.map((n) => n.id), isAuthor, notesState.busy, notesState.error, notesState.info, Object.keys(notesNewIds)]);
+    if (!created && !forceRender && box.dataset.sig === sig) {
+      scheduleNotesSeen();
+      return;
+    }
+    box.dataset.sig = sig;
+
+    // Le champ de saisie n'est reconstruit que si nécessaire, pour ne pas perdre le texte ni le focus
+    let composer = box.querySelector(".fmz-nt-composer");
+    if (isAuthor && !composer) {
+      const head = box.querySelector(".fmz-nt-head");
+      composer = document.createElement("div");
+      composer.className = "fmz-nt-composer";
+      composer.innerHTML = `<textarea maxlength="2000" placeholder="Écris une note ou un message important pour l'alliance…"></textarea><button class="fmz-nt-pub" type="button">📌 Publier</button>`;
+      if (head) head.insertAdjacentElement("afterend", composer);
+      else box.prepend(composer);
+      composer.querySelector("textarea").value = notesDraft;
+    } else if (!isAuthor && composer) {
+      composer.remove();
+      composer = null;
+    }
+    if (composer) {
+      const ta = composer.querySelector("textarea");
+      if (ta && document.activeElement !== ta && ta.value !== notesDraft) ta.value = notesDraft;
+      const btn = composer.querySelector(".fmz-nt-pub");
+      if (btn) btn.disabled = notesState.busy;
+    }
+
+    const items = notesState.notes.map((n) => {
+      const isNew = !!notesNewIds[n.id];
+      return `<div class="fmz-nt-item${isNew ? " new" : ""}">
+        <div class="fmz-nt-meta">${isNew ? '<span class="fmz-nt-new">NOUVEAU</span>' : ""}<span>${esc(n.author || NOTES_AUTHOR)} · ${esc(notesFormatDate(n.createdAt))}</span>${isAuthor ? `<button class="fmz-nt-del" type="button" data-id="${esc(n.id)}" title="Supprimer" ${notesState.busy ? "disabled" : ""}>🗑</button>` : ""}</div>
+        <div class="fmz-nt-text">${notesTextHtml(n.text)}</div>
+      </div>`;
+    }).join("");
+    const statusCls = notesState.error ? "err" : (notesState.info ? "ok" : "");
+    const statusTxt = notesState.error || notesState.info || (notesState.busy ? "…" : "");
+
+    let head = box.querySelector(".fmz-nt-head");
+    if (!head) {
+      box.innerHTML = `<div class="fmz-nt-head">📌 Notes &amp; messages importants<span class="fmz-nt-sub">publiés par ${esc(NOTES_AUTHOR)}</span></div><div class="fmz-nt-status"></div><div class="fmz-nt-list"></div>`;
+      if (composer) box.querySelector(".fmz-nt-head").insertAdjacentElement("afterend", composer);
+    }
+    const st = box.querySelector(".fmz-nt-status");
+    if (st) { st.className = "fmz-nt-status " + statusCls; st.textContent = statusTxt; }
+    const list = box.querySelector(".fmz-nt-list");
+    if (list) list.innerHTML = items || `<div class="fmz-nt-empty">Aucune note pour le moment.</div>`;
+    scheduleNotesSeen();
+  }
+
+  // Les notes affichées sur la page forum sont considérées comme lues après quelques secondes
+  function scheduleNotesSeen() {
+    if (notesSeenTimer || !notesUnseen().length) return;
+    notesSeenTimer = setTimeout(() => {
+      notesSeenTimer = null;
+      if (document.getElementById(NOTES_BOX_ID) && !document.hidden) notesMarkAllSeen();
+      else scheduleNotesSeen();
+    }, 4000);
+  }
+
+  function startNotes() {
+    notesLoadCache();
+    renderNotesBanner();
+    setupNotesBoard();
+    fetchNotes(IS_FORUM);
+    setInterval(() => { if (!document.hidden) fetchNotes(false); }, NOTES_POLL_MS);
+  }
+
   function runPageTick() {
     if (!document.body) return;
     removeLegacyRessourcesPanel();
@@ -8543,6 +8891,7 @@
     if (IS_REINE) scrapeReinePage();
     if (IS_FORUM) {
       scanForumMovements();
+      try { setupNotesBoard(); } catch (e) {}
     }
     scrapeAllianceMembersTdc();
     applyMemberRanks();
@@ -8591,6 +8940,7 @@
         try { flushPendingOrderOps(); } catch (e) {}
       }, 3000);
       setTimeout(maybeAutoOpenAuth, 1200);
+      try { startNotes(); } catch (e) {}
       setTimeout(() => refreshMembersInBackground(false), 4000);
       setInterval(() => { if (!document.hidden) refreshMembersInBackground(false); }, 2 * 60 * 1000);
       setTimeout(() => tryStartGuide(0), 3500);
