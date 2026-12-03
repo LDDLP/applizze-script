@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.9.99-worker
+// @version      1.0.0
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.9.99-worker";
+  const SCRIPT_VERSION = "1.0.0";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -8551,7 +8551,7 @@
       const k = normalizePseudo(name);
       if (!k || byKey.has(k)) return;
       const c = getPlayerCoordinates(name);
-      if (c) byKey.set(k, { name: playerDisplayName(name), x: c.x, y: c.y });
+      if (c) byKey.set(k, { name: playerDisplayName(name), x: c.x, y: c.y, rank: rankOf(name), tdc: getPlayerTdc(name) });
     };
     DEFAULT_PLAYERS.forEach((p) => addPlayer(p.name));
     (rosterState.players || []).forEach((p) => addPlayer(p.pseudo));
@@ -8571,7 +8571,7 @@
       const to = coordOf(null, a.targetPseudo || a.target);
       if (!from || !to) { unlocated++; return; }
       const start = Number(a.detectedAt || a.startAt || 0) || now;
-      moves.push({ kind: "attack", from, to, start, end: Number(a.arrivalAt), label: `${from.name} → ${to.name}` });
+      moves.push({ kind: "attack", from, to, start, end: Number(a.arrivalAt), label: `${from.name} → ${to.name}`, key: "m:attack|" + normalizePseudo(from.name) + ">" + normalizePseudo(to.name) + "|" + Number(a.arrivalAt) });
     });
     readCleanTimedArray(STORAGE_KEYS.movements, now).forEach((m) => {
       if (!m || m.type !== "convoy" || !(Number(m.arrivalAt) > now)) return;
@@ -8582,7 +8582,7 @@
       const end = Number(m.arrivalAt);
       const start = Number(m.startAt || 0) || end - Math.max(1, Number(m.duration || 0)) * 1000;
       const qty = [m.wood ? formatNumber(m.wood) + " 🪵" : "", m.apples ? formatNumber(m.apples) + " 🍎" : ""].filter(Boolean).join(" ");
-      moves.push({ kind: "convoy", from, to, start, end, label: `${from.name} → ${to.name}${qty ? " (" + qty + ")" : ""}` });
+      moves.push({ kind: "convoy", from, to, start, end, qty, label: `${from.name} → ${to.name}${qty ? " (" + qty + ")" : ""}`, key: "m:convoy|" + normalizePseudo(from.name) + ">" + normalizePseudo(to.name) + "|" + end });
     });
     forumMapData = { at: now, players: Array.from(byKey.values()), moves, unlocated };
   }
@@ -8726,6 +8726,10 @@
     c.width = Math.round(W * dpr); c.height = Math.round(H * dpr);
     const g = c.getContext("2d");
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const tc = document.createElement("canvas");
+    tc.width = c.width; tc.height = c.height;
+    const tg = tc.getContext("2d");
+    tg.setTransform(dpr, 0, 0, dpr, 0, 0);
     let seed = 20261203;
     const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
     const far = (x, y, d) => A.every((q) => Math.hypot(q.x - x, q.y - y) > d);
@@ -8767,7 +8771,7 @@
     };
 
     // chemins de terre : réseau (arbre couvrant minimal) qui relie chaque colonie à sa plus proche voisine
-    const paths = [], pathPts = [];
+    const paths = [], pathPts = [], edges = [];
     if (A.length > 1) {
       const used = A.map((_, i) => i === 0);
       const dist = A.map((q) => Math.hypot(q.x - A[0].x, q.y - A[0].y));
@@ -8788,7 +8792,8 @@
             samples.push(p); pathPts.push(p);
           }
           paths.push({ a, b, cp, samples });
-        }
+          edges.push({ i: from[best], j: best, samples });
+        } else edges.push({ i: from[best], j: best, samples: [a, b] });
         for (let i = 0; i < A.length; i++) if (!used[i]) {
           const d = Math.hypot(A[i].x - b.x, A[i].y - b.y);
           if (d < dist[i]) { dist[i] = d; from[i] = best; }
@@ -8812,8 +8817,6 @@
       hills.push({ x, y, rx, ry });
     }
     hills.forEach((h) => {
-      g.fillStyle = "rgba(20,60,20,.16)";
-      g.beginPath(); g.ellipse(h.x + h.rx * 0.18, h.y + h.ry * 0.28, h.rx, h.ry, 0, 0, Math.PI * 2); g.fill();
       const hg = g.createRadialGradient(h.x - h.rx * 0.3, h.y - h.ry * 0.45, 2, h.x, h.y, h.rx);
       hg.addColorStop(0, "#b4dd7c"); hg.addColorStop(1, "#78b24c");
       g.fillStyle = hg; g.beginPath(); g.ellipse(h.x, h.y, h.rx, h.ry, 0, 0, Math.PI * 2); g.fill();
@@ -8976,41 +8979,49 @@
       if (okTree(x, y, 24)) { trees.push({ x, y, sz, pine }); n++; }
     }
     trees.sort((t1, t2) => t1.y - t2.y).forEach((t) => {
-      g.fillStyle = "rgba(0,0,0,.2)";
-      g.beginPath(); g.ellipse(t.x + t.sz * 0.35, t.y + 1, t.sz * 0.8, t.sz * 0.28, 0, 0, Math.PI * 2); g.fill();
-      g.fillStyle = "#6b4423"; g.fillRect(t.x - t.sz * 0.12, t.y - t.sz * 0.6, t.sz * 0.24, t.sz * 0.65);
+      tg.fillStyle = "#6b4423"; tg.fillRect(t.x - t.sz * 0.12, t.y - t.sz * 0.6, t.sz * 0.24, t.sz * 0.65);
       if (t.pine) {
         [["#1f6b3a", 0], ["#278049", 0.35], ["#2f9558", 0.7]].forEach((l, i) => {
           const w = t.sz * (0.95 - i * 0.2), top = t.y - t.sz * (1.0 + l[1] + 0.0), bot = t.y - t.sz * (0.35 + l[1]);
-          g.fillStyle = l[0];
-          g.beginPath(); g.moveTo(t.x, top - t.sz * 0.5); g.lineTo(t.x + w, bot); g.lineTo(t.x - w, bot); g.closePath(); g.fill();
+          tg.fillStyle = l[0];
+          tg.beginPath(); tg.moveTo(t.x, top - t.sz * 0.5); tg.lineTo(t.x + w, bot); tg.lineTo(t.x - w, bot); tg.closePath(); tg.fill();
         });
       } else {
-        g.fillStyle = "#2f7d32"; g.beginPath(); g.arc(t.x, t.y - t.sz * 1.05, t.sz * 0.85, 0, Math.PI * 2); g.fill();
-        g.beginPath(); g.arc(t.x - t.sz * 0.5, t.y - t.sz * 0.75, t.sz * 0.6, 0, Math.PI * 2); g.fill();
-        g.beginPath(); g.arc(t.x + t.sz * 0.5, t.y - t.sz * 0.75, t.sz * 0.6, 0, Math.PI * 2); g.fill();
-        g.fillStyle = "rgba(170,230,110,.55)"; g.beginPath(); g.arc(t.x - t.sz * 0.25, t.y - t.sz * 1.3, t.sz * 0.4, 0, Math.PI * 2); g.fill();
+        tg.fillStyle = "#2f7d32"; tg.beginPath(); tg.arc(t.x, t.y - t.sz * 1.05, t.sz * 0.85, 0, Math.PI * 2); tg.fill();
+        tg.beginPath(); tg.arc(t.x - t.sz * 0.5, t.y - t.sz * 0.75, t.sz * 0.6, 0, Math.PI * 2); tg.fill();
+        tg.beginPath(); tg.arc(t.x + t.sz * 0.5, t.y - t.sz * 0.75, t.sz * 0.6, 0, Math.PI * 2); tg.fill();
+        tg.fillStyle = "rgba(170,230,110,.55)"; tg.beginPath(); tg.arc(t.x - t.sz * 0.25, t.y - t.sz * 1.3, t.sz * 0.4, 0, Math.PI * 2); tg.fill();
       }
     });
 
-    const vg = g.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.4, W / 2, H / 2, Math.max(W, H) * 0.75);
+    const vg = tg.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.4, W / 2, H / 2, Math.max(W, H) * 0.75);
     vg.addColorStop(0, "rgba(0,0,0,0)"); vg.addColorStop(1, "rgba(20,60,20,.28)");
-    g.fillStyle = vg; g.fillRect(0, 0, W, H);
+    tg.fillStyle = vg; tg.fillRect(0, 0, W, H);
 
     // brume légère sur les bords
     [[0, 0, 0, 56], [0, H, 0, H - 56], [0, 0, 56, 0], [W, 0, W - 56, 0]].forEach((m) => {
-      const mg = g.createLinearGradient(m[0], m[1], m[2], m[3]);
+      const mg = tg.createLinearGradient(m[0], m[1], m[2], m[3]);
       mg.addColorStop(0, "rgba(238,246,232,.42)"); mg.addColorStop(1, "rgba(238,246,232,0)");
-      g.fillStyle = mg; g.fillRect(0, 0, W, H);
+      tg.fillStyle = mg; tg.fillRect(0, 0, W, H);
     });
     for (let i = 0; i < 6; i++) {
       const x = rnd() * W, y = rnd() < 0.5 ? rnd() * 44 : H - rnd() * 44;
-      const fg = g.createRadialGradient(x, y, 2, x, y, 60);
+      const fg = tg.createRadialGradient(x, y, 2, x, y, 60);
       fg.addColorStop(0, "rgba(255,255,255,.2)"); fg.addColorStop(1, "rgba(255,255,255,0)");
-      g.fillStyle = fg; g.fillRect(x - 60, y - 60, 120, 120);
+      tg.fillStyle = fg; tg.fillRect(x - 60, y - 60, 120, 120);
     }
 
-    forumMapBgCache = { key, canvas: c, frame: forumMapMakeFrame(W, H, dpr, grid, proj), ponds };
+    // brins d'herbe animés (dessinés à chaque image, loin des arbres, de l'eau et des chemins)
+    const blades = [];
+    const maxBlades = Math.round(W * H / 3200);
+    for (let tries = 0; tries < 1200 && blades.length < maxBlades; tries++) {
+      const x = 20 + rnd() * (W - 40), y = 24 + rnd() * (H - 40 - RW), h = 5 + rnd() * 5;
+      if (inPond(x, y, 6) || pathNear(x, y, 6)) continue;
+      if (trees.some((t) => Math.hypot(t.x - x, t.y - y) < t.sz * 1.2)) continue;
+      blades.push({ x, y, h, ph: rnd() * Math.PI * 2, c: rnd() > 0.5 ? 0 : 1 });
+    }
+
+    forumMapBgCache = { key, canvas: c, treeCanvas: tc, frame: forumMapMakeFrame(W, H, dpr, grid, proj), ponds, river, hills, trees, groves, blades, A, edges };
     return forumMapBgCache;
   }
 
@@ -9041,6 +9052,356 @@
     });
   }
 
+  // ---------- Logos des joueurs, rangs, vue (zoom / déplacement), météo ----------
+  const FORUM_MAP_WEATHER_KEY = "fmz_forum_map_weather_v1";
+  const FORUM_MAP_RING_COLORS = { G: "#00c957", P: "#ff8c00", C: "#ff2400", R: "#8b8b8b" };
+  const FORUM_MAP_LOGOS = {
+    peps: ["🥤"], blue: ["🐶", "💙"], legrotteuh: ["🪨"], deadkat: ["🐱", "💀"], arktik: ["🧊"],
+    ange: ["👼"], disco: ["🪩"], roiscorpion: ["🦂"], plume: ["🪶"]
+  };
+  const FORUM_MAP_LOGO_POOL = ["🐜", "🐞", "🦋", "🐝", "🪲", "🐌", "🦗", "🍄", "🌻", "🍀", "🦊", "🐻", "🦉", "🐸", "🐢", "🦔", "🐙", "🦁", "🐺", "🦅"];
+  const forumMapView = { s: 1, tx: 0, ty: 0, W: 0, H: 0, hover: null, sel: null, weather: "auto", hit: { colonies: [], moves: [], buttons: [] } };
+  try { forumMapView.weather = localStorage.getItem(FORUM_MAP_WEATHER_KEY) || "auto"; } catch (e) {}
+
+  function forumMapLogo(name) {
+    const k = normalizePseudo(name);
+    if (FORUM_MAP_LOGOS[k]) return FORUM_MAP_LOGOS[k];
+    if (k.indexOf("spartiate") === 0) return ["⚔️"];
+    let h = 0;
+    for (let i = 0; i < k.length; i++) h = (h * 31 + k.charCodeAt(i)) >>> 0;
+    return [FORUM_MAP_LOGO_POOL[h % FORUM_MAP_LOGO_POOL.length]];
+  }
+
+  function forumMapClampView(W, H) {
+    const v = forumMapView;
+    v.s = Math.max(1, Math.min(3, v.s));
+    v.tx = Math.min(0, Math.max(W - W * v.s, v.tx));
+    v.ty = Math.min(0, Math.max(H - H * v.s, v.ty));
+  }
+
+  function forumMapZoomAt(sx, sy, factor) {
+    const v = forumMapView;
+    const ns = Math.max(1, Math.min(3, v.s * factor)), k = ns / v.s;
+    v.tx = sx - (sx - v.tx) * k; v.ty = sy - (sy - v.ty) * k; v.s = ns;
+    forumMapClampView(v.W, v.H);
+  }
+
+  // Météo : « auto » est la même pour tout le monde à une heure donnée (pluie rare, brouillard le matin)
+  function forumMapWeather() {
+    const m = forumMapView.weather;
+    if (m === "clear" || m === "rain" || m === "fog") return m;
+    const d = new Date(), h = d.getHours() + d.getMinutes() / 60;
+    let x = ((d.getFullYear() * 372 + d.getMonth() * 31 + d.getDate()) * 8 + Math.floor(h / 3)) >>> 0;
+    x = (x * 2654435761) >>> 0;
+    const r = ((x ^ (x >>> 13)) >>> 0) / 4294967296;
+    if (r < 0.16) return "rain";
+    if (h >= 5.5 && h < 10 && r < 0.5) return "fog";
+    return "clear";
+  }
+
+  function forumMapFmtDur(ms) {
+    const s = Math.max(0, Math.round(ms / 1000));
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+    if (h) return `${h} h ${String(m).padStart(2, "0")} min`;
+    if (m) return `${m} min ${String(sec).padStart(2, "0")} s`;
+    return `${sec} s`;
+  }
+
+  function forumMapRoundRect(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  // ---------- Effets animés ----------
+  function forumMapDrawWater(ctx, bg, now, dl) {
+    const a = 0.3 + 0.7 * dl.light;
+    if (bg.river) {
+      const p = bg.river.pts, hw = bg.river.hw;
+      [[0, [5, 15], 0.4, 1.3, 45], [-0.42, [3, 11], 0.26, 1, 70], [0.42, [3, 13], 0.26, 1, 58]].forEach((L) => {
+        ctx.save();
+        ctx.setLineDash(L[1]); ctx.lineDashOffset = -(now / L[4]);
+        ctx.strokeStyle = `rgba(255,255,255,${(L[2] * a).toFixed(3)})`; ctx.lineWidth = L[3];
+        ctx.beginPath();
+        for (let i = 0; i < p.length; i++) {
+          const q0 = p[Math.max(0, i - 1)], q1 = p[Math.min(p.length - 1, i + 1)];
+          const dx = q1.x - q0.x, dy = q1.y - q0.y, len = Math.hypot(dx, dy) || 1;
+          const x = p[i].x - (dy / len) * hw * L[0], y = p[i].y + (dx / len) * hw * L[0];
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        ctx.restore();
+      });
+    }
+    (bg.ponds || []).forEach((o, i) => {
+      for (let j = 0; j < 2; j++) {
+        const ph = ((now / 2600) + j * 0.5 + i * 0.23) % 1;
+        ctx.strokeStyle = `rgba(255,255,255,${((1 - ph) * 0.32 * a).toFixed(3)})`; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.ellipse(o.cx, o.cy, o.rx * 0.75 * ph + 3, o.ry * 0.75 * ph + 2, 0, 0, Math.PI * 2); ctx.stroke();
+      }
+      for (let k = 0; k < 3; k++) {
+        const x = o.cx + Math.cos(i * 2.1 + k * 2.4) * o.rx * 0.5, y = o.cy + Math.sin(i * 1.3 + k * 2.4) * o.ry * 0.5;
+        const al = Math.max(0, Math.sin(now / 500 + k * 2 + i)) * 0.8 * a;
+        if (al < 0.05) continue;
+        ctx.strokeStyle = `rgba(255,255,255,${al.toFixed(3)})`; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(x - 2.5, y); ctx.lineTo(x + 2.5, y); ctx.moveTo(x, y - 2.5); ctx.lineTo(x, y + 2.5); ctx.stroke();
+      }
+    });
+  }
+
+  function forumMapDrawBlades(ctx, bg, now) {
+    if (!bg.blades || !bg.blades.length) return;
+    ctx.lineWidth = 1;
+    [["rgba(46,110,40,.6)", 0], ["rgba(200,240,130,.6)", 1]].forEach((cc) => {
+      ctx.strokeStyle = cc[0]; ctx.beginPath();
+      bg.blades.forEach((b) => {
+        if (b.c !== cc[1]) return;
+        const sw = Math.sin(now / 650 + b.ph + b.x * 0.04) * 2.4;
+        ctx.moveTo(b.x, b.y); ctx.lineTo(b.x - 2 + sw * 0.7, b.y - b.h);
+        ctx.moveTo(b.x, b.y); ctx.lineTo(b.x + sw, b.y - b.h - 1);
+        ctx.moveTo(b.x, b.y); ctx.lineTo(b.x + 2 + sw * 0.7, b.y - b.h);
+      });
+      ctx.stroke();
+    });
+  }
+
+  // Ombres des arbres et des collines : orientées et allongées selon l'heure (soleil à l'est le matin, à l'ouest le soir)
+  function forumMapSunCos() {
+    const d = new Date(), h = d.getHours() + d.getMinutes() / 60;
+    return Math.cos(Math.PI * Math.max(0, Math.min(1, (h - 6) / 12)));
+  }
+
+  function forumMapDrawShadows(ctx, bg, dl, W, H, c) {
+    ctx.fillStyle = `rgba(0,0,0,${(0.06 + 0.16 * dl.light).toFixed(3)})`;
+    (bg.trees || []).forEach((tr) => {
+      ctx.beginPath();
+      ctx.ellipse(tr.x - c * tr.sz * 0.55, tr.y + 1, tr.sz * (0.7 + 0.5 * Math.abs(c)), tr.sz * 0.28, 0, 0, Math.PI * 2);
+      ctx.fill();
+    });
+    (bg.hills || []).forEach((hl) => {
+      ctx.save();
+      ctx.beginPath(); ctx.rect(0, 0, W, H); ctx.moveTo(hl.x + hl.rx, hl.y); ctx.ellipse(hl.x, hl.y, hl.rx, hl.ry, 0, 0, Math.PI * 2);
+      ctx.clip("evenodd");
+      ctx.fillStyle = `rgba(20,60,20,${(0.05 + 0.13 * dl.light).toFixed(3)})`;
+      ctx.beginPath(); ctx.ellipse(hl.x - c * hl.rx * 0.28, hl.y + hl.ry * 0.22, hl.rx, hl.ry, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    });
+  }
+
+  function forumMapDrawStars(ctx, W, H, now, night) {
+    const vis = Math.min(1, (night - 0.3) / 0.7);
+    if (vis <= 0) return;
+    for (let i = 0; i < 70; i++) {
+      const fx = Math.sin(i * 12.9898) * 43758.5453, fy = Math.sin(i * 78.233) * 12345.6789;
+      const x = (fx - Math.floor(fx)) * W, y = (fy - Math.floor(fy)) * H;
+      const tw = 0.5 + 0.5 * Math.sin(now / (400 + (i % 7) * 130) + i);
+      ctx.fillStyle = `rgba(255,255,230,${(vis * (0.25 + 0.6 * tw)).toFixed(3)})`;
+      const r = 0.6 + (i % 3) * 0.4;
+      ctx.fillRect(x - r / 2, y - r / 2, r, r);
+    }
+  }
+
+  function forumMapDrawFireflies(ctx, bg, now, night) {
+    const vis = Math.min(1, (night - 0.3) / 0.7);
+    if (vis <= 0 || !bg.groves) return;
+    ctx.save(); ctx.globalCompositeOperation = "lighter";
+    bg.groves.forEach((q, gi) => {
+      for (let k = 0; k < 4; k++) {
+        const ang = now / (1800 + k * 400) + k * 1.7 + gi, rr = q.r * (0.45 + 0.35 * Math.sin(now / 2300 + k));
+        const x = q.x + Math.cos(ang) * rr, y = q.y + Math.sin(ang * 1.3) * rr * 0.7;
+        const al = (0.5 + 0.5 * Math.sin(now / 300 + k * 2 + gi)) * vis;
+        const gl = ctx.createRadialGradient(x, y, 0, x, y, 7);
+        gl.addColorStop(0, `rgba(230,255,130,${al.toFixed(3)})`); gl.addColorStop(1, "rgba(230,255,130,0)");
+        ctx.fillStyle = gl; ctx.fillRect(x - 7, y - 7, 14, 14);
+      }
+    });
+    ctx.restore();
+  }
+
+  function forumMapDrawRain(ctx, W, H, now) {
+    ctx.fillStyle = "rgba(40,60,90,.16)"; ctx.fillRect(0, 0, W, H);
+    const n = Math.round(W * H / 4500);
+    ctx.strokeStyle = "rgba(210,230,255,.45)"; ctx.lineWidth = 1; ctx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const sp = 0.55 + (i % 5) * 0.07;
+      const y = ((i * 61.3) + now * sp) % (H + 30) - 15;
+      const x = ((i * 137.508) % W + y * 0.25 + W) % W;
+      ctx.moveTo(x - 2.5, y - 9); ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+
+  function forumMapDrawFog(ctx, W, H, now) {
+    ctx.fillStyle = "rgba(235,242,238,.16)"; ctx.fillRect(0, 0, W, H);
+    for (let i = 0; i < 6; i++) {
+      const x = ((now / (90 + i * 20) + i * W / 6) % (W + 300)) - 150;
+      const y = H * (0.12 + 0.15 * i) + Math.sin(now / 4000 + i) * 20;
+      const gl = ctx.createRadialGradient(x, y, 10, x, y, 170);
+      gl.addColorStop(0, "rgba(240,246,242,.30)"); gl.addColorStop(1, "rgba(240,246,242,0)");
+      ctx.fillStyle = gl; ctx.fillRect(x - 170, y - 170, 340, 340);
+    }
+  }
+
+  // ---------- Colonies (médaillon + logo + anneau de rang + bannière) ----------
+  function forumMapDrawColony(ctx, p, X, Y, k, isMe, focus, sunC) {
+    const col = (p.rank && FORUM_MAP_RING_COLORS[p.rank.t]) || "#8a6a3a";
+    const logo = forumMapLogo(p.name);
+    ctx.save(); ctx.translate(X, Y); ctx.scale(k, k);
+    ctx.fillStyle = "rgba(0,0,0,.22)";
+    ctx.beginPath(); ctx.ellipse(-sunC * 6, 16, 14, 5, 0, 0, Math.PI * 2); ctx.fill();
+    if (isMe) {
+      ctx.fillStyle = "rgba(250,204,21,.45)"; ctx.strokeStyle = "#ca8a04"; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(0, 0, 21, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    }
+    if (focus) {
+      ctx.strokeStyle = "rgba(255,255,255,.9)"; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(0, 0, 19, 0, Math.PI * 2); ctx.stroke();
+    }
+    const mg = ctx.createRadialGradient(-4, -5, 2, 0, 0, 15);
+    mg.addColorStop(0, "#fffaf0"); mg.addColorStop(1, "#eadba8");
+    ctx.fillStyle = mg; ctx.beginPath(); ctx.arc(0, 0, 14, 0, Math.PI * 2); ctx.fill();
+    ctx.lineWidth = 3.2; ctx.strokeStyle = col; ctx.stroke();
+    ctx.lineWidth = 1; ctx.strokeStyle = "rgba(60,35,10,.55)";
+    ctx.beginPath(); ctx.arc(0, 0, 15.9, 0, Math.PI * 2); ctx.stroke();
+    ctx.font = "16px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillStyle = "#000";
+    ctx.fillText(logo[0], 0, 1);
+    if (logo[1]) {
+      ctx.fillStyle = "rgba(255,255,255,.9)"; ctx.beginPath(); ctx.arc(10, 10, 6, 0, Math.PI * 2); ctx.fill();
+      ctx.font = "9px sans-serif"; ctx.fillStyle = "#000"; ctx.fillText(logo[1], 10, 10.5);
+    }
+    ctx.font = "bold 10.5px sans-serif";
+    const w = ctx.measureText(p.name).width + 12;
+    forumMapRoundRect(ctx, -w / 2, 20, w, 15, 7);
+    ctx.fillStyle = "rgba(255,248,220,.94)"; ctx.fill();
+    ctx.lineWidth = 1.4; ctx.strokeStyle = col; ctx.stroke();
+    ctx.fillStyle = "#1f2a14"; ctx.textBaseline = "middle"; ctx.fillText(p.name, 0, 28);
+    ctx.restore();
+  }
+
+  // ---------- Interface : boutons, infobulle ----------
+  function forumMapDrawControls(ctx, W, H, hit) {
+    const x = W - FORUM_MAP_RING - 18;
+    const wIcon = { auto: "🌦️", clear: "☀️", rain: "🌧️", fog: "🌫️" }[forumMapView.weather] || "🌦️";
+    [["zin", "+"], ["zout", "−"], ["zreset", "⟲"], ["weather", wIcon]].forEach((b, i) => {
+      const y = FORUM_MAP_RING + 20 + i * 30;
+      ctx.fillStyle = "rgba(243,233,198,.92)"; ctx.strokeStyle = "#7a5230"; ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.arc(x, y, 12, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = "#3b2a14"; ctx.font = (i < 3 ? "bold 16px" : "13px") + " sans-serif";
+      ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(b[1], x, y + (i < 3 ? 1 : 0));
+      hit.buttons.push({ id: b[0], x, y, r: 13 });
+    });
+  }
+
+  function forumMapDrawPanel(ctx, W, H, now) {
+    const v = forumMapView, key = v.sel || v.hover;
+    if (!key) return;
+    let lines = null, ax = 0, ay = 0;
+    if (key.charAt(0) === "c") {
+      const c = v.hit.colonies.find((q) => q.key === key);
+      if (!c) { if (v.sel === key) v.sel = null; return; }
+      const p = c.p, r = p.rank;
+      ax = c.sx; ay = c.sy;
+      lines = [{ t: p.name + (r ? "  ·  " + RANK_LABELS[r.t] + (r.t === "G" || r.t === "P" ? " " + r.tag : "") : ""), b: true }];
+      if (p.tdc) lines.push({ t: "TDC : " + formatNumber(p.tdc) });
+      lines.push({ t: `Coordonnées : ${p.x}, ${p.y}` });
+      const nk = normalizePseudo(p.name);
+      const att = forumMapData.moves.filter((m) => m.kind === "attack" && normalizePseudo(m.to.name) === nk);
+      if (att.length) lines.push({ t: `⚠️ ${att.length} attaque${att.length > 1 ? "s" : ""} en route (arrivée dans ${forumMapFmtDur(Math.min.apply(null, att.map((m) => m.end)) - now)})` });
+      const cv = forumMapData.moves.filter((m) => m.kind === "convoy" && normalizePseudo(m.to.name) === nk);
+      if (cv.length) lines.push({ t: `🪵 ${cv.length} convoi${cv.length > 1 ? "s" : ""} en route` });
+    } else {
+      const m = v.hit.moves.find((q) => q.key === key);
+      if (!m) { if (v.sel === key) v.sel = null; return; }
+      const mv = m.mv;
+      ax = m.sx; ay = m.sy;
+      lines = [{ t: `${mv.kind === "attack" ? FORUM_MAP_ICONS.attack : FORUM_MAP_ICONS.convoy} ${mv.from.name} → ${mv.to.name}`, b: true },
+        { t: `Arrivée dans ${forumMapFmtDur(mv.end - now)}` }];
+      if (mv.qty) lines.push({ t: "Cargaison : " + mv.qty });
+    }
+    let tw = 0;
+    lines.forEach((l) => { ctx.font = (l.b ? "bold " : "") + "11px sans-serif"; tw = Math.max(tw, ctx.measureText(l.t).width); });
+    const w = tw + 18, h = 10 + lines.length * 16, lim = FORUM_MAP_RING + 4;
+    let x = ax + 16, y = ay + 12;
+    if (x + w > W - lim) x = ax - w - 16;
+    if (y + h > H - lim) y = ay - h - 12;
+    x = Math.max(lim, x); y = Math.max(lim, y);
+    ctx.save();
+    ctx.shadowColor = "rgba(0,0,0,.35)"; ctx.shadowBlur = 8;
+    forumMapRoundRect(ctx, x, y, w, h, 7);
+    ctx.fillStyle = "rgba(253,246,222,.97)"; ctx.fill();
+    ctx.restore();
+    forumMapRoundRect(ctx, x, y, w, h, 7);
+    ctx.lineWidth = 1.5; ctx.strokeStyle = "#5b3a1e"; ctx.stroke();
+    ctx.fillStyle = "#3b2a14"; ctx.textAlign = "left"; ctx.textBaseline = "middle";
+    lines.forEach((l, i) => { ctx.font = (l.b ? "bold " : "") + "11px sans-serif"; ctx.fillText(l.t, x + 9, y + 13 + i * 16); });
+  }
+
+  function forumMapHitTest(x, y) {
+    const hit = forumMapView.hit;
+    for (const b of hit.buttons) if (Math.hypot(b.x - x, b.y - y) <= b.r) return { kind: "btn", id: b.id };
+    for (const c of hit.colonies) if (Math.hypot(c.sx - x, c.sy - y) <= c.r) return { kind: "c", key: c.key };
+    for (const m of hit.moves) {
+      if (Math.hypot(m.sx - x, m.sy - y) <= 14) return { kind: "m", key: m.key };
+      if (m.pts.some((q) => Math.hypot(q[0] - x, q[1] - y) <= 7)) return { kind: "m", key: m.key };
+    }
+    return null;
+  }
+
+  // Itinéraire entre deux colonies en suivant les chemins de terre (réseau en arbre : un seul trajet possible)
+  function forumMapRoute(bg, i, j) {
+    if (!bg.routes) bg.routes = new Map();
+    const key = i + ">" + j;
+    if (bg.routes.has(key)) return bg.routes.get(key);
+    let pts = null;
+    if (i >= 0 && j >= 0 && i !== j && bg.edges && bg.edges.length) {
+      if (!bg.adj) {
+        bg.adj = new Map();
+        bg.edges.forEach((e) => {
+          if (!bg.adj.has(e.i)) bg.adj.set(e.i, []);
+          if (!bg.adj.has(e.j)) bg.adj.set(e.j, []);
+          bg.adj.get(e.i).push({ to: e.j, e, fwd: true });
+          bg.adj.get(e.j).push({ to: e.i, e, fwd: false });
+        });
+      }
+      const prev = new Map([[i, null]]);
+      const queue = [i];
+      while (queue.length && !prev.has(j)) {
+        const u = queue.shift();
+        (bg.adj.get(u) || []).forEach((st) => { if (!prev.has(st.to)) { prev.set(st.to, { from: u, st }); queue.push(st.to); } });
+      }
+      if (prev.has(j)) {
+        const steps = [];
+        for (let u = j; prev.get(u); u = prev.get(u).from) steps.push(prev.get(u).st);
+        steps.reverse();
+        pts = [];
+        steps.forEach((st) => {
+          const sm = st.fwd ? st.e.samples : st.e.samples.slice().reverse();
+          sm.forEach((q) => pts.push([q.x, q.y]));
+        });
+      }
+    }
+    let route = null;
+    if (pts && pts.length > 1) {
+      const cum = [0];
+      for (let k = 1; k < pts.length; k++) cum.push(cum[k - 1] + Math.hypot(pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1]));
+      route = { pts, cum, len: cum[cum.length - 1] };
+    }
+    bg.routes.set(key, route);
+    return route;
+  }
+
+  function forumMapRouteAt(route, s) {
+    s = Math.max(0, Math.min(route.len, s));
+    let lo = 0, hi = route.cum.length - 1;
+    while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (route.cum[mid] <= s) lo = mid; else hi = mid; }
+    const seg = route.cum[hi] - route.cum[lo] || 1, f = (s - route.cum[lo]) / seg;
+    return [route.pts[lo][0] + (route.pts[hi][0] - route.pts[lo][0]) * f, route.pts[lo][1] + (route.pts[hi][1] - route.pts[lo][1]) * f];
+  }
+
   function forumMapDraw(canvas) {
     const dpr = window.devicePixelRatio || 1;
     const W = canvas.clientWidth || 300;
@@ -9054,6 +9415,12 @@
     ctx.globalAlpha = 1;
     ctx.clearRect(0, 0, W, H);
 
+    const v = forumMapView;
+    v.W = W; v.H = H;
+    forumMapClampView(W, H);
+    const now = Date.now();
+    const kk = 1 / Math.sqrt(v.s);
+
     // projection des colonies
     const pts = forumMapData.players;
     let px = () => 0, py = () => 0;
@@ -9064,7 +9431,7 @@
       pts.forEach((p) => { minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x); minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y); });
       const padX = Math.max(4, (maxX - minX) * 0.03), padY = Math.max(4, (maxY - minY) * 0.03);
       minX -= padX; maxX += padX; minY -= padY; maxY += padY;
-      const m = 54;
+      const m = 64;
       const sc = Math.min((W - 2 * m) / (maxX - minX), (H - 2 * m) / (maxY - minY));
       const ox = (W - sc * (maxX - minX)) / 2, oy = (H - sc * (maxY - minY)) / 2;
       px = (x) => ox + (x - minX) * sc;
@@ -9074,27 +9441,51 @@
     }
 
     const bg = forumMapBackground(W, H, dpr, avoid, proj);
-    ctx.drawImage(bg.canvas, 0, 0, W, H);
-    forumMapStepClouds(W, H);
-
-    // ombres des nuages sur le sol
-    ctx.fillStyle = "rgba(10,40,10,.14)";
-    forumMapClouds.forEach((c) => { forumMapCloudPath(ctx, c, W, H, 26, 34); ctx.fill(); });
-
-    // ambiance jour / nuit selon l'heure réelle
     const dl = forumMapDaylight();
     const night = 1 - dl.light;
+    const wx = forumMapWeather();
+    const sunC = forumMapSunCos();
+    const hit = { colonies: [], moves: [], buttons: [] };
+
+    // 1) sol, eau, herbe, ombres, arbres, ombres des nuages
+    ctx.save(); ctx.translate(v.tx, v.ty); ctx.scale(v.s, v.s);
+    ctx.drawImage(bg.canvas, 0, 0, W, H);
+    forumMapDrawWater(ctx, bg, now, dl);
+    forumMapDrawBlades(ctx, bg, now);
+    forumMapDrawShadows(ctx, bg, dl, W, H, sunC);
+    ctx.drawImage(bg.treeCanvas, 0, 0, W, H);
+    forumMapStepClouds(W, H);
+    ctx.fillStyle = "rgba(10,40,10,.14)";
+    forumMapClouds.forEach((c) => { forumMapCloudPath(ctx, c, W, H, 26, 34); ctx.fill(); });
+    ctx.restore();
+
+    // 2) ambiance jour / nuit selon l'heure réelle, étoiles
     if (night > 0.01) { ctx.fillStyle = `rgba(10,18,52,${(0.52 * night).toFixed(3)})`; ctx.fillRect(0, 0, W, H); }
     if (dl.twilight > 0.01) { ctx.fillStyle = `rgba(255,150,70,${(0.14 * dl.twilight).toFixed(3)})`; ctx.fillRect(0, 0, W, H); }
+    forumMapDrawStars(ctx, W, H, now, night);
 
     if (!pts.length) {
       ctx.fillStyle = "#1f3d1a"; ctx.font = "13px sans-serif"; ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
       ctx.fillText("Aucune coordonnée connue (ouvre la page Membres).", 30, 44);
+      if (wx === "rain") forumMapDrawRain(ctx, W, H, now);
+      if (wx === "fog") forumMapDrawFog(ctx, W, H, now);
       ctx.drawImage(bg.frame, 0, 0, W, H);
+      forumMapDrawControls(ctx, W, H, hit);
+      v.hit = hit;
       return;
     }
 
-    // la nuit, les colonies s'éclairent
+    // 3) pulsations, trajets, colonies
+    const me = normalizePseudo(getDevUser());
+    const attacked = new Map();
+    forumMapData.moves.forEach((mv) => {
+      if (mv.kind !== "attack") return;
+      const k = normalizePseudo(mv.to.name), e = attacked.get(k) || { n: 0 };
+      e.n++; attacked.set(k, e);
+    });
+
+    ctx.save(); ctx.translate(v.tx, v.ty); ctx.scale(v.s, v.s);
+
     if (night > 0.12) {
       ctx.save(); ctx.globalCompositeOperation = "lighter";
       pts.forEach((p) => {
@@ -9105,44 +9496,62 @@
       });
       ctx.restore();
     }
+    forumMapDrawFireflies(ctx, bg, now, night);
 
-    const now = Date.now();
-    forumMapData.moves.forEach((mv) => {
-      const x1 = px(mv.from.x), y1 = py(mv.from.y), x2 = px(mv.to.x), y2 = py(mv.to.y);
-      ctx.setLineDash(mv.kind === "attack" ? [] : [6, 5]);
-      ctx.strokeStyle = "rgba(255,255,255,.6)"; ctx.lineWidth = 4;
-      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
-      ctx.strokeStyle = mv.kind === "attack" ? "#b91c1c" : "#1d4ed8"; ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
-      ctx.setLineDash([]);
-      const t = Math.max(0, Math.min(1, (now - mv.start) / Math.max(1, mv.end - mv.start)));
-      const cx = x1 + (x2 - x1) * t, cy = y1 + (y2 - y1) * t;
-      ctx.font = "18px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-      ctx.fillStyle = "#000";
-      ctx.fillText(mv.kind === "attack" ? FORUM_MAP_ICONS.attack : FORUM_MAP_ICONS.convoy, cx, cy);
-    });
-
-    const me = normalizePseudo(getDevUser());
-    pts.forEach((p) => {
-      const X = px(p.x), Y = py(p.y);
-      if (normalizePseudo(p.name) === me) {
-        ctx.fillStyle = "rgba(250,204,21,.45)"; ctx.strokeStyle = "#ca8a04"; ctx.lineWidth = 2.5;
-        ctx.beginPath(); ctx.arc(X, Y, 14, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    pts.forEach((p) => { // pulsation rouge sur une colonie attaquée (plus marquée si c'est la mienne)
+      const nk = normalizePseudo(p.name);
+      if (!attacked.has(nk)) return;
+      const X = px(p.x), Y = py(p.y), mine = nk === me, per = mine ? 800 : 1300;
+      for (let j = 0; j < (mine ? 2 : 1); j++) {
+        const ph = ((now + j * per / 2) % per) / per;
+        ctx.strokeStyle = `rgba(220,38,38,${((1 - ph) * (mine ? 0.9 : 0.65)).toFixed(3)})`;
+        ctx.lineWidth = (mine ? 3.5 : 2.2) * (1 - ph) + 0.8;
+        ctx.beginPath(); ctx.arc(X, Y, (16 + ph * (mine ? 36 : 24)) * kk, 0, Math.PI * 2); ctx.stroke();
       }
-      ctx.font = "20px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-      ctx.fillStyle = "#000";
-      ctx.fillText(FORUM_MAP_ICONS.colony, X, Y);
-      ctx.font = "bold 11px sans-serif";
-      const lx = Math.max(34, Math.min(W - 34, X)), ly = Y + 19;
-      ctx.lineJoin = "round"; ctx.lineWidth = 3; ctx.strokeStyle = "rgba(255,255,255,.85)";
-      ctx.strokeText(p.name, lx, ly);
-      ctx.fillStyle = "#1f2a14"; ctx.fillText(p.name, lx, ly);
     });
 
-    // nuages translucides par-dessus (plus discrets la nuit), puis le cadre parchemin
+    const nodeIdx = new Map();
+    pts.forEach((p, i) => nodeIdx.set(normalizePseudo(p.name), i));
+    forumMapData.moves.forEach((mv) => { // déplacements le long des chemins de terre (aucun trait tracé), avec traînée
+      const fk = normalizePseudo(mv.from.name), tk = normalizePseudo(mv.to.name);
+      let route = forumMapRoute(bg, nodeIdx.has(fk) ? nodeIdx.get(fk) : -1, nodeIdx.has(tk) ? nodeIdx.get(tk) : -1);
+      if (!route) { // joueur hors réseau : ligne droite invisible
+        const x1 = px(mv.from.x), y1 = py(mv.from.y), x2 = px(mv.to.x), y2 = py(mv.to.y), L = Math.hypot(x2 - x1, y2 - y1);
+        route = { pts: [[x1, y1], [x2, y2]], cum: [0, L], len: L };
+      }
+      const t = Math.max(0, Math.min(1, (now - mv.start) / Math.max(1, mv.end - mv.start)));
+      const s0 = route.len * t;
+      for (let i = 1; i <= 8; i++) { // traînée
+        const ss = s0 - i * 7 * kk;
+        if (ss < 0) break;
+        const q = forumMapRouteAt(route, ss);
+        ctx.fillStyle = (mv.kind === "attack" ? "rgba(220,38,38," : "rgba(37,99,235,") + (0.55 - i * 0.06).toFixed(3) + ")";
+        ctx.beginPath(); ctx.arc(q[0], q[1], Math.max(0.8, (4.2 - i * 0.4) * kk), 0, Math.PI * 2); ctx.fill();
+      }
+      const pos = forumMapRouteAt(route, s0);
+      ctx.font = `${18 * kk}px sans-serif`; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillStyle = "#000";
+      ctx.fillText(mv.kind === "attack" ? FORUM_MAP_ICONS.attack : FORUM_MAP_ICONS.convoy, pos[0], pos[1]);
+      hit.moves.push({ key: mv.key, mv, sx: pos[0] * v.s + v.tx, sy: pos[1] * v.s + v.ty, pts: [] });
+    });
+
+    pts.forEach((p) => {
+      const X = px(p.x), Y = py(p.y), nk = normalizePseudo(p.name), key = "c:" + nk;
+      forumMapDrawColony(ctx, p, X, Y, kk, nk === me, v.sel === key || v.hover === key, sunC);
+      hit.colonies.push({ key, p, sx: X * v.s + v.tx, sy: Y * v.s + v.ty, r: 17 * Math.sqrt(v.s) });
+    });
+
+    // nuages translucides par-dessus (plus discrets la nuit)
     ctx.fillStyle = `rgba(255,255,255,${(0.08 + 0.2 * dl.light).toFixed(3)})`;
     forumMapClouds.forEach((c) => { forumMapCloudPath(ctx, c, W, H, 0, 0); ctx.fill(); });
+    ctx.restore();
+
+    // 4) météo, cadre parchemin, boutons, infobulle
+    if (wx === "rain") forumMapDrawRain(ctx, W, H, now);
+    if (wx === "fog") forumMapDrawFog(ctx, W, H, now);
     ctx.drawImage(bg.frame, 0, 0, W, H);
+    forumMapDrawControls(ctx, W, H, hit);
+    v.hit = hit;
+    forumMapDrawPanel(ctx, W, H, now);
   }
 
   function setupForumMap() {
@@ -9159,8 +9568,8 @@
         <span>🗺️ Carte de l'alliance — temps réel</span><span id="fmz-forum-map-arrow">${open ? "▾" : "▸"}</span>
       </div>
       <div id="fmz-forum-map-body" style="display:${open ? "block" : "none"}">
-        <div style="padding:6px 6px 0"><canvas id="fmz-forum-map-canvas" style="width:100%;height:min(80vh,640px);min-height:440px;display:block;border-radius:8px;border:2px solid #5b3a1e;box-shadow:inset 0 0 0 2px #d9b36a,inset 0 0 14px rgba(0,0,0,.35);box-sizing:border-box"></canvas></div>
-        <div style="padding:8px 12px 10px;display:flex;gap:6px 12px;flex-wrap:wrap"><span>⛰️ colonie</span><span>🐜 attaque</span><span>🪵 convoi</span><span>🟡 moi</span></div>
+        <div style="padding:6px 6px 0"><canvas id="fmz-forum-map-canvas" style="width:100%;height:min(80vh,640px);min-height:440px;display:block;border-radius:8px;border:2px solid #5b3a1e;box-shadow:inset 0 0 0 2px #d9b36a,inset 0 0 14px rgba(0,0,0,.35);box-sizing:border-box;touch-action:pan-y"></canvas></div>
+        <div style="padding:8px 12px 10px;display:flex;gap:6px 12px;flex-wrap:wrap"><span>🟢 grenier</span><span>🟠 passeur</span><span>🔴 chasseur</span><span>⚪ recrue</span><span>🐜 attaque</span><span>🪵 convoi</span><span>🟡 moi</span></div>
       </div>`;
 
     const anchor = Array.from(document.querySelectorAll("a, button, input, span, td, div"))
@@ -9174,6 +9583,8 @@
     const tick = () => {
       if (document.hidden || body.style.display === "none") return;
       if (Date.now() - forumMapData.at > 2000) forumMapCollect();
+      const ta = forumMapView.s > 1 ? "none" : "pan-y"; // zoomé : le doigt déplace la carte au lieu de faire défiler la page
+      if (canvas.style.touchAction !== ta) canvas.style.touchAction = ta;
       forumMapDraw(canvas);
     };
     box.querySelector("#fmz-forum-map-head").addEventListener("click", () => {
@@ -9183,6 +9594,90 @@
       try { localStorage.setItem(FORUM_MAP_OPEN_KEY, nowOpen ? "1" : "0"); } catch (e) {}
       if (nowOpen) { forumMapCollect(); tick(); }
     });
+
+    // zoom / déplacement / infobulle (souris, doigt, pincement)
+    const v = forumMapView;
+    const ptrs = new Map();
+    let drag = null, pinch = null;
+    const loc = (e) => {
+      const r = canvas.getBoundingClientRect();
+      return { x: e.clientX - r.left - canvas.clientLeft, y: e.clientY - r.top - canvas.clientTop };
+    };
+    const onClick = (x, y) => {
+      const h = forumMapHitTest(x, y);
+      if (h && h.kind === "btn") {
+        if (h.id === "zin") forumMapZoomAt(v.W / 2, v.H / 2, 1.35);
+        else if (h.id === "zout") forumMapZoomAt(v.W / 2, v.H / 2, 1 / 1.35);
+        else if (h.id === "zreset") { v.s = 1; v.tx = 0; v.ty = 0; }
+        else if (h.id === "weather") {
+          const modes = ["auto", "clear", "rain", "fog"];
+          v.weather = modes[(modes.indexOf(v.weather) + 1) % modes.length];
+          try { localStorage.setItem(FORUM_MAP_WEATHER_KEY, v.weather); } catch (e) {}
+        }
+        return;
+      }
+      if (h) { const key = h.key; v.sel = v.sel === key ? null : key; }
+      else v.sel = null;
+    };
+    canvas.addEventListener("pointerdown", (e) => {
+      const q = loc(e);
+      ptrs.set(e.pointerId, q);
+      try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+      if (ptrs.size === 1) drag = { sx: q.x, sy: q.y, tx: v.tx, ty: v.ty, moved: false };
+      else if (ptrs.size === 2) {
+        const a = Array.from(ptrs.values());
+        pinch = { d: Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y) || 1 };
+        if (drag) drag.moved = true;
+      }
+    });
+    canvas.addEventListener("pointermove", (e) => {
+      const q = loc(e);
+      if (ptrs.has(e.pointerId)) ptrs.set(e.pointerId, q);
+      if (ptrs.size === 2 && pinch) {
+        const a = Array.from(ptrs.values());
+        const d = Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y) || 1;
+        forumMapZoomAt((a[0].x + a[1].x) / 2, (a[0].y + a[1].y) / 2, d / pinch.d);
+        pinch.d = d;
+        return;
+      }
+      if (drag && ptrs.size === 1) {
+        const dx = q.x - drag.sx, dy = q.y - drag.sy;
+        if (drag.moved || Math.hypot(dx, dy) > 5) {
+          drag.moved = true;
+          if (v.s > 1) { v.tx = drag.tx + dx; v.ty = drag.ty + dy; forumMapClampView(v.W, v.H); canvas.style.cursor = "grabbing"; }
+        }
+        return;
+      }
+      if (e.pointerType === "mouse") {
+        const h = forumMapHitTest(q.x, q.y);
+        v.hover = h && h.kind !== "btn" ? h.key : null;
+        canvas.style.cursor = h ? "pointer" : (v.s > 1 ? "grab" : "default");
+      }
+    });
+    const endPtr = (e, allowClick) => {
+      const q = loc(e);
+      const was = ptrs.has(e.pointerId);
+      ptrs.delete(e.pointerId);
+      try { canvas.releasePointerCapture(e.pointerId); } catch (err) {}
+      if (was && allowClick && drag && !drag.moved && ptrs.size === 0) onClick(q.x, q.y);
+      if (ptrs.size < 2) pinch = null;
+      if (ptrs.size === 0) { drag = null; canvas.style.cursor = "default"; }
+    };
+    canvas.addEventListener("pointerup", (e) => endPtr(e, true));
+    canvas.addEventListener("pointercancel", (e) => endPtr(e, false));
+    canvas.addEventListener("pointerleave", (e) => { if (e.pointerType === "mouse") v.hover = null; });
+    canvas.addEventListener("dblclick", (e) => {
+      const q = loc(e);
+      if (forumMapHitTest(q.x, q.y)) return;
+      if (v.s >= 2.9) { v.s = 1; v.tx = 0; v.ty = 0; } else forumMapZoomAt(q.x, q.y, 1.8);
+    });
+    canvas.addEventListener("wheel", (e) => { // Ctrl + molette : zoom (la molette seule fait défiler la page)
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      const q = loc(e);
+      forumMapZoomAt(q.x, q.y, e.deltaY < 0 ? 1.2 : 1 / 1.2);
+    }, { passive: false });
+
     forumMapCollect(); tick();
     // Animation fluide : requestAnimationFrame (≈60 i/s, se met en pause seule quand l'onglet est caché)
     if (forumMapTimer) cancelAnimationFrame(forumMapTimer);
