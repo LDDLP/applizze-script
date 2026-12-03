@@ -9611,10 +9611,18 @@
     // Placement : EN DESSOUS du cadre du forum (liste des sujets / messages + formulaire de réponse)
     const own = (e) => e.closest && e.closest("#fmz-forum-map, #fmz-gb-root, #fmz-gb-left-dock, #fmz-gb-auth, #fmz-gb-guide");
     const cands = Array.from(document.querySelectorAll("textarea, a, button, input, span, td, div"))
-      .filter((e) => !own(e) && (e.tagName === "TEXTAREA" || (e.children.length === 0 && /^\s*(?:nouveau sujet|r[ée]pondre)\s*$/i.test(e.textContent || e.value || ""))));
-    if (!cands.length && (forumMapPlaceTries = (typeof forumMapPlaceTries === "number" ? forumMapPlaceTries : 0) + 1) < 6) return; // forum pas encore chargé : on réessaie au prochain tick
-    const last = cands.reduce((a, b) => (!a || (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? b : a), null);
-    const host = last && (last.closest("form") || last.closest("table") || last.parentElement);
+      .filter((e) => !own(e) && (e.tagName === "TEXTAREA" || (e.children.length === 0 && /^\s*(?:nouveau sujet|r[ée]pondre|g[ée]n[ée]ral|convois|floods|chasse en cours)\s*$/i.test(e.textContent || e.value || ""))));
+    if (!cands.length && ++forumMapPlaceTries < 6) return; // forum pas encore chargé : on réessaie au prochain tick
+    const first = cands[0] || null;
+    const last = cands.reduce((x, y) => (!x || (x.compareDocumentPosition(y) & Node.DOCUMENT_POSITION_FOLLOWING) ? y : x), null);
+    let host = null;
+    if (first && last && first !== last) {
+      // bloc du bas (menu des catégories / formulaire) : le plus grand ancêtre de « last » qui ne contient pas « first »
+      host = last;
+      while (host.parentElement && !host.parentElement.contains(first)) host = host.parentElement;
+    } else if (last) {
+      host = last.closest("form") || last.closest("table") || last.parentElement;
+    }
     if (host && host.parentNode) host.parentNode.insertBefore(box, host.nextSibling);
     else document.body.appendChild(box);
 
