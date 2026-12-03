@@ -8587,6 +8587,56 @@
     forumMapData = { at: now, players: Array.from(byKey.values()), moves, unlocated };
   }
 
+  let forumMapBgCache = null;
+  // Fond « plaine » : dégradé d'herbe, taches claires/foncées, touffes et fleurs (générés une fois par taille d'écran)
+  function forumMapBackground(W, H, dpr) {
+    const key = W + "x" + H + "@" + dpr;
+    if (forumMapBgCache && forumMapBgCache.key === key) return forumMapBgCache.canvas;
+    const c = document.createElement("canvas");
+    c.width = Math.round(W * dpr); c.height = Math.round(H * dpr);
+    const g = c.getContext("2d");
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    let seed = 20261203;
+    const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+
+    const grad = g.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, "#8cc660");
+    grad.addColorStop(1, "#6aa543");
+    g.fillStyle = grad; g.fillRect(0, 0, W, H);
+
+    // grandes taches d'herbe (clair / foncé)
+    for (let i = 0; i < 26; i++) {
+      const x = rnd() * W, y = rnd() * H, rx = 40 + rnd() * 90, ry = 25 + rnd() * 60;
+      g.fillStyle = rnd() > 0.5 ? "rgba(190,230,120,.18)" : "rgba(40,100,40,.16)";
+      g.beginPath(); g.ellipse(x, y, rx, ry, rnd() * Math.PI, 0, Math.PI * 2); g.fill();
+    }
+    // touffes d'herbe
+    const tufts = Math.round(W * H / 700);
+    for (let i = 0; i < tufts; i++) {
+      const x = rnd() * W, y = rnd() * H, h = 4 + rnd() * 5;
+      g.strokeStyle = rnd() > 0.5 ? "rgba(46,110,40,.55)" : "rgba(200,240,130,.55)";
+      g.lineWidth = 1;
+      g.beginPath();
+      g.moveTo(x, y); g.lineTo(x - 2, y - h);
+      g.moveTo(x, y); g.lineTo(x, y - h - 1);
+      g.moveTo(x, y); g.lineTo(x + 2, y - h);
+      g.stroke();
+    }
+    // petites fleurs
+    const flowers = ["#fde68a", "#ffffff", "#fca5a5", "#c4b5fd"];
+    for (let i = 0; i < Math.round(W * H / 5000); i++) {
+      g.fillStyle = flowers[Math.floor(rnd() * flowers.length)];
+      g.beginPath(); g.arc(rnd() * W, rnd() * H, 1.6, 0, Math.PI * 2); g.fill();
+    }
+    // légère vignette pour fondre les bords
+    const vg = g.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.4, W / 2, H / 2, Math.max(W, H) * 0.75);
+    vg.addColorStop(0, "rgba(0,0,0,0)"); vg.addColorStop(1, "rgba(20,60,20,.28)");
+    g.fillStyle = vg; g.fillRect(0, 0, W, H);
+
+    forumMapBgCache = { key, canvas: c };
+    return c;
+  }
+
   function forumMapDraw(canvas) {
     const dpr = window.devicePixelRatio || 1;
     const W = canvas.clientWidth || 300;
@@ -8598,39 +8648,34 @@
     const ctx = canvas.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, W, H);
-    ctx.fillStyle = "#1b2a1f";
-    ctx.fillRect(0, 0, W, H);
+    ctx.drawImage(forumMapBackground(W, H, dpr), 0, 0, W, H);
 
     const pts = forumMapData.players;
     if (!pts.length) {
-      ctx.fillStyle = "#e5e7eb"; ctx.font = "13px sans-serif";
+      ctx.fillStyle = "#1f3d1a"; ctx.font = "13px sans-serif"; ctx.textAlign = "left";
       ctx.fillText("Aucune coordonnée connue (ouvre la page Membres).", 12, 24);
       return;
     }
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
     pts.forEach((p) => { minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x); minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y); });
-    const padX = Math.max(8, (maxX - minX) * 0.08), padY = Math.max(8, (maxY - minY) * 0.08);
+    const padX = Math.max(4, (maxX - minX) * 0.03), padY = Math.max(4, (maxY - minY) * 0.03);
     minX -= padX; maxX += padX; minY -= padY; maxY += padY;
-    const m = 22;
+    const m = 36;
     const sc = Math.min((W - 2 * m) / (maxX - minX), (H - 2 * m) / (maxY - minY));
     const ox = (W - sc * (maxX - minX)) / 2, oy = (H - sc * (maxY - minY)) / 2;
     const px = (x) => ox + (x - minX) * sc;
     const py = (y) => oy + (y - minY) * sc;
 
-    // grille légère
-    ctx.strokeStyle = "rgba(255,255,255,.07)"; ctx.lineWidth = 1;
-    const step = Math.max(10, Math.round((maxX - minX) / 8 / 10) * 10);
-    for (let gx = Math.ceil(minX / step) * step; gx <= maxX; gx += step) { ctx.beginPath(); ctx.moveTo(px(gx), 0); ctx.lineTo(px(gx), H); ctx.stroke(); }
-    for (let gy = Math.ceil(minY / step) * step; gy <= maxY; gy += step) { ctx.beginPath(); ctx.moveTo(0, py(gy)); ctx.lineTo(W, py(gy)); ctx.stroke(); }
-
     const now = Date.now();
     forumMapData.moves.forEach((mv) => {
       const col = mv.kind === "attack" ? "#ef4444" : "#38bdf8";
       const x1 = px(mv.from.x), y1 = py(mv.from.y), x2 = px(mv.to.x), y2 = py(mv.to.y);
-      ctx.strokeStyle = col; ctx.globalAlpha = 0.45; ctx.lineWidth = 1.5;
-      ctx.setLineDash(mv.kind === "attack" ? [] : [5, 4]);
+      ctx.setLineDash(mv.kind === "attack" ? [] : [6, 5]);
+      ctx.strokeStyle = "rgba(255,255,255,.6)"; ctx.lineWidth = 4;
       ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
-      ctx.setLineDash([]); ctx.globalAlpha = 1;
+      ctx.strokeStyle = mv.kind === "attack" ? "#b91c1c" : "#1d4ed8"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+      ctx.setLineDash([]);
       const t = Math.max(0, Math.min(1, (now - mv.start) / Math.max(1, mv.end - mv.start)));
       const cx = x1 + (x2 - x1) * t, cy = y1 + (y2 - y1) * t;
       ctx.font = "18px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
@@ -8643,25 +8688,18 @@
       const icon = (r && FORUM_MAP_ICONS[r.t]) || FORUM_MAP_ICONS.unknown;
       const X = px(p.x), Y = py(p.y);
       if (normalizePseudo(p.name) === me) {
-        ctx.fillStyle = "rgba(250,204,21,.35)"; ctx.strokeStyle = "#facc15"; ctx.lineWidth = 2;
+        ctx.fillStyle = "rgba(250,204,21,.45)"; ctx.strokeStyle = "#ca8a04"; ctx.lineWidth = 2.5;
         ctx.beginPath(); ctx.arc(X, Y, 14, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
       }
       ctx.font = "20px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
       ctx.fillStyle = "#fff";
       ctx.fillText(icon, X, Y);
-      ctx.font = "11px sans-serif"; ctx.fillStyle = "#f3f4f6";
-      ctx.fillText(p.name, Math.max(30, Math.min(W - 30, X)), Y + 17);
+      ctx.font = "bold 11px sans-serif";
+      const lx = Math.max(30, Math.min(W - 30, X)), ly = Y + 19;
+      ctx.lineJoin = "round"; ctx.lineWidth = 3; ctx.strokeStyle = "rgba(255,255,255,.85)";
+      ctx.strokeText(p.name, lx, ly);
+      ctx.fillStyle = "#1f2a14"; ctx.fillText(p.name, lx, ly);
     });
-  }
-
-  function forumMapLegendHtml() {
-    const now = Date.now();
-    const rows = forumMapData.moves
-      .slice().sort((a, b) => a.end - b.end)
-      .map((mv) => `<div style="display:flex;justify-content:space-between;gap:8px"><span>${mv.kind === "attack" ? FORUM_MAP_ICONS.attack : FORUM_MAP_ICONS.convoy} ${esc(mv.label)}</span><b>${esc(formatDuration((mv.end - now) / 1000))}</b></div>`)
-      .join("");
-    const extra = forumMapData.unlocated ? `<div style="opacity:.7">${forumMapData.unlocated} mouvement(s) non localisé(s) (cible hors alliance ou coordonnées inconnues)</div>` : "";
-    return (rows || `<div style="opacity:.7">Aucun mouvement en cours.</div>`) + extra;
   }
 
   function setupForumMap() {
@@ -8672,15 +8710,14 @@
 
     const box = document.createElement("div");
     box.id = "fmz-forum-map";
-    box.style.cssText = "margin:10px 8px;border:1px solid #3f6212;border-radius:8px;background:#14201a;color:#e5e7eb;font:12px sans-serif;overflow:hidden";
+    box.style.cssText = "margin:10px 8px;border:3px solid #5b3a1e;border-radius:14px;background:#f3e9c6;color:#3b2a14;font:12px sans-serif;overflow:hidden;box-shadow:0 0 0 2px #d9b36a,0 4px 12px rgba(0,0,0,.35)";
     box.innerHTML = `
-      <div id="fmz-forum-map-head" style="display:flex;justify-content:space-between;align-items:center;padding:8px 10px;background:#1f3326;cursor:pointer;font-weight:700">
+      <div id="fmz-forum-map-head" style="display:flex;justify-content:space-between;align-items:center;padding:9px 12px;background:linear-gradient(#7a5230,#5b3a1e);color:#fdf3d0;cursor:pointer;font-weight:700;letter-spacing:.3px">
         <span>🗺️ Carte de l'alliance — temps réel</span><span id="fmz-forum-map-arrow">${open ? "▾" : "▸"}</span>
       </div>
       <div id="fmz-forum-map-body" style="display:${open ? "block" : "none"}">
-        <canvas id="fmz-forum-map-canvas" style="width:100%;height:280px;display:block"></canvas>
-        <div style="padding:6px 10px;display:flex;gap:12px;flex-wrap:wrap"><span>🏭 grenier</span><span>🏗️ passeur</span><span>⛏️ chasseur</span><span>🪺 recrue</span><span>🚛 attaque</span><span>🪵 convoi</span><span>🟡 moi</span></div>
-        <div id="fmz-forum-map-list" style="padding:4px 10px 10px;display:grid;gap:3px"></div>
+        <div style="padding:6px 6px 0"><canvas id="fmz-forum-map-canvas" style="width:100%;height:min(80vh,640px);min-height:440px;display:block;border-radius:8px;border:2px solid #5b3a1e;box-shadow:inset 0 0 0 2px #d9b36a,inset 0 0 14px rgba(0,0,0,.35);box-sizing:border-box"></canvas></div>
+        <div style="padding:8px 12px 10px;display:flex;gap:6px 12px;flex-wrap:wrap"><span>🏭 grenier</span><span>🏗️ passeur</span><span>⛏️ chasseur</span><span>🪺 recrue</span><span>🚛 attaque</span><span>🪵 convoi</span><span>🟡 moi</span></div>
       </div>`;
 
     const anchor = Array.from(document.querySelectorAll("a, button, input, span, td, div"))
@@ -8691,29 +8728,21 @@
 
     const body = box.querySelector("#fmz-forum-map-body");
     const canvas = box.querySelector("#fmz-forum-map-canvas");
-    const list = box.querySelector("#fmz-forum-map-list");
-    let lastHtml = "";
     const tick = () => {
       if (document.hidden || body.style.display === "none") return;
       if (Date.now() - forumMapData.at > 2000) forumMapCollect();
       forumMapDraw(canvas);
-    };
-    const refreshList = () => {
-      if (document.hidden || body.style.display === "none") return;
-      const html = forumMapLegendHtml();
-      if (html !== lastHtml) { lastHtml = html; list.innerHTML = html; }
     };
     box.querySelector("#fmz-forum-map-head").addEventListener("click", () => {
       const nowOpen = body.style.display === "none";
       body.style.display = nowOpen ? "block" : "none";
       box.querySelector("#fmz-forum-map-arrow").textContent = nowOpen ? "▾" : "▸";
       try { localStorage.setItem(FORUM_MAP_OPEN_KEY, nowOpen ? "1" : "0"); } catch (e) {}
-      if (nowOpen) { forumMapCollect(); tick(); refreshList(); }
+      if (nowOpen) { forumMapCollect(); tick(); }
     });
-    forumMapCollect(); tick(); refreshList();
+    forumMapCollect(); tick();
     if (forumMapTimer) clearInterval(forumMapTimer);
     forumMapTimer = setInterval(() => { tick(); }, 500);
-    setInterval(refreshList, 5000);
   }
 
   function runPageTick() {
