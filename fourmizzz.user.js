@@ -9062,7 +9062,7 @@
       g.fillStyle = fg; g.fillRect(x - 60, y - 60, 120, 120);
     }
 
-    forumMapBgCache = { key, canvas: c, frame: forumMapMakeFrame(W, H, dpr, grid, proj), ponds, paths, routes: new Map() };
+    forumMapBgCache = { key, canvas: c, frame: forumMapMakeFrame(W, H, dpr, grid, proj), ponds, paths, routes: new Map(), lanes: new Map() };
     return forumMapBgCache;
   }
 
@@ -9201,6 +9201,7 @@
         }
       }
     }
+    if (route) route.key = key;
     bg.routes.set(key, route);
     return route;
   }
@@ -9216,7 +9217,7 @@
   // Fourmi vectorielle (regarde vers +x, puis pivotée) : pattes qui marchent, bûche ou pomme portée
   function forumMapDrawAnt(ctx, x, y, ang, phase, col, carry, sc) {
     ctx.save(); ctx.translate(x, y); ctx.rotate(ang);
-    if (sc < 1) { ctx.scale(sc, sc); ctx.globalAlpha = Math.max(0.2, sc); }
+    if (sc < 1) { ctx.scale(sc, sc); ctx.globalAlpha *= Math.max(0.2, sc); }
     ctx.lineCap = "round"; ctx.strokeStyle = col; ctx.lineWidth = 0.9;
     for (let i = 0; i < 3; i++) for (let s = -1; s <= 1; s += 2) {
       const sw = Math.sin(phase + ((i + (s > 0 ? 1 : 0)) % 2) * Math.PI) * 1.5;
@@ -9246,24 +9247,24 @@
   }
 
   // Piste de phéromones (reflet qui s'estompe, plus marqué sur les tronçons fréquentés) + traces de pas
-  function forumMapDrawTrail(ctx, rt, upto, rgb, fade, tr) {
+  function forumMapDrawTrail(ctx, rt, upto, rgb, fade, tr, k) {
     if (rt.straight || upto < 6 || fade <= 0.02) return;
     const tint = rgb === "185,28,28" ? "255,176,150" : "165,205,255";
     ctx.save(); ctx.lineCap = "round"; ctx.lineWidth = 3.2;
     for (let s = 0; s < upto; s += 12) {
       const s1 = Math.min(upto, s + 12);
       const pf = 0.7 + 0.15 * Math.min(3, tr.get(forumMapEdgeAt(rt, (s + s1) / 2)) || 0);
-      const a = fade * pf * 0.55 * Math.exp(-(upto - s) / 110);
+      const a = k * fade * pf * 0.5 * Math.exp(-(upto - s) / (110 * (0.5 + 0.5 * k)));
       if (a < 0.02) continue;
       const p0 = forumMapPointAtLen(rt, s), p1 = forumMapPointAtLen(rt, s1);
       ctx.strokeStyle = `rgba(${tint},${a.toFixed(3)})`;
       ctx.beginPath(); ctx.moveTo(p0.x, p0.y); ctx.lineTo(p1.x, p1.y); ctx.stroke();
     }
-    for (let s = 4, k = 0; s < upto; s += 7, k++) {
-      const a = fade * 0.5 * Math.exp(-(upto - s) / 170);
+    for (let s = 4, n = 0; s < upto; s += 7, n++) {
+      const a = k * fade * 0.45 * Math.exp(-(upto - s) / (170 * (0.5 + 0.5 * k)));
       if (a < 0.03) continue;
       const q = forumMapPointAtLen(rt, s), ang = forumMapHeadingAtLen(rt, s) + Math.PI / 2;
-      const side = (k % 2 ? 1 : -1) * 1.7;
+      const side = (n % 2 ? 1 : -1) * 1.7;
       ctx.fillStyle = `rgba(88,58,28,${a.toFixed(3)})`;
       ctx.beginPath(); ctx.arc(q.x + Math.cos(ang) * side, q.y + Math.sin(ang) * side, 0.85, 0, Math.PI * 2); ctx.fill();
     }
@@ -9272,6 +9273,25 @@
 
   let forumMapTrails = new Map();
   let forumMapTrailsKey = "";
+  let forumMapSel = null; // { kind: "colony" | "move", k, label }
+  let forumMapHit = { colonies: [], moves: [] };
+
+  // Décale un itinéraire sur le côté (voie parallèle) ; le décalage s'efface près des colonies
+  function forumMapLaneRoute(bg, rt, off) {
+    if (!off || rt.straight || !rt.key) return rt;
+    const key = rt.key + "#" + off;
+    if (bg.lanes.has(key)) return bg.lanes.get(key);
+    const n = rt.pts.length;
+    const pts = rt.pts.map((p, i) => {
+      const a = rt.pts[Math.max(0, i - 2)], b = rt.pts[Math.min(n - 1, i + 2)];
+      const h = Math.atan2(b.y - a.y, b.x - a.x) + Math.PI / 2;
+      const t = Math.max(0, Math.min(1, rt.len[i] / 16, (rt.total - rt.len[i]) / 16));
+      return { x: p.x + Math.cos(h) * off * t, y: p.y + Math.sin(h) * off * t };
+    });
+    const r = { ...rt, pts };
+    bg.lanes.set(key, r);
+    return r;
+  }
 
   function forumMapPill(ctx, x, y, text, rgb) {
     ctx.font = "bold 10px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
@@ -9360,13 +9380,39 @@
 
     const now = Date.now();
     if (forumMapTrailsKey !== bg.key) { forumMapTrails.clear(); forumMapTrailsKey = bg.key; }
+    forumMapHit = { colonies: [], moves: [] };
+    const meKey = normalizePseudo(getDevUser());
     const antCount = (n, fb) => (n > 0 ? Math.max(1, Math.min(3, 1 + Math.floor(Math.log10(n + 1) / 2.2))) : fb);
     const labels = [];
-    const drawn = [];
+
+    const cand = [];
     forumMapData.moves.forEach((mv) => {
       if (!forumMapFilter[mv.kind]) return;
-      let rt = forumMapRoute(bg, pts, mv.from.name, mv.to.name);
-      if (!rt) rt = forumMapMakeRoute([{ x: px(mv.from.x), y: py(mv.from.y) }, { x: px(mv.to.x), y: py(mv.to.y) }], true, []);
+      cand.push({ mv, rt: forumMapRoute(bg, pts, mv.from.name, mv.to.name), key: `${mv.kind}|${mv.from.name}>${mv.to.name}|${mv.start}` });
+    });
+    if (forumMapSel && forumMapSel.kind === "move" && !cand.some((c) => c.key === forumMapSel.k)) forumMapSel = null;
+
+    // voies parallèles : deux déplacements qui partagent un tronçon ne se superposent plus
+    const laneOf = new Map(), assigned = [];
+    cand.filter((c) => c.rt).sort((u, v) => (u.key < v.key ? -1 : 1)).forEach((c) => {
+      const edges = c.rt.edges.map((e) => e.ei);
+      const used = new Set();
+      assigned.forEach((o) => { if (o.edges.some((e) => edges.includes(e))) used.add(o.lane); });
+      const lane = [0, 1, -1, 2, -2, 3, -3, 4, -4].find((l) => !used.has(l));
+      laneOf.set(c.key, lane === undefined ? 0 : lane);
+      assigned.push({ edges, lane: lane === undefined ? 0 : lane });
+    });
+
+    const isHl = (mv, key) => !forumMapSel ? false
+      : forumMapSel.kind === "move" ? key === forumMapSel.k
+        : (normalizePseudo(mv.from.name) === forumMapSel.k || normalizePseudo(mv.to.name) === forumMapSel.k);
+
+    const drawn = [];
+    cand.forEach((c) => {
+      const mv = c.mv;
+      const rt = c.rt
+        ? forumMapLaneRoute(bg, c.rt, (laneOf.get(c.key) || 0) * 3.4)
+        : forumMapMakeRoute([{ x: px(mv.from.x), y: py(mv.from.y) }, { x: px(mv.to.x), y: py(mv.to.y) }], true, []);
       const frac = Math.max(0, Math.min(1, (now - mv.start) / Math.max(1, mv.end - mv.start)));
       const rgb = mv.kind === "attack" ? "185,28,28" : "29,78,216";
       const n = antCount(mv.size, 2);
@@ -9393,57 +9439,57 @@
       const head = ants.length ? ants.reduce((m, q) => (q.d > m.d ? q : m)) : null;
       const upto = tail ? tail.d : (frac >= 0.5 ? rt.total : 0);
       const leadLen = forumMapLenAtFrac(rt, Math.min(1, frac * ext));
-      drawn.push({ mv, rt, frac, rgb, ants, tail, head, upto, leadLen });
+      const hl = isHl(mv, c.key);
+      const mine = normalizePseudo(mv.from.name) === meKey || normalizePseudo(mv.to.name) === meKey;
+      drawn.push({ mv, key: c.key, rt, frac, rgb, ants, tail, head, upto, leadLen, hl, dim: !!forumMapSel && !hl, mine });
+      forumMapHit.moves.push({ key: c.key, pts: rt.pts, label: `${mv.from.name} → ${mv.to.name}` });
     });
 
     // mémoire des pistes : une piste continue de s'estomper un moment après l'arrivée
     const activeKeys = new Set();
     drawn.forEach((dm) => {
-      const k = `${dm.mv.kind}|${dm.mv.from.name}>${dm.mv.to.name}|${dm.mv.start}`;
-      activeKeys.add(k);
-      forumMapTrails.set(k, { rt: dm.rt, rgb: dm.rgb, kind: dm.mv.kind, seen: now });
+      activeKeys.add(dm.key);
+      forumMapTrails.set(dm.key, { rt: dm.rt, rgb: dm.rgb, kind: dm.mv.kind, seen: now });
     });
     const ghosts = [];
     Array.from(forumMapTrails.entries()).forEach(([k, e]) => {
       if (activeKeys.has(k)) return;
       const age = now - e.seen;
       if (age > 45000 || !forumMapFilter[e.kind] || e.rt.straight) { forumMapTrails.delete(k); return; }
-      ghosts.push({ rt: e.rt, rgb: e.rgb, fade: 1 - age / 45000 });
+      if (!forumMapSel) ghosts.push({ rt: e.rt, rgb: e.rgb, fade: 1 - age / 45000 });
     });
 
-    // trafic : tronçons utilisés par plusieurs déplacements (ou récemment) s'épaississent et s'échauffent
+    // trafic : sert à renforcer les pistes sur les tronçons fréquentés et à compter les déplacements simultanés
     const tr = new Map(), ta = new Map();
     drawn.forEach(({ rt }) => rt.edges.forEach((e) => {
       tr.set(e.ei, (tr.get(e.ei) || 0) + 1); ta.set(e.ei, (ta.get(e.ei) || 0) + 1);
     }));
     ghosts.forEach(({ rt, fade }) => rt.edges.forEach((e) => tr.set(e.ei, (tr.get(e.ei) || 0) + fade * 0.8)));
-    tr.forEach((t, ei) => {
-      const e = bg.paths[ei];
-      if (!e || t < 1.5) return;
-      const tt = Math.min(t, 5);
-      ctx.save(); ctx.lineCap = "round"; ctx.lineJoin = "round";
-      ctx.strokeStyle = `rgba(245,158,11,${(0.1 + 0.07 * tt).toFixed(3)})`; ctx.lineWidth = 7 + tt * 2.2;
-      ctx.beginPath(); e.samples.forEach((q, i) => (i ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y))); ctx.stroke();
-      ctx.restore();
-      if ((ta.get(ei) || 0) >= 3) { const m = e.samples[30]; labels.push({ x: m.x, y: m.y - 12, text: "×" + ta.get(ei), rgb: "217,119,6" }); }
-    });
+    if (!forumMapSel) {
+      ta.forEach((t, ei) => {
+        const e = bg.paths[ei];
+        if (e && t >= 3) { const m = e.samples[30]; labels.push({ x: m.x, y: m.y - 12, text: "×" + t, rgb: "217,119,6" }); }
+      });
+    }
 
-    // pistes de phéromones + traces de pas
-    ghosts.forEach((gh) => forumMapDrawTrail(ctx, gh.rt, gh.rt.total, gh.rgb, gh.fade, tr));
-    drawn.forEach((dm) => forumMapDrawTrail(ctx, dm.rt, dm.upto, dm.rgb, 1, tr));
+    // pistes de phéromones + traces de pas (plus discrètes quand il y a beaucoup de déplacements)
+    const kN = Math.max(0.3, Math.min(1, 1.15 - 0.1 * drawn.length));
+    ghosts.forEach((gh) => forumMapDrawTrail(ctx, gh.rt, gh.rt.total, gh.rgb, gh.fade, tr, kN));
+    drawn.forEach((dm) => { if (!dm.dim) forumMapDrawTrail(ctx, dm.rt, dm.upto, dm.rgb, 1, tr, forumMapSel ? 1 : kN); });
 
-    // chemin emprunté : fait = plein, reste à parcourir = pointillés animés + chevrons dans le sens du trajet
-    drawn.forEach(({ rt, rgb, leadLen }) => {
+    // un seul trait fin par déplacement : fait = plein, reste = pointillés ; chevrons seulement sur les mis en avant
+    drawn.forEach(({ rt, rgb, leadLen, hl, dim, mine }) => {
       if (rt.straight || rt.total <= 0) return;
+      const focus = !dim && (hl || (mine && !forumMapSel));
       ctx.save(); ctx.lineCap = "round"; ctx.lineJoin = "round";
-      ctx.strokeStyle = "rgba(255,255,255,.25)"; ctx.lineWidth = 8; forumMapStrokeRoute(ctx, rt, 0, rt.total);
-      ctx.strokeStyle = `rgba(${rgb},.16)`; ctx.lineWidth = 5; forumMapStrokeRoute(ctx, rt, 0, rt.total);
-      ctx.strokeStyle = `rgba(${rgb},.85)`; ctx.lineWidth = 2.6; forumMapStrokeRoute(ctx, rt, 0, leadLen);
+      if (dim) ctx.globalAlpha = 0.22;
+      const w = focus ? 2.8 : 2;
+      ctx.strokeStyle = `rgba(${rgb},.88)`; ctx.lineWidth = w; forumMapStrokeRoute(ctx, rt, 0, leadLen);
       ctx.setLineDash([4, 6]); ctx.lineDashOffset = -(now / 45);
-      ctx.strokeStyle = `rgba(${rgb},.7)`; ctx.lineWidth = 1.8; forumMapStrokeRoute(ctx, rt, leadLen, rt.total);
+      ctx.strokeStyle = `rgba(${rgb},.7)`; ctx.lineWidth = w * 0.75; forumMapStrokeRoute(ctx, rt, leadLen, rt.total);
       ctx.setLineDash([]); ctx.lineDashOffset = 0;
       const rem = rt.total - leadLen;
-      if (rem > 24) {
+      if (focus && rem > 24) {
         const step = Math.max(16, rem / 40);
         const off = (now / 50) % step;
         ctx.strokeStyle = `rgba(${rgb},.9)`; ctx.lineWidth = 1.5;
@@ -9458,24 +9504,42 @@
     });
 
     // poussière + file de fourmis (3 au maximum par déplacement)
-    drawn.forEach(({ mv, rt, rgb, ants, tail, head }) => {
+    drawn.forEach(({ mv, rt, rgb, ants, tail, head, hl, dim, mine }) => {
       if (!ants.length) return;
-      for (let k = 0; k < 12; k++) {
-        const dd = tail.d - 4 - k * 5.5;
-        if (dd < 0) break;
-        const q = forumMapPointAtLen(rt, dd), a = forumMapHeadingAtLen(rt, dd) + Math.PI / 2;
-        const jit = Math.sin(now / 260 + k * 1.7 + (Number(mv.start) || 0) % 7) * 1.7;
-        const al = 0.4 * (1 - k / 12);
-        ctx.fillStyle = `rgba(222,198,148,${al.toFixed(3)})`;
-        ctx.beginPath(); ctx.arc(q.x + Math.cos(a) * jit, q.y + Math.sin(a) * jit - k * 0.25, 1.5 + k * 0.5, 0, Math.PI * 2); ctx.fill();
+      ctx.save();
+      if (dim) ctx.globalAlpha = 0.3;
+      if (!dim) {
+        for (let k = 0; k < 12; k++) {
+          const dd = tail.d - 4 - k * 5.5;
+          if (dd < 0) break;
+          const q = forumMapPointAtLen(rt, dd), a = forumMapHeadingAtLen(rt, dd) + Math.PI / 2;
+          const jit = Math.sin(now / 260 + k * 1.7 + (Number(mv.start) || 0) % 7) * 1.7;
+          const al = 0.4 * (1 - k / 12);
+          ctx.fillStyle = `rgba(222,198,148,${al.toFixed(3)})`;
+          ctx.beginPath(); ctx.arc(q.x + Math.cos(a) * jit, q.y + Math.sin(a) * jit - k * 0.25, 1.5 + k * 0.5, 0, Math.PI * 2); ctx.fill();
+        }
       }
       const col = mv.kind === "attack" ? "#7f1d1d" : "#1c1712";
       ants.slice().sort((u, v) => v.j - u.j).forEach((an) => {
         const phase = an.bump > 0.6 ? an.j * 0.9 + 0.5 : now / 70 + an.j * 0.9; // pause : les pattes s'arrêtent
         forumMapDrawAnt(ctx, an.x, an.y, an.ang, phase, col, mv.kind === "convoy" ? mv.carry : "", an.sc);
       });
-      labels.push({ x: head.x, y: head.y - 15, text: "⏱ " + forumMapFmtRemaining((mv.end - now) / 1000), rgb });
+      ctx.restore();
+      // compte à rebours : seulement pour mes déplacements ou celui qu'on touche
+      if (!dim && (hl || (mine && !forumMapSel))) {
+        labels.push({ x: head.x, y: head.y - 15, text: (hl ? `${mv.from.name} → ${mv.to.name} · ` : "") + "⏱ " + forumMapFmtRemaining((mv.end - now) / 1000), rgb });
+      }
     });
+
+    // colonies mises en avant par la sélection
+    const selNames = new Set();
+    if (forumMapSel) {
+      if (forumMapSel.kind === "colony") selNames.add(forumMapSel.k);
+      else {
+        const dm = drawn.find((d) => d.key === forumMapSel.k);
+        if (dm) { selNames.add(normalizePseudo(dm.mv.from.name)); selNames.add(normalizePseudo(dm.mv.to.name)); }
+      }
+    }
 
     const me = normalizePseudo(getDevUser());
     pts.forEach((p) => {
@@ -9494,6 +9558,13 @@
         ctx.fillStyle = `rgba(235,235,235,${(0.38 * (1 - ph)).toFixed(3)})`;
         ctx.beginPath(); ctx.arc(X + 4 + ph * 9 + Math.sin(ph * 7 + sd) * 2.5, Y - 7 - ph * 24, 1.6 + ph * 4.2, 0, Math.PI * 2); ctx.fill();
       }
+      forumMapHit.colonies.push({ name: p.name, k: normalizePseudo(p.name), x: X, y: Y });
+      if (selNames.has(normalizePseudo(p.name))) {
+        ctx.strokeStyle = "#fde047"; ctx.lineWidth = 2.6;
+        ctx.beginPath(); ctx.arc(X, Y, 17 + Math.sin(now / 300) * 1.5, 0, Math.PI * 2); ctx.stroke();
+        ctx.strokeStyle = "rgba(120,80,0,.6)"; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.arc(X, Y, 19.5 + Math.sin(now / 300) * 1.5, 0, Math.PI * 2); ctx.stroke();
+      }
       const pres = presenceInfo(p.name);
       if (pres && pres.online) {
         const pu = (now % 1600) / 1600;
@@ -9509,7 +9580,7 @@
       ctx.fillStyle = "#1f2a14"; ctx.fillText(p.name, lx, ly);
     });
 
-    labels.forEach((l) => forumMapPill(ctx, l.x, l.y, l.text, l.rgb));
+    labels.forEach((l) => forumMapPill(ctx, Math.max(46, Math.min(W - 46, l.x)), l.y, l.text, l.rgb));
 
     // nuages translucides par-dessus (plus discrets la nuit), puis le cadre parchemin
     ctx.fillStyle = `rgba(255,255,255,${(0.08 + 0.2 * dl.light).toFixed(3)})`;
@@ -9543,6 +9614,30 @@
 
     const body = box.querySelector("#fmz-forum-map-body");
     const canvas = box.querySelector("#fmz-forum-map-canvas");
+    canvas.style.cursor = "pointer";
+    canvas.addEventListener("click", (ev) => {
+      const r = canvas.getBoundingClientRect();
+      const x = ev.clientX - r.left, y = ev.clientY - r.top;
+      let best = null, bd = 22;
+      forumMapHit.colonies.forEach((c) => {
+        const d = Math.hypot(c.x - x, c.y - y);
+        if (d < bd) { bd = d; best = { kind: "colony", k: c.k, label: c.name }; }
+      });
+      if (!best) {
+        bd = 11;
+        forumMapHit.moves.forEach((m) => {
+          for (let i = 1; i < m.pts.length; i++) {
+            const a = m.pts[i - 1], b = m.pts[i];
+            const vx = b.x - a.x, vy = b.y - a.y, l2 = vx * vx + vy * vy;
+            const t = l2 > 0 ? Math.max(0, Math.min(1, ((x - a.x) * vx + (y - a.y) * vy) / l2)) : 0;
+            const d = Math.hypot(a.x + vx * t - x, a.y + vy * t - y);
+            if (d < bd) { bd = d; best = { kind: "move", k: m.key, label: m.label }; }
+          }
+        });
+      }
+      forumMapSel = best && forumMapSel && forumMapSel.kind === best.kind && forumMapSel.k === best.k ? null : best;
+      tick();
+    });
     const legend = box.querySelector("#fmz-forum-map-legend");
     let legendSig = "";
     const updateLegend = () => {
@@ -9551,7 +9646,7 @@
       const me = normalizePseudo(getDevUser());
       const hasMe = pl.some((p) => normalizePseudo(p.name) === me);
       const nOn = pl.filter((p) => { const pr = presenceInfo(p.name); return pr && pr.online; }).length;
-      const sig = [pl.length, nA, nC, forumMapData.unlocated, hasMe ? 1 : 0, nOn, forumMapFilter.attack ? 1 : 0, forumMapFilter.convoy ? 1 : 0].join("|");
+      const sig = [pl.length, nA, nC, forumMapData.unlocated, hasMe ? 1 : 0, nOn, forumMapFilter.attack ? 1 : 0, forumMapFilter.convoy ? 1 : 0, forumMapSel ? forumMapSel.kind + forumMapSel.k : ""].join("|");
       if (sig === legendSig) return;
       legendSig = sig;
       const chip = (kind, icon, label, n) => {
@@ -9562,6 +9657,7 @@
         + (nOn ? `<span>🟢 en ligne (${nOn})</span>` : "")
         + chip("attack", "🐜", "attaques", nA) + chip("convoy", "🪵", "convois", nC)
         + (hasMe ? "<span>🟡 moi</span>" : "")
+        + (forumMapSel ? `<span style="color:#7a5230">🔎 ${esc(forumMapSel.label)} · toucher le vide pour tout réafficher</span>` : "")
         + (forumMapData.unlocated ? `<span style="color:#9a3412">⚠️ ${forumMapData.unlocated} sans coordonnées</span>` : "");
     };
     legend.addEventListener("click", (ev) => {
