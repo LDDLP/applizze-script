@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.0.4
+// @version      1.0.3
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "1.0.4";
+  const SCRIPT_VERSION = "1.0.3";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -9588,6 +9588,8 @@
     ctx.drawImage(bg.frame, 0, 0, W, H);
   }
 
+  let forumMapPlaceTries = 0;
+
   function setupForumMap() {
     if (!IS_FORUM || !document.body) return;
     if (document.getElementById("fmz-forum-map")) return;
@@ -9599,18 +9601,22 @@
     box.style.cssText = "box-sizing:border-box;max-width:calc(100vw - 16px);margin:10px 8px;border:3px solid #5b3a1e;border-radius:14px;background:#f3e9c6;color:#3b2a14;font:12px sans-serif;overflow:hidden;box-shadow:0 0 0 2px #d9b36a,0 4px 12px rgba(0,0,0,.35)";
     box.innerHTML = `
       <div id="fmz-forum-map-head" style="display:flex;justify-content:space-between;align-items:center;padding:9px 12px;background:linear-gradient(#7a5230,#5b3a1e);color:#fdf3d0;cursor:pointer;font-weight:700;letter-spacing:.3px">
-        <span>🗺️ Carte de l'alliance — temps réel</span><span id="fmz-forum-map-arrow">${open ? "▾" : "▸"}</span>
+        <span>🗺️ Carte de l'alliance — temps réel</span><span id="fmz-forum-map-arrow" style="padding:3px 10px;border:1px solid #d9b36a;border-radius:8px;background:rgba(0,0,0,.25);font-size:12px;white-space:nowrap">${open ? "Réduire ▴" : "Agrandir ▾"}</span>
       </div>
       <div id="fmz-forum-map-body" style="display:${open ? "block" : "none"}">
         <div style="padding:6px 6px 0"><canvas id="fmz-forum-map-canvas" style="width:100%;height:min(80vh,640px);min-height:440px;display:block;border-radius:8px;border:2px solid #5b3a1e;box-shadow:inset 0 0 0 2px #d9b36a,inset 0 0 14px rgba(0,0,0,.35);box-sizing:border-box"></canvas></div>
         <div id="fmz-forum-map-legend" style="padding:8px 12px 10px;display:flex;gap:6px 10px;flex-wrap:wrap;align-items:center"></div>
       </div>`;
 
-    const anchor = Array.from(document.querySelectorAll("a, button, input, span, td, div"))
-      .find((e) => e.children.length === 0 && /nouveau sujet/i.test(e.textContent || e.value || ""));
-    const host = anchor && (anchor.closest("table") || anchor.parentElement);
-    if (host && host.parentNode) host.parentNode.insertBefore(box, host);
-    else document.body.insertBefore(box, document.body.firstChild);
+    // Placement : EN DESSOUS du cadre du forum (liste des sujets / messages + formulaire de réponse)
+    const own = (e) => e.closest && e.closest("#fmz-forum-map, #fmz-gb-root, #fmz-gb-left-dock, #fmz-gb-auth, #fmz-gb-guide");
+    const cands = Array.from(document.querySelectorAll("textarea, a, button, input, span, td, div"))
+      .filter((e) => !own(e) && (e.tagName === "TEXTAREA" || (e.children.length === 0 && /^\s*(?:nouveau sujet|r[ée]pondre)\s*$/i.test(e.textContent || e.value || ""))));
+    if (!cands.length && (forumMapPlaceTries = (typeof forumMapPlaceTries === "number" ? forumMapPlaceTries : 0) + 1) < 6) return; // forum pas encore chargé : on réessaie au prochain tick
+    const last = cands.reduce((a, b) => (!a || (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? b : a), null);
+    const host = last && (last.closest("form") || last.closest("table") || last.parentElement);
+    if (host && host.parentNode) host.parentNode.insertBefore(box, host.nextSibling);
+    else document.body.appendChild(box);
 
     const body = box.querySelector("#fmz-forum-map-body");
     const canvas = box.querySelector("#fmz-forum-map-canvas");
@@ -9675,18 +9681,23 @@
       updateLegend();
       forumMapDraw(canvas);
     };
+    // Animation fluide : requestAnimationFrame, UNIQUEMENT quand la carte est dépliée (réduite = aucun calcul,
+    // aucun redessin, aucune mise à jour du DOM : plus de ralentissement en écrivant dans le forum)
+    const stopLoop = () => { if (forumMapTimer) { cancelAnimationFrame(forumMapTimer); forumMapTimer = null; } };
+    const startLoop = () => {
+      stopLoop();
+      const loop = () => { tick(); forumMapTimer = requestAnimationFrame(loop); };
+      forumMapTimer = requestAnimationFrame(loop);
+    };
     box.querySelector("#fmz-forum-map-head").addEventListener("click", () => {
       const nowOpen = body.style.display === "none";
       body.style.display = nowOpen ? "block" : "none";
-      box.querySelector("#fmz-forum-map-arrow").textContent = nowOpen ? "▾" : "▸";
+      box.querySelector("#fmz-forum-map-arrow").textContent = nowOpen ? "Réduire ▴" : "Agrandir ▾";
       try { localStorage.setItem(FORUM_MAP_OPEN_KEY, nowOpen ? "1" : "0"); } catch (e) {}
-      if (nowOpen) { forumMapCollect(); tick(); }
+      if (nowOpen) { forumMapCollect(); tick(); startLoop(); }
+      else stopLoop();
     });
-    forumMapCollect(); tick();
-    // Animation fluide : requestAnimationFrame (≈60 i/s, se met en pause seule quand l'onglet est caché)
-    if (forumMapTimer) cancelAnimationFrame(forumMapTimer);
-    const loop = () => { tick(); forumMapTimer = requestAnimationFrame(loop); };
-    forumMapTimer = requestAnimationFrame(loop);
+    if (open) { forumMapCollect(); tick(); startLoop(); }
   }
 
   function runPageTick() {
