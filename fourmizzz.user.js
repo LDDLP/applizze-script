@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.9.93-worker
+// @version      0.9.92-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.9.93-worker";
+  const SCRIPT_VERSION = "0.9.92-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -8541,9 +8541,6 @@
   // ---------- Carte du forum : colonies + mouvements en temps réel ----------
   const FORUM_MAP_OPEN_KEY = "fmz_forum_map_open_v1";
   const FORUM_MAP_ICONS = { colony: "⛰️", attack: "🐜", convoy: "🪵" };
-  const FORUM_MAP_ANIMALS = ["🦓", "🦒", "🐘", "🦏", "🦛", "🐪", "🐫", "🦘", "🦙"];
-  let forumMapAnimals = null;
-  let forumMapAnimalsAt = 0;
   let forumMapTimer = null;
   let forumMapData = { at: 0, players: [], moves: [], unlocated: 0 };
 
@@ -8593,18 +8590,145 @@
   let forumMapBgCache = null;
   let forumMapClouds = null;
 
-  // Décor de la plaine : herbe, plans d'eau et arbres (placés loin des colonies), généré une fois par taille/disposition
-  function forumMapBackground(W, H, dpr, avoid) {
-    const sig = (avoid || []).map((q) => Math.round(q.x / 4) + "," + Math.round(q.y / 4)).join(";");
-    const key = W + "x" + H + "@" + dpr + "|" + sig;
+  const FORUM_MAP_RING = 18;
+
+  function forumMapNiceStep(range) {
+    const raw = Math.max(1e-9, range / 6);
+    const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+    const f = raw / mag;
+    return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * mag;
+  }
+
+  // Lumière du jour selon l'heure réelle : light 0 (nuit) → 1 (plein jour), twilight = lueur de l'aube / du crépuscule
+  function forumMapDaylight() {
+    const d = new Date();
+    const h = d.getHours() + d.getMinutes() / 60;
+    const s = Math.sin(((h - 6) / 12) * Math.PI);
+    return {
+      light: Math.max(0, Math.min(1, s * 3)),
+      twilight: Math.max(0, Math.min(1, 1 - Math.abs(s - 0.12) / 0.2))
+    };
+  }
+
+  // Cadre « vieux parchemin » : bord déchiré, double filet, coins, graduations de coordonnées, échelle et rose des vents
+  function forumMapMakeFrame(W, H, dpr, grid, proj) {
+    const RW = FORUM_MAP_RING;
+    const f = document.createElement("canvas");
+    f.width = Math.round(W * dpr); f.height = Math.round(H * dpr);
+    const g = f.getContext("2d");
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    let seed = 777;
+    const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+    const jag = () => (rnd() - 0.5) * 3.2;
+
+    const inner = [];
+    for (let x = RW; x <= W - RW; x += 9) inner.push([x, RW + jag()]);
+    for (let y = RW; y <= H - RW; y += 9) inner.push([W - RW + jag(), y]);
+    for (let x = W - RW; x >= RW; x -= 9) inner.push([x, H - RW + jag()]);
+    for (let y = H - RW; y >= RW; y -= 9) inner.push([RW + jag(), y]);
+    const innerPath = () => {
+      g.moveTo(inner[0][0], inner[0][1]);
+      for (let i = 1; i < inner.length; i++) g.lineTo(inner[i][0], inner[i][1]);
+      g.closePath();
+    };
+
+    const pg = g.createLinearGradient(0, 0, W, H);
+    pg.addColorStop(0, "#ead9a6"); pg.addColorStop(0.5, "#d2b57a"); pg.addColorStop(1, "#e6d29c");
+    g.beginPath(); g.rect(0, 0, W, H); innerPath();
+    g.fillStyle = pg; g.fill("evenodd");
+
+    g.save();
+    g.beginPath(); g.rect(0, 0, W, H); innerPath(); g.clip("evenodd");
+    for (let i = 0; i < Math.round(W * H / 900); i++) {
+      g.fillStyle = rnd() > 0.5 ? "rgba(120,80,30,.10)" : "rgba(255,245,210,.14)";
+      g.fillRect(rnd() * W, rnd() * H, 1 + rnd() * 2, 1 + rnd() * 2);
+    }
+    g.restore();
+
+    g.save();
+    g.shadowColor = "rgba(40,20,0,.55)"; g.shadowBlur = 6;
+    g.strokeStyle = "#6e4a24"; g.lineWidth = 1.4;
+    g.beginPath(); innerPath(); g.stroke();
+    g.restore();
+
+    g.strokeStyle = "#7a5230"; g.lineWidth = 1.6; g.strokeRect(4.5, 4.5, W - 9, H - 9);
+    g.strokeStyle = "#a8793f"; g.lineWidth = 0.8; g.strokeRect(7.5, 7.5, W - 15, H - 15);
+
+    [[0, 0, 1, 1], [W, 0, -1, 1], [0, H, 1, -1], [W, H, -1, -1]].forEach((k) => {
+      g.save(); g.translate(k[0], k[1]); g.scale(k[2], k[3]);
+      g.fillStyle = "#7a5230"; g.beginPath(); g.arc(11.5, 11.5, 3.2, 0, Math.PI * 2); g.fill();
+      g.strokeStyle = "#7a5230"; g.lineWidth = 1; g.beginPath(); g.arc(11.5, 11.5, 5.8, 0, Math.PI * 2); g.stroke();
+      g.restore();
+    });
+
+    if (grid) {
+      g.fillStyle = "#4a2f14"; g.strokeStyle = "#7a5230"; g.lineWidth = 1;
+      g.font = "bold 9px sans-serif"; g.textAlign = "center"; g.textBaseline = "middle";
+      grid.xs.forEach((q) => {
+        const t = String(Math.round(q.v));
+        g.fillText(t, q.X, 12.8); g.fillText(t, q.X, H - 12.8);
+        g.beginPath(); g.moveTo(q.X, RW - 3); g.lineTo(q.X, RW); g.moveTo(q.X, H - RW); g.lineTo(q.X, H - RW + 3); g.stroke();
+      });
+      grid.ys.forEach((q) => {
+        const t = String(Math.round(q.v));
+        g.save(); g.translate(12.8, q.Y); g.rotate(-Math.PI / 2); g.fillText(t, 0, 0); g.restore();
+        g.save(); g.translate(W - 12.8, q.Y); g.rotate(Math.PI / 2); g.fillText(t, 0, 0); g.restore();
+        g.beginPath(); g.moveTo(RW - 3, q.Y); g.lineTo(RW, q.Y); g.moveTo(W - RW, q.Y); g.lineTo(W - RW + 3, q.Y); g.stroke();
+      });
+    }
+
+    if (grid && proj) { // échelle
+      const len = grid.step * proj.sc, x = RW + 14, y = H - RW - 14;
+      g.lineCap = "butt";
+      [["rgba(255,255,255,.85)", 4.5], ["#3b2a14", 1.6]].forEach((st) => {
+        g.strokeStyle = st[0]; g.lineWidth = st[1];
+        g.beginPath(); g.moveTo(x, y - 4); g.lineTo(x, y + 4); g.moveTo(x, y); g.lineTo(x + len, y); g.moveTo(x + len, y - 4); g.lineTo(x + len, y + 4); g.stroke();
+      });
+      const lab = Math.round(grid.step) + " cases";
+      g.font = "bold 10px sans-serif"; g.textAlign = "left"; g.textBaseline = "bottom";
+      g.lineJoin = "round"; g.lineWidth = 3; g.strokeStyle = "rgba(255,255,255,.85)"; g.strokeText(lab, x, y - 6);
+      g.fillStyle = "#3b2a14"; g.fillText(lab, x, y - 6);
+    }
+
+    { // rose des vents
+      const cx = W - RW - 34, cy = H - RW - 34, r = 19;
+      g.save(); g.translate(cx, cy);
+      g.fillStyle = "rgba(243,233,198,.82)"; g.strokeStyle = "#7a5230"; g.lineWidth = 1.6;
+      g.beginPath(); g.arc(0, 0, r, 0, Math.PI * 2); g.fill(); g.stroke();
+      g.lineWidth = 0.8; g.beginPath(); g.arc(0, 0, r - 3, 0, Math.PI * 2); g.stroke();
+      const branch = (ang, len, col) => {
+        g.fillStyle = col; g.beginPath();
+        g.moveTo(Math.cos(ang) * len, Math.sin(ang) * len);
+        g.lineTo(Math.cos(ang + Math.PI / 2) * 3.5, Math.sin(ang + Math.PI / 2) * 3.5);
+        g.lineTo(Math.cos(ang - Math.PI / 2) * 3.5, Math.sin(ang - Math.PI / 2) * 3.5);
+        g.closePath(); g.fill();
+      };
+      branch(0, r - 4, "#5b3a1e"); branch(Math.PI / 2, r - 4, "#5b3a1e"); branch(Math.PI, r - 4, "#5b3a1e");
+      branch(-Math.PI / 2, r - 3, "#b91c1c");
+      g.fillStyle = "#3b2a14"; g.beginPath(); g.arc(0, 0, 1.8, 0, Math.PI * 2); g.fill();
+      g.font = "bold 10px sans-serif"; g.textAlign = "center"; g.textBaseline = "middle";
+      g.lineJoin = "round"; g.lineWidth = 3; g.strokeStyle = "rgba(255,255,255,.85)"; g.strokeText("N", 0, -r - 8);
+      g.fillStyle = "#3b2a14"; g.fillText("N", 0, -r - 8);
+      g.restore();
+    }
+    return f;
+  }
+
+  // Décor de la plaine : herbe, collines, rivière, mares, chemins de terre, bosquets, brume — généré une fois par taille/disposition
+  function forumMapBackground(W, H, dpr, avoid, proj) {
+    const A = avoid || [];
+    const sig = A.map((q) => Math.round(q.x / 4) + "," + Math.round(q.y / 4)).join(";");
+    const pk = proj ? [proj.minX, proj.minY, proj.sc].map((v) => Math.round(v * 100)).join(",") : "none";
+    const key = W + "x" + H + "@" + dpr + "|" + sig + "|" + pk;
     if (forumMapBgCache && forumMapBgCache.key === key) return forumMapBgCache;
+    const RW = FORUM_MAP_RING;
     const c = document.createElement("canvas");
     c.width = Math.round(W * dpr); c.height = Math.round(H * dpr);
     const g = c.getContext("2d");
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     let seed = 20261203;
     const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
-    const far = (x, y, d) => (avoid || []).every((q) => Math.hypot(q.x - x, q.y - y) > d);
+    const far = (x, y, d) => A.every((q) => Math.hypot(q.x - x, q.y - y) > d);
 
     const grad = g.createLinearGradient(0, 0, 0, H);
     grad.addColorStop(0, "#8cc660");
@@ -8617,15 +8741,120 @@
       g.beginPath(); g.ellipse(x, y, rx, ry, rnd() * Math.PI, 0, Math.PI * 2); g.fill();
     }
 
-    // plans d'eau (3 maximum), à l'écart des colonies
+    // rivière sinueuse : on cherche un tracé qui reste à l'écart des colonies
+    let river = null;
+    for (let attempt = 0; attempt < 24 && !river; attempt++) {
+      const horiz = rnd() > 0.5;
+      const L = horiz ? W : H, T = horiz ? H : W;
+      const a0 = T * (0.15 + rnd() * 0.7), a1 = T * (0.15 + rnd() * 0.7);
+      const amp = Math.min(W, H) * (0.07 + rnd() * 0.08), k = 1.2 + rnd() * 1.4, ph = rnd() * Math.PI * 2;
+      const rp = [];
+      for (let i = 0; i <= 70; i++) {
+        const t = i / 70;
+        const along = -10 + t * (L + 20);
+        const across = a0 + (a1 - a0) * t + Math.sin(t * Math.PI * k + ph) * amp;
+        rp.push(horiz ? { x: along, y: across } : { x: across, y: along });
+      }
+      const hw = 5 + rnd() * 2.5;
+      if (A.every((q) => rp.every((p) => Math.hypot(p.x - q.x, p.y - q.y) > hw + 34))) river = { pts: rp, hw };
+    }
+    const rw = river ? river.hw : 0;
+    const riverDist = (x, y) => {
+      if (!river) return Infinity;
+      let m = Infinity;
+      for (let i = 0; i < river.pts.length; i++) { const d = Math.hypot(river.pts[i].x - x, river.pts[i].y - y); if (d < m) m = d; }
+      return m;
+    };
+
+    // chemins de terre : réseau (arbre couvrant minimal) qui relie chaque colonie à sa plus proche voisine
+    const paths = [], pathPts = [];
+    if (A.length > 1) {
+      const used = A.map((_, i) => i === 0);
+      const dist = A.map((q) => Math.hypot(q.x - A[0].x, q.y - A[0].y));
+      const from = A.map(() => 0);
+      for (let n = 1; n < A.length; n++) {
+        let best = -1;
+        for (let i = 0; i < A.length; i++) if (!used[i] && (best < 0 || dist[i] < dist[best])) best = i;
+        used[best] = true;
+        const a = A[from[best]], b = A[best];
+        const len = Math.hypot(b.x - a.x, b.y - a.y);
+        if (len > 1) {
+          const off = (rnd() - 0.5) * len * 0.3;
+          const cp = { x: (a.x + b.x) / 2 - ((b.y - a.y) / len) * off, y: (a.y + b.y) / 2 + ((b.x - a.x) / len) * off };
+          const samples = [];
+          for (let i = 0; i <= 60; i++) {
+            const t = i / 60, u = 1 - t;
+            const p = { x: u * u * a.x + 2 * u * t * cp.x + t * t * b.x, y: u * u * a.y + 2 * u * t * cp.y + t * t * b.y };
+            samples.push(p); pathPts.push(p);
+          }
+          paths.push({ a, b, cp, samples });
+        }
+        for (let i = 0; i < A.length; i++) if (!used[i]) {
+          const d = Math.hypot(A[i].x - b.x, A[i].y - b.y);
+          if (d < dist[i]) { dist[i] = d; from[i] = best; }
+        }
+      }
+    }
+    const pathNear = (x, y, d) => {
+      const d2 = d * d;
+      for (let i = 0; i < pathPts.length; i++) { const dx = pathPts[i].x - x, dy = pathPts[i].y - y; if (dx * dx + dy * dy < d2) return true; }
+      return false;
+    };
+
+    // collines ombrées
+    const hills = [];
+    const maxHills = Math.min(7, Math.round(W * H / 55000));
+    for (let tries = 0; tries < 60 && hills.length < maxHills; tries++) {
+      const rx = 38 + rnd() * 45, ry = rx * (0.5 + rnd() * 0.2);
+      const x = rx + 12 + rnd() * (W - 2 * rx - 24), y = ry + 12 + rnd() * (H - 2 * ry - 24);
+      if (!far(x, y, rx + 26) || riverDist(x, y) < rw + rx * 0.7) continue;
+      if (hills.some((h) => Math.hypot(h.x - x, h.y - y) < (h.rx + rx) * 0.9)) continue;
+      hills.push({ x, y, rx, ry });
+    }
+    hills.forEach((h) => {
+      g.fillStyle = "rgba(20,60,20,.16)";
+      g.beginPath(); g.ellipse(h.x + h.rx * 0.18, h.y + h.ry * 0.28, h.rx, h.ry, 0, 0, Math.PI * 2); g.fill();
+      const hg = g.createRadialGradient(h.x - h.rx * 0.3, h.y - h.ry * 0.45, 2, h.x, h.y, h.rx);
+      hg.addColorStop(0, "#b4dd7c"); hg.addColorStop(1, "#78b24c");
+      g.fillStyle = hg; g.beginPath(); g.ellipse(h.x, h.y, h.rx, h.ry, 0, 0, Math.PI * 2); g.fill();
+      g.strokeStyle = "rgba(40,100,40,.28)"; g.lineWidth = 1;
+      [0.68, 0.38].forEach((k) => { g.beginPath(); g.ellipse(h.x - h.rx * 0.06, h.y - h.ry * 0.1, h.rx * k, h.ry * k, 0, 0, Math.PI * 2); g.stroke(); });
+      g.strokeStyle = "rgba(255,255,210,.45)"; g.lineWidth = 1.4;
+      g.beginPath(); g.ellipse(h.x, h.y, h.rx * 0.97, h.ry * 0.97, 0, Math.PI * 1.05, Math.PI * 1.55); g.stroke();
+    });
+
+    // dessin de la rivière : berge de sable, eau, reflets
+    if (river) {
+      const strokeRiver = (w, style) => {
+        const p = river.pts;
+        g.save(); g.lineCap = "round"; g.lineJoin = "round"; g.strokeStyle = style; g.lineWidth = w;
+        g.beginPath(); g.moveTo(p[0].x, p[0].y);
+        for (let i = 1; i < p.length - 1; i++) g.quadraticCurveTo(p[i].x, p[i].y, (p[i].x + p[i + 1].x) / 2, (p[i].y + p[i + 1].y) / 2);
+        g.lineTo(p[p.length - 1].x, p[p.length - 1].y);
+        g.stroke(); g.restore();
+      };
+      strokeRiver(river.hw * 2 + 9, "#dccb8c");
+      strokeRiver(river.hw * 2, "#3d92c9");
+      strokeRiver(river.hw * 1.1, "rgba(143,211,242,.7)");
+      g.strokeStyle = "rgba(255,255,255,.55)"; g.lineWidth = 1.1;
+      for (let i = 0; i < 16; i++) {
+        const p = river.pts[2 + Math.floor(rnd() * (river.pts.length - 4))];
+        const len = 3 + rnd() * 5, x = p.x + (rnd() - 0.5) * river.hw, y = p.y + (rnd() - 0.5) * river.hw;
+        g.beginPath(); g.moveTo(x - len, y); g.lineTo(x + len, y); g.stroke();
+      }
+    }
+
+    // plans d'eau (3 maximum), à l'écart des colonies, de la rivière et des chemins
     const ponds = [];
     const base = Math.min(W, H) / 9;
     for (let tries = 0; tries < 80 && ponds.length < 3; tries++) {
       const rx = base * (0.8 + rnd() * 0.8), ry = rx * (0.5 + rnd() * 0.3);
-      const cx = rx + 10 + rnd() * (W - 2 * rx - 20), cy = ry + 10 + rnd() * (H - 2 * ry - 20);
-      const okAvoid = (avoid || []).every((q) => Math.pow((q.x - cx) / (rx + 38), 2) + Math.pow((q.y - cy) / (ry + 38), 2) > 1);
+      const cx = rx + 24 + rnd() * (W - 2 * rx - 48), cy = ry + 24 + rnd() * (H - 2 * ry - 48);
+      const okAvoid = A.every((q) => Math.pow((q.x - cx) / (rx + 38), 2) + Math.pow((q.y - cy) / (ry + 38), 2) > 1);
       const okPonds = ponds.every((o) => Math.hypot(o.cx - cx, o.cy - cy) > (o.rx + rx) * 1.1);
-      if (okAvoid && okPonds) ponds.push({ cx, cy, rx, ry });
+      const okRiver = riverDist(cx, cy) > Math.max(rx, ry) + rw + 14;
+      const okPaths = pathPts.every((p) => Math.pow((p.x - cx) / (rx + 12), 2) + Math.pow((p.y - cy) / (ry + 12), 2) > 1);
+      if (okAvoid && okPonds && okRiver && okPaths) ponds.push({ cx, cy, rx, ry });
     }
     ponds.forEach((o) => {
       const blobs = [[0, 0, 1, 1], [-0.45, 0.12, 0.62, 0.8], [0.5, -0.1, 0.58, 0.75]];
@@ -8652,13 +8881,58 @@
         g.fillStyle = "#7a4a1e"; g.fillRect(x - 1, y - 12, 2.5, 4);
       }
     });
-    const inPond = (x, y, m) => ponds.some((o) => Math.pow((x - o.cx) / (o.rx + m), 2) + Math.pow((y - o.cy) / (o.ry + m), 2) < 1);
+    const inPond = (x, y, m) => ponds.some((o) => Math.pow((x - o.cx) / (o.rx + m), 2) + Math.pow((y - o.cy) / (o.ry + m), 2) < 1) || riverDist(x, y) < rw + 5 + m;
+
+    // dessin des chemins de terre (+ ponts de planches là où ils franchissent la rivière)
+    paths.forEach((p) => {
+      g.save(); g.lineCap = "round"; g.lineJoin = "round";
+      [["rgba(110,78,36,.38)", 7.5], ["#cdb27a", 5], ["#dcc590", 2.4]].forEach((st) => {
+        g.strokeStyle = st[0]; g.lineWidth = st[1];
+        g.beginPath(); g.moveTo(p.a.x, p.a.y); g.quadraticCurveTo(p.cp.x, p.cp.y, p.b.x, p.b.y); g.stroke();
+      });
+      g.restore();
+      for (let i = 2; i < p.samples.length - 2; i += 3) { // cailloux
+        const s = p.samples[i];
+        g.fillStyle = "rgba(110,85,55,.5)"; g.beginPath(); g.arc(s.x + (rnd() - 0.5) * 5, s.y + (rnd() - 0.5) * 5, 0.9, 0, Math.PI * 2); g.fill();
+      }
+      if (river) {
+        for (let i = 0; i < p.samples.length - 1; i++) {
+          const s = p.samples[i], n = p.samples[i + 1];
+          if (riverDist(s.x, s.y) > river.hw + 3) continue;
+          g.save(); g.translate(s.x, s.y); g.rotate(Math.atan2(n.y - s.y, n.x - s.x));
+          g.fillStyle = "#9a6a35"; g.fillRect(-2, -6, 4, 12);
+          g.fillStyle = "rgba(60,35,10,.85)"; g.fillRect(-2, -7, 4, 1.4); g.fillRect(-2, 5.6, 4, 1.4);
+          g.restore();
+        }
+      }
+    });
+
+    // grille discrète de coordonnées (les graduations sont sur le cadre)
+    let grid = null;
+    if (proj) {
+      const x0 = proj.minX - proj.ox / proj.sc, x1 = proj.minX + (W - proj.ox) / proj.sc;
+      const y0 = proj.minY - proj.oy / proj.sc, y1 = proj.minY + (H - proj.oy) / proj.sc;
+      const step = forumMapNiceStep(Math.max(x1 - x0, y1 - y0));
+      grid = { step, xs: [], ys: [] };
+      for (let i = Math.ceil(x0 / step); i <= Math.floor(x1 / step); i++) {
+        const X = proj.ox + (i * step - proj.minX) * proj.sc;
+        if (X > RW + 14 && X < W - RW - 14) grid.xs.push({ v: i * step, X });
+      }
+      for (let i = Math.ceil(y0 / step); i <= Math.floor(y1 / step); i++) {
+        const Y = proj.oy + (i * step - proj.minY) * proj.sc;
+        if (Y > RW + 14 && Y < H - RW - 14) grid.ys.push({ v: i * step, Y });
+      }
+      g.save(); g.strokeStyle = "rgba(255,255,255,.16)"; g.lineWidth = 1; g.setLineDash([3, 5]);
+      grid.xs.forEach((q) => { g.beginPath(); g.moveTo(q.X, RW); g.lineTo(q.X, H - RW); g.stroke(); });
+      grid.ys.forEach((q) => { g.beginPath(); g.moveTo(RW, q.Y); g.lineTo(W - RW, q.Y); g.stroke(); });
+      g.restore();
+    }
 
     // touffes d'herbe + fleurs
     const tufts = Math.round(W * H / 700);
     for (let i = 0; i < tufts; i++) {
       const x = rnd() * W, y = rnd() * H, h = 4 + rnd() * 5;
-      if (inPond(x, y, 6)) continue;
+      if (inPond(x, y, 6) || pathNear(x, y, 5)) continue;
       g.strokeStyle = rnd() > 0.5 ? "rgba(46,110,40,.55)" : "rgba(200,240,130,.55)";
       g.lineWidth = 1;
       g.beginPath();
@@ -8670,18 +8944,36 @@
     const flowers = ["#fde68a", "#ffffff", "#fca5a5", "#c4b5fd"];
     for (let i = 0; i < Math.round(W * H / 5000); i++) {
       const x = rnd() * W, y = rnd() * H;
-      if (inPond(x, y, 6)) continue;
+      if (inPond(x, y, 6) || pathNear(x, y, 5)) continue;
       g.fillStyle = flowers[Math.floor(rnd() * flowers.length)];
       g.beginPath(); g.arc(x, y, 1.6, 0, Math.PI * 2); g.fill();
     }
 
-    // arbres (feuillus et sapins), triés par y pour le recouvrement
+    // bosquets (arbres groupés) + quelques arbres isolés, triés par y pour le recouvrement
     const trees = [];
-    for (let tries = 0; tries < 400 && trees.length < Math.round(W * H / 9000); tries++) {
-      const x = 12 + rnd() * (W - 24), y = 20 + rnd() * (H - 30), sz = 11 + rnd() * 9, pine = rnd() > 0.55;
-      if (!far(x, y, 40) || inPond(x, y, 16)) continue;
-      if (trees.some((t) => Math.hypot(t.x - x, t.y - y) < 24)) continue;
-      trees.push({ x, y, sz, pine });
+    const okTree = (x, y, sp) => far(x, y, 36) && !inPond(x, y, 16) && !pathNear(x, y, 13) && !trees.some((t) => Math.hypot(t.x - x, t.y - y) < sp);
+    const groves = [];
+    const maxGroves = Math.min(8, Math.round(W * H / 42000));
+    for (let tries = 0; tries < 80 && groves.length < maxGroves; tries++) {
+      const gx = 34 + rnd() * (W - 68), gy = 46 + rnd() * (H - 86), gr = 42 + rnd() * 38;
+      if (!far(gx, gy, gr * 0.7 + 30) || inPond(gx, gy, gr * 0.5)) continue;
+      if (groves.some((q) => Math.hypot(q.x - gx, q.y - gy) < (q.r + gr) * 0.8)) continue;
+      groves.push({ x: gx, y: gy, r: gr });
+    }
+    groves.forEach((q) => {
+      g.fillStyle = "rgba(25,80,35,.2)";
+      g.beginPath(); g.ellipse(q.x, q.y + 4, q.r, q.r * 0.7, 0, 0, Math.PI * 2); g.fill();
+      for (let i = 0; i < 40; i++) {
+        const ang = rnd() * Math.PI * 2, rr = Math.sqrt(rnd()) * q.r;
+        const x = q.x + Math.cos(ang) * rr, y = q.y + Math.sin(ang) * rr * 0.75, sz = 10 + rnd() * 8, pine = rnd() > 0.4;
+        if (x < 26 || x > W - 26 || y < 42 || y > H - RW - 8) continue;
+        if (okTree(x, y, 15)) trees.push({ x, y, sz, pine });
+      }
+    });
+    const singles = Math.round(W * H / 20000);
+    for (let tries = 0, n = 0; tries < 300 && n < singles; tries++) {
+      const x = 26 + rnd() * (W - 52), y = 42 + rnd() * (H - 50 - RW), sz = 11 + rnd() * 9, pine = rnd() > 0.55;
+      if (okTree(x, y, 24)) { trees.push({ x, y, sz, pine }); n++; }
     }
     trees.sort((t1, t2) => t1.y - t2.y).forEach((t) => {
       g.fillStyle = "rgba(0,0,0,.2)";
@@ -8705,64 +8997,21 @@
     vg.addColorStop(0, "rgba(0,0,0,0)"); vg.addColorStop(1, "rgba(20,60,20,.28)");
     g.fillStyle = vg; g.fillRect(0, 0, W, H);
 
-    forumMapBgCache = { key, canvas: c, ponds };
-    return forumMapBgCache;
-  }
-
-  // Animaux qui se promènent au hasard (coordonnées normalisées 0..1), sans entrer dans l'eau
-  function forumMapStepAnimals(W, H, ponds) {
-    const now = Date.now();
-    const wet = (nx, ny) => (ponds || []).some((o) => Math.pow((nx * W - o.cx) / (o.rx * 1.08 + 8), 2) + Math.pow((ny * H - o.cy) / (o.ry * 1.08 + 8), 2) < 1);
-    if (!forumMapAnimals) {
-      forumMapAnimals = FORUM_MAP_ANIMALS.map((emoji) => ({
-        emoji, x: 0.5, y: 0.5, vx: 0, vy: 0, until: 0, face: Math.random() > 0.5 ? 1 : -1, placed: false
-      }));
-      forumMapAnimalsAt = now;
+    // brume légère sur les bords
+    [[0, 0, 0, 56], [0, H, 0, H - 56], [0, 0, 56, 0], [W, 0, W - 56, 0]].forEach((m) => {
+      const mg = g.createLinearGradient(m[0], m[1], m[2], m[3]);
+      mg.addColorStop(0, "rgba(238,246,232,.42)"); mg.addColorStop(1, "rgba(238,246,232,0)");
+      g.fillStyle = mg; g.fillRect(0, 0, W, H);
+    });
+    for (let i = 0; i < 6; i++) {
+      const x = rnd() * W, y = rnd() < 0.5 ? rnd() * 44 : H - rnd() * 44;
+      const fg = g.createRadialGradient(x, y, 2, x, y, 60);
+      fg.addColorStop(0, "rgba(255,255,255,.2)"); fg.addColorStop(1, "rgba(255,255,255,0)");
+      g.fillStyle = fg; g.fillRect(x - 60, y - 60, 120, 120);
     }
-    const dt = Math.min(0.5, Math.max(0, (now - forumMapAnimalsAt) / 1000));
-    forumMapAnimalsAt = now;
-    forumMapAnimals.forEach((a) => {
-      if (!a.placed || wet(a.x, a.y)) {
-        for (let i = 0; i < 40; i++) {
-          a.x = 0.08 + Math.random() * 0.84; a.y = 0.08 + Math.random() * 0.84;
-          if (!wet(a.x, a.y)) break;
-        }
-        a.placed = true;
-      }
-      if (now >= a.until) {
-        if (Math.random() < 0.3) { a.vx = 0; a.vy = 0; }
-        else {
-          const ang = Math.random() * Math.PI * 2, sp = 8 + Math.random() * 14;
-          a.vx = Math.cos(ang) * sp; a.vy = Math.sin(ang) * sp;
-        }
-        a.until = now + 2000 + Math.random() * 5000;
-      }
-      const nx = a.x + (a.vx * dt) / W, ny = a.y + (a.vy * dt) / H;
-      if (wet(nx, ny)) { a.vx = -a.vx; a.vy = -a.vy; a.until = now + 1500 + Math.random() * 3000; }
-      else { a.x = nx; a.y = ny; }
-      if (a.x < 0.04) { a.x = 0.04; a.vx = Math.abs(a.vx); }
-      if (a.x > 0.96) { a.x = 0.96; a.vx = -Math.abs(a.vx); }
-      if (a.y < 0.04) { a.y = 0.04; a.vy = Math.abs(a.vy); }
-      if (a.y > 0.96) { a.y = 0.96; a.vy = -Math.abs(a.vy); }
-      if (a.vx > 1) a.face = 1; else if (a.vx < -1) a.face = -1;
-    });
-  }
 
-  function forumMapDrawAnimals(ctx, W, H) {
-    ctx.save();
-    ctx.globalAlpha = 1;
-    ctx.font = "26px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-    forumMapAnimals.forEach((a) => {
-      ctx.save();
-      ctx.translate(a.x * W, a.y * H);
-      ctx.fillStyle = "rgba(0,0,0,.22)";
-      ctx.beginPath(); ctx.ellipse(0, 12, 12, 4, 0, 0, Math.PI * 2); ctx.fill();
-      if (a.face > 0) ctx.scale(-1, 1);
-      ctx.fillStyle = "#000";
-      ctx.fillText(a.emoji, 0, 0);
-      ctx.restore();
-    });
-    ctx.restore();
+    forumMapBgCache = { key, canvas: c, frame: forumMapMakeFrame(W, H, dpr, grid, proj), ponds };
+    return forumMapBgCache;
   }
 
   // Nuages : dérivent lentement vers la droite, ombre portée sur la plaine
@@ -8809,33 +9058,52 @@
     const pts = forumMapData.players;
     let px = () => 0, py = () => 0;
     const avoid = [];
+    let proj = null;
     if (pts.length) {
       let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
       pts.forEach((p) => { minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x); minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y); });
       const padX = Math.max(4, (maxX - minX) * 0.03), padY = Math.max(4, (maxY - minY) * 0.03);
       minX -= padX; maxX += padX; minY -= padY; maxY += padY;
-      const m = 36;
+      const m = 54;
       const sc = Math.min((W - 2 * m) / (maxX - minX), (H - 2 * m) / (maxY - minY));
       const ox = (W - sc * (maxX - minX)) / 2, oy = (H - sc * (maxY - minY)) / 2;
       px = (x) => ox + (x - minX) * sc;
       py = (y) => oy + (y - minY) * sc;
+      proj = { minX, minY, sc, ox, oy };
       pts.forEach((p) => avoid.push({ x: px(p.x), y: py(p.y) }));
     }
 
-    const bg = forumMapBackground(W, H, dpr, avoid);
+    const bg = forumMapBackground(W, H, dpr, avoid, proj);
     ctx.drawImage(bg.canvas, 0, 0, W, H);
-    forumMapStepAnimals(W, H, bg.ponds);
     forumMapStepClouds(W, H);
 
     // ombres des nuages sur le sol
     ctx.fillStyle = "rgba(10,40,10,.14)";
     forumMapClouds.forEach((c) => { forumMapCloudPath(ctx, c, W, H, 26, 34); ctx.fill(); });
 
+    // ambiance jour / nuit selon l'heure réelle
+    const dl = forumMapDaylight();
+    const night = 1 - dl.light;
+    if (night > 0.01) { ctx.fillStyle = `rgba(10,18,52,${(0.52 * night).toFixed(3)})`; ctx.fillRect(0, 0, W, H); }
+    if (dl.twilight > 0.01) { ctx.fillStyle = `rgba(255,150,70,${(0.14 * dl.twilight).toFixed(3)})`; ctx.fillRect(0, 0, W, H); }
+
     if (!pts.length) {
-      forumMapDrawAnimals(ctx, W, H);
-      ctx.fillStyle = "#1f3d1a"; ctx.font = "13px sans-serif"; ctx.textAlign = "left";
-      ctx.fillText("Aucune coordonnée connue (ouvre la page Membres).", 12, 24);
+      ctx.fillStyle = "#1f3d1a"; ctx.font = "13px sans-serif"; ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+      ctx.fillText("Aucune coordonnée connue (ouvre la page Membres).", 30, 44);
+      ctx.drawImage(bg.frame, 0, 0, W, H);
       return;
+    }
+
+    // la nuit, les colonies s'éclairent
+    if (night > 0.12) {
+      ctx.save(); ctx.globalCompositeOperation = "lighter";
+      pts.forEach((p) => {
+        const X = px(p.x), Y = py(p.y);
+        const gl = ctx.createRadialGradient(X, Y, 2, X, Y, 34);
+        gl.addColorStop(0, `rgba(255,200,100,${(0.5 * night).toFixed(3)})`); gl.addColorStop(1, "rgba(255,200,100,0)");
+        ctx.fillStyle = gl; ctx.fillRect(X - 34, Y - 34, 68, 68);
+      });
+      ctx.restore();
     }
 
     const now = Date.now();
@@ -8865,16 +9133,16 @@
       ctx.fillStyle = "#000";
       ctx.fillText(FORUM_MAP_ICONS.colony, X, Y);
       ctx.font = "bold 11px sans-serif";
-      const lx = Math.max(30, Math.min(W - 30, X)), ly = Y + 19;
+      const lx = Math.max(34, Math.min(W - 34, X)), ly = Y + 19;
       ctx.lineJoin = "round"; ctx.lineWidth = 3; ctx.strokeStyle = "rgba(255,255,255,.85)";
       ctx.strokeText(p.name, lx, ly);
       ctx.fillStyle = "#1f2a14"; ctx.fillText(p.name, lx, ly);
     });
 
-    // animaux au premier plan (toujours visibles), puis nuages translucides par-dessus
-    forumMapDrawAnimals(ctx, W, H);
-    ctx.fillStyle = "rgba(255,255,255,.28)";
+    // nuages translucides par-dessus (plus discrets la nuit), puis le cadre parchemin
+    ctx.fillStyle = `rgba(255,255,255,${(0.08 + 0.2 * dl.light).toFixed(3)})`;
     forumMapClouds.forEach((c) => { forumMapCloudPath(ctx, c, W, H, 0, 0); ctx.fill(); });
+    ctx.drawImage(bg.frame, 0, 0, W, H);
   }
 
   function setupForumMap() {
