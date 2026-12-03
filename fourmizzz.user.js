@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.9.91-worker
+// @version      0.9.92-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.9.91-worker";
+  const SCRIPT_VERSION = "0.9.92-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -8591,32 +8591,74 @@
   }
 
   let forumMapBgCache = null;
-  // Fond « plaine » : dégradé d'herbe, taches claires/foncées, touffes et fleurs (générés une fois par taille d'écran)
-  function forumMapBackground(W, H, dpr) {
-    const key = W + "x" + H + "@" + dpr;
-    if (forumMapBgCache && forumMapBgCache.key === key) return forumMapBgCache.canvas;
+  let forumMapClouds = null;
+
+  // Décor de la plaine : herbe, plans d'eau et arbres (placés loin des colonies), généré une fois par taille/disposition
+  function forumMapBackground(W, H, dpr, avoid) {
+    const sig = (avoid || []).map((q) => Math.round(q.x / 4) + "," + Math.round(q.y / 4)).join(";");
+    const key = W + "x" + H + "@" + dpr + "|" + sig;
+    if (forumMapBgCache && forumMapBgCache.key === key) return forumMapBgCache;
     const c = document.createElement("canvas");
     c.width = Math.round(W * dpr); c.height = Math.round(H * dpr);
     const g = c.getContext("2d");
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     let seed = 20261203;
     const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+    const far = (x, y, d) => (avoid || []).every((q) => Math.hypot(q.x - x, q.y - y) > d);
 
     const grad = g.createLinearGradient(0, 0, 0, H);
     grad.addColorStop(0, "#8cc660");
     grad.addColorStop(1, "#6aa543");
     g.fillStyle = grad; g.fillRect(0, 0, W, H);
 
-    // grandes taches d'herbe (clair / foncé)
     for (let i = 0; i < 26; i++) {
       const x = rnd() * W, y = rnd() * H, rx = 40 + rnd() * 90, ry = 25 + rnd() * 60;
       g.fillStyle = rnd() > 0.5 ? "rgba(190,230,120,.18)" : "rgba(40,100,40,.16)";
       g.beginPath(); g.ellipse(x, y, rx, ry, rnd() * Math.PI, 0, Math.PI * 2); g.fill();
     }
-    // touffes d'herbe
+
+    // plans d'eau (3 maximum), à l'écart des colonies
+    const ponds = [];
+    const base = Math.min(W, H) / 9;
+    for (let tries = 0; tries < 80 && ponds.length < 3; tries++) {
+      const rx = base * (0.8 + rnd() * 0.8), ry = rx * (0.5 + rnd() * 0.3);
+      const cx = rx + 10 + rnd() * (W - 2 * rx - 20), cy = ry + 10 + rnd() * (H - 2 * ry - 20);
+      const okAvoid = (avoid || []).every((q) => Math.pow((q.x - cx) / (rx + 38), 2) + Math.pow((q.y - cy) / (ry + 38), 2) > 1);
+      const okPonds = ponds.every((o) => Math.hypot(o.cx - cx, o.cy - cy) > (o.rx + rx) * 1.1);
+      if (okAvoid && okPonds) ponds.push({ cx, cy, rx, ry });
+    }
+    ponds.forEach((o) => {
+      const blobs = [[0, 0, 1, 1], [-0.45, 0.12, 0.62, 0.8], [0.5, -0.1, 0.58, 0.75]];
+      g.fillStyle = "#dccb8c"; // rive
+      blobs.forEach((bl) => { g.beginPath(); g.ellipse(o.cx + bl[0] * o.rx, o.cy + bl[1] * o.ry, o.rx * bl[2] + 5, o.ry * bl[3] + 5, 0, 0, Math.PI * 2); g.fill(); });
+      const wg = g.createRadialGradient(o.cx - o.rx * 0.2, o.cy - o.ry * 0.3, 2, o.cx, o.cy, o.rx * 1.1);
+      wg.addColorStop(0, "#8fd3f2"); wg.addColorStop(1, "#3d92c9");
+      g.fillStyle = wg;
+      blobs.forEach((bl) => { g.beginPath(); g.ellipse(o.cx + bl[0] * o.rx, o.cy + bl[1] * o.ry, o.rx * bl[2], o.ry * bl[3], 0, 0, Math.PI * 2); g.fill(); });
+      g.strokeStyle = "rgba(255,255,255,.55)"; g.lineWidth = 1.2; // reflets
+      for (let i = 0; i < 4; i++) {
+        const rx2 = o.rx * (0.15 + rnd() * 0.25), x = o.cx + (rnd() - 0.5) * o.rx, y = o.cy + (rnd() - 0.5) * o.ry * 0.9;
+        g.beginPath(); g.ellipse(x, y, rx2, rx2 * 0.28, 0, 0.15 * Math.PI, 0.85 * Math.PI); g.stroke();
+      }
+      for (let i = 0; i < 3; i++) { // nénuphars
+        const x = o.cx + (rnd() - 0.5) * o.rx * 1.1, y = o.cy + (rnd() - 0.5) * o.ry * 1.0, r = 4 + rnd() * 3;
+        g.fillStyle = "#3f9a45"; g.beginPath(); g.arc(x, y, r, 0.25, Math.PI * 2 - 0.25); g.lineTo(x, y); g.fill();
+        if (rnd() > 0.5) { g.fillStyle = "#fbcfe8"; g.beginPath(); g.arc(x + 1, y - 1, 1.8, 0, Math.PI * 2); g.fill(); }
+      }
+      g.strokeStyle = "#3a7a2c"; g.lineWidth = 1.5; // roseaux
+      for (let i = 0; i < 5; i++) {
+        const ang = rnd() * Math.PI * 2, x = o.cx + Math.cos(ang) * (o.rx + 2), y = o.cy + Math.sin(ang) * (o.ry + 2);
+        g.beginPath(); g.moveTo(x, y); g.lineTo(x + (rnd() - 0.5) * 3, y - 9 - rnd() * 4); g.stroke();
+        g.fillStyle = "#7a4a1e"; g.fillRect(x - 1, y - 12, 2.5, 4);
+      }
+    });
+    const inPond = (x, y, m) => ponds.some((o) => Math.pow((x - o.cx) / (o.rx + m), 2) + Math.pow((y - o.cy) / (o.ry + m), 2) < 1);
+
+    // touffes d'herbe + fleurs
     const tufts = Math.round(W * H / 700);
     for (let i = 0; i < tufts; i++) {
       const x = rnd() * W, y = rnd() * H, h = 4 + rnd() * 5;
+      if (inPond(x, y, 6)) continue;
       g.strokeStyle = rnd() > 0.5 ? "rgba(46,110,40,.55)" : "rgba(200,240,130,.55)";
       g.lineWidth = 1;
       g.beginPath();
@@ -8625,44 +8667,79 @@
       g.moveTo(x, y); g.lineTo(x + 2, y - h);
       g.stroke();
     }
-    // petites fleurs
     const flowers = ["#fde68a", "#ffffff", "#fca5a5", "#c4b5fd"];
     for (let i = 0; i < Math.round(W * H / 5000); i++) {
+      const x = rnd() * W, y = rnd() * H;
+      if (inPond(x, y, 6)) continue;
       g.fillStyle = flowers[Math.floor(rnd() * flowers.length)];
-      g.beginPath(); g.arc(rnd() * W, rnd() * H, 1.6, 0, Math.PI * 2); g.fill();
+      g.beginPath(); g.arc(x, y, 1.6, 0, Math.PI * 2); g.fill();
     }
-    // légère vignette pour fondre les bords
+
+    // arbres (feuillus et sapins), triés par y pour le recouvrement
+    const trees = [];
+    for (let tries = 0; tries < 400 && trees.length < Math.round(W * H / 9000); tries++) {
+      const x = 12 + rnd() * (W - 24), y = 20 + rnd() * (H - 30), sz = 11 + rnd() * 9, pine = rnd() > 0.55;
+      if (!far(x, y, 40) || inPond(x, y, 16)) continue;
+      if (trees.some((t) => Math.hypot(t.x - x, t.y - y) < 24)) continue;
+      trees.push({ x, y, sz, pine });
+    }
+    trees.sort((t1, t2) => t1.y - t2.y).forEach((t) => {
+      g.fillStyle = "rgba(0,0,0,.2)";
+      g.beginPath(); g.ellipse(t.x + t.sz * 0.35, t.y + 1, t.sz * 0.8, t.sz * 0.28, 0, 0, Math.PI * 2); g.fill();
+      g.fillStyle = "#6b4423"; g.fillRect(t.x - t.sz * 0.12, t.y - t.sz * 0.6, t.sz * 0.24, t.sz * 0.65);
+      if (t.pine) {
+        [["#1f6b3a", 0], ["#278049", 0.35], ["#2f9558", 0.7]].forEach((l, i) => {
+          const w = t.sz * (0.95 - i * 0.2), top = t.y - t.sz * (1.0 + l[1] + 0.0), bot = t.y - t.sz * (0.35 + l[1]);
+          g.fillStyle = l[0];
+          g.beginPath(); g.moveTo(t.x, top - t.sz * 0.5); g.lineTo(t.x + w, bot); g.lineTo(t.x - w, bot); g.closePath(); g.fill();
+        });
+      } else {
+        g.fillStyle = "#2f7d32"; g.beginPath(); g.arc(t.x, t.y - t.sz * 1.05, t.sz * 0.85, 0, Math.PI * 2); g.fill();
+        g.beginPath(); g.arc(t.x - t.sz * 0.5, t.y - t.sz * 0.75, t.sz * 0.6, 0, Math.PI * 2); g.fill();
+        g.beginPath(); g.arc(t.x + t.sz * 0.5, t.y - t.sz * 0.75, t.sz * 0.6, 0, Math.PI * 2); g.fill();
+        g.fillStyle = "rgba(170,230,110,.55)"; g.beginPath(); g.arc(t.x - t.sz * 0.25, t.y - t.sz * 1.3, t.sz * 0.4, 0, Math.PI * 2); g.fill();
+      }
+    });
+
     const vg = g.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.4, W / 2, H / 2, Math.max(W, H) * 0.75);
     vg.addColorStop(0, "rgba(0,0,0,0)"); vg.addColorStop(1, "rgba(20,60,20,.28)");
     g.fillStyle = vg; g.fillRect(0, 0, W, H);
 
-    forumMapBgCache = { key, canvas: c };
-    return c;
+    forumMapBgCache = { key, canvas: c, ponds };
+    return forumMapBgCache;
   }
 
-  // Animaux qui se promènent au hasard sur la plaine (coordonnées normalisées 0..1)
-  function forumMapStepAnimals(W, H) {
+  // Animaux qui se promènent au hasard (coordonnées normalisées 0..1), sans entrer dans l'eau
+  function forumMapStepAnimals(W, H, ponds) {
     const now = Date.now();
+    const wet = (nx, ny) => (ponds || []).some((o) => Math.pow((nx * W - o.cx) / (o.rx * 1.08 + 8), 2) + Math.pow((ny * H - o.cy) / (o.ry * 1.08 + 8), 2) < 1);
     if (!forumMapAnimals) {
       forumMapAnimals = FORUM_MAP_ANIMALS.map((emoji) => ({
-        emoji, x: 0.08 + Math.random() * 0.84, y: 0.08 + Math.random() * 0.84,
-        vx: 0, vy: 0, until: 0, face: Math.random() > 0.5 ? 1 : -1
+        emoji, x: 0.5, y: 0.5, vx: 0, vy: 0, until: 0, face: Math.random() > 0.5 ? 1 : -1, placed: false
       }));
       forumMapAnimalsAt = now;
     }
     const dt = Math.min(0.5, Math.max(0, (now - forumMapAnimalsAt) / 1000));
     forumMapAnimalsAt = now;
     forumMapAnimals.forEach((a) => {
+      if (!a.placed || wet(a.x, a.y)) {
+        for (let i = 0; i < 40; i++) {
+          a.x = 0.08 + Math.random() * 0.84; a.y = 0.08 + Math.random() * 0.84;
+          if (!wet(a.x, a.y)) break;
+        }
+        a.placed = true;
+      }
       if (now >= a.until) {
-        if (Math.random() < 0.3) { a.vx = 0; a.vy = 0; } // pause
+        if (Math.random() < 0.3) { a.vx = 0; a.vy = 0; }
         else {
-          const ang = Math.random() * Math.PI * 2, sp = 8 + Math.random() * 14; // px/s
+          const ang = Math.random() * Math.PI * 2, sp = 8 + Math.random() * 14;
           a.vx = Math.cos(ang) * sp; a.vy = Math.sin(ang) * sp;
         }
         a.until = now + 2000 + Math.random() * 5000;
       }
-      a.x += (a.vx * dt) / W;
-      a.y += (a.vy * dt) / H;
+      const nx = a.x + (a.vx * dt) / W, ny = a.y + (a.vy * dt) / H;
+      if (wet(nx, ny)) { a.vx = -a.vx; a.vy = -a.vy; a.until = now + 1500 + Math.random() * 3000; }
+      else { a.x = nx; a.y = ny; }
       if (a.x < 0.04) { a.x = 0.04; a.vx = Math.abs(a.vx); }
       if (a.x > 0.96) { a.x = 0.96; a.vx = -Math.abs(a.vx); }
       if (a.y < 0.04) { a.y = 0.04; a.vy = Math.abs(a.vy); }
@@ -8672,16 +8749,46 @@
   }
 
   function forumMapDrawAnimals(ctx, W, H) {
-    forumMapStepAnimals(W, H);
-    ctx.font = "24px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.save();
+    ctx.globalAlpha = 1;
+    ctx.font = "26px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
     forumMapAnimals.forEach((a) => {
       ctx.save();
       ctx.translate(a.x * W, a.y * H);
-      ctx.fillStyle = "rgba(0,0,0,.18)";
-      ctx.beginPath(); ctx.ellipse(0, 11, 11, 4, 0, 0, Math.PI * 2); ctx.fill(); // ombre
-      if (a.face > 0) ctx.scale(-1, 1); // les emojis regardent à gauche par défaut
+      ctx.fillStyle = "rgba(0,0,0,.22)";
+      ctx.beginPath(); ctx.ellipse(0, 12, 12, 4, 0, 0, Math.PI * 2); ctx.fill();
+      if (a.face > 0) ctx.scale(-1, 1);
+      ctx.fillStyle = "#000";
       ctx.fillText(a.emoji, 0, 0);
       ctx.restore();
+    });
+    ctx.restore();
+  }
+
+  // Nuages : dérivent lentement vers la droite, ombre portée sur la plaine
+  function forumMapCloudPath(ctx, c, W, H, dx, dy) {
+    const x = c.x * W + dx, y = c.y * H + dy;
+    ctx.beginPath();
+    c.puffs.forEach((q) => { ctx.moveTo(x + q[0] * c.s + q[2] * c.s, y + q[1] * c.s); ctx.arc(x + q[0] * c.s, y + q[1] * c.s, q[2] * c.s, 0, Math.PI * 2); });
+  }
+
+  function forumMapStepClouds(W, H) {
+    const now = Date.now();
+    if (!forumMapClouds) {
+      forumMapClouds = [];
+      for (let i = 0; i < 6; i++) {
+        const s = 16 + Math.random() * 14;
+        forumMapClouds.push({
+          x: Math.random() * 1.3 - 0.15, y: 0.05 + Math.random() * 0.9, s, v: 5 + Math.random() * 6,
+          puffs: [[0, 0, 1], [0.9, 0.15, 0.8], [-0.9, 0.2, 0.7], [0.4, -0.45, 0.8], [-0.35, -0.35, 0.65]],
+          at: now
+        });
+      }
+    }
+    forumMapClouds.forEach((c) => {
+      const dt = Math.min(0.5, (now - c.at) / 1000); c.at = now;
+      c.x += (c.v * dt) / W;
+      if (c.x > 1.2) { c.x = -0.2; c.y = 0.05 + Math.random() * 0.9; }
     });
   }
 
@@ -8695,29 +8802,44 @@
     }
     const ctx = canvas.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.globalAlpha = 1;
     ctx.clearRect(0, 0, W, H);
-    ctx.drawImage(forumMapBackground(W, H, dpr), 0, 0, W, H);
-    forumMapDrawAnimals(ctx, W, H);
 
+    // projection des colonies
     const pts = forumMapData.players;
+    let px = () => 0, py = () => 0;
+    const avoid = [];
+    if (pts.length) {
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      pts.forEach((p) => { minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x); minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y); });
+      const padX = Math.max(4, (maxX - minX) * 0.03), padY = Math.max(4, (maxY - minY) * 0.03);
+      minX -= padX; maxX += padX; minY -= padY; maxY += padY;
+      const m = 36;
+      const sc = Math.min((W - 2 * m) / (maxX - minX), (H - 2 * m) / (maxY - minY));
+      const ox = (W - sc * (maxX - minX)) / 2, oy = (H - sc * (maxY - minY)) / 2;
+      px = (x) => ox + (x - minX) * sc;
+      py = (y) => oy + (y - minY) * sc;
+      pts.forEach((p) => avoid.push({ x: px(p.x), y: py(p.y) }));
+    }
+
+    const bg = forumMapBackground(W, H, dpr, avoid);
+    ctx.drawImage(bg.canvas, 0, 0, W, H);
+    forumMapStepAnimals(W, H, bg.ponds);
+    forumMapStepClouds(W, H);
+
+    // ombres des nuages sur le sol
+    ctx.fillStyle = "rgba(10,40,10,.14)";
+    forumMapClouds.forEach((c) => { forumMapCloudPath(ctx, c, W, H, 26, 34); ctx.fill(); });
+
     if (!pts.length) {
+      forumMapDrawAnimals(ctx, W, H);
       ctx.fillStyle = "#1f3d1a"; ctx.font = "13px sans-serif"; ctx.textAlign = "left";
       ctx.fillText("Aucune coordonnée connue (ouvre la page Membres).", 12, 24);
       return;
     }
-    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-    pts.forEach((p) => { minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x); minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y); });
-    const padX = Math.max(4, (maxX - minX) * 0.03), padY = Math.max(4, (maxY - minY) * 0.03);
-    minX -= padX; maxX += padX; minY -= padY; maxY += padY;
-    const m = 36;
-    const sc = Math.min((W - 2 * m) / (maxX - minX), (H - 2 * m) / (maxY - minY));
-    const ox = (W - sc * (maxX - minX)) / 2, oy = (H - sc * (maxY - minY)) / 2;
-    const px = (x) => ox + (x - minX) * sc;
-    const py = (y) => oy + (y - minY) * sc;
 
     const now = Date.now();
     forumMapData.moves.forEach((mv) => {
-      const col = mv.kind === "attack" ? "#ef4444" : "#38bdf8";
       const x1 = px(mv.from.x), y1 = py(mv.from.y), x2 = px(mv.to.x), y2 = py(mv.to.y);
       ctx.setLineDash(mv.kind === "attack" ? [] : [6, 5]);
       ctx.strokeStyle = "rgba(255,255,255,.6)"; ctx.lineWidth = 4;
@@ -8728,26 +8850,31 @@
       const t = Math.max(0, Math.min(1, (now - mv.start) / Math.max(1, mv.end - mv.start)));
       const cx = x1 + (x2 - x1) * t, cy = y1 + (y2 - y1) * t;
       ctx.font = "18px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillStyle = "#000";
       ctx.fillText(mv.kind === "attack" ? FORUM_MAP_ICONS.attack : FORUM_MAP_ICONS.convoy, cx, cy);
     });
 
     const me = normalizePseudo(getDevUser());
     pts.forEach((p) => {
-      const icon = FORUM_MAP_ICONS.colony;
       const X = px(p.x), Y = py(p.y);
       if (normalizePseudo(p.name) === me) {
         ctx.fillStyle = "rgba(250,204,21,.45)"; ctx.strokeStyle = "#ca8a04"; ctx.lineWidth = 2.5;
         ctx.beginPath(); ctx.arc(X, Y, 14, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
       }
       ctx.font = "20px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-      ctx.fillStyle = "#fff";
-      ctx.fillText(icon, X, Y);
+      ctx.fillStyle = "#000";
+      ctx.fillText(FORUM_MAP_ICONS.colony, X, Y);
       ctx.font = "bold 11px sans-serif";
       const lx = Math.max(30, Math.min(W - 30, X)), ly = Y + 19;
       ctx.lineJoin = "round"; ctx.lineWidth = 3; ctx.strokeStyle = "rgba(255,255,255,.85)";
       ctx.strokeText(p.name, lx, ly);
       ctx.fillStyle = "#1f2a14"; ctx.fillText(p.name, lx, ly);
     });
+
+    // animaux au premier plan (toujours visibles), puis nuages translucides par-dessus
+    forumMapDrawAnimals(ctx, W, H);
+    ctx.fillStyle = "rgba(255,255,255,.28)";
+    forumMapClouds.forEach((c) => { forumMapCloudPath(ctx, c, W, H, 0, 0); ctx.fill(); });
   }
 
   function setupForumMap() {
@@ -8758,7 +8885,7 @@
 
     const box = document.createElement("div");
     box.id = "fmz-forum-map";
-    box.style.cssText = "margin:10px 8px;border:3px solid #5b3a1e;border-radius:14px;background:#f3e9c6;color:#3b2a14;font:12px sans-serif;overflow:hidden;box-shadow:0 0 0 2px #d9b36a,0 4px 12px rgba(0,0,0,.35)";
+    box.style.cssText = "box-sizing:border-box;max-width:calc(100vw - 16px);margin:10px 8px;border:3px solid #5b3a1e;border-radius:14px;background:#f3e9c6;color:#3b2a14;font:12px sans-serif;overflow:hidden;box-shadow:0 0 0 2px #d9b36a,0 4px 12px rgba(0,0,0,.35)";
     box.innerHTML = `
       <div id="fmz-forum-map-head" style="display:flex;justify-content:space-between;align-items:center;padding:9px 12px;background:linear-gradient(#7a5230,#5b3a1e);color:#fdf3d0;cursor:pointer;font-weight:700;letter-spacing:.3px">
         <span>🗺️ Carte de l'alliance — temps réel</span><span id="fmz-forum-map-arrow">${open ? "▾" : "▸"}</span>
