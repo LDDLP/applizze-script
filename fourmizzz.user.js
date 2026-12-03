@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.9.6-worker
+// @version      0.9.3-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.9.6-worker";
+  const SCRIPT_VERSION = "0.9.3-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -8538,6 +8538,179 @@
     el.innerHTML = buildMembersOrdersHtml(now);
   }
 
+  // ---------- Carte du forum : colonies + mouvements en temps réel ----------
+  const FORUM_MAP_OPEN_KEY = "fmz_forum_map_open_v1";
+  let forumMapTimer = null;
+  let forumMapData = { at: 0, players: [], moves: [], unlocated: 0 };
+
+  function forumMapCollect() {
+    const now = Date.now();
+    const byKey = new Map();
+    const addPlayer = (name) => {
+      const k = normalizePseudo(name);
+      if (!k || byKey.has(k)) return;
+      const c = getPlayerCoordinates(name);
+      if (c) byKey.set(k, { name: playerDisplayName(name), x: c.x, y: c.y });
+    };
+    DEFAULT_PLAYERS.forEach((p) => addPlayer(p.name));
+    (rosterState.players || []).forEach((p) => addPlayer(p.pseudo));
+
+    const coordOf = (obj, name) => {
+      const k = normalizePseudo(name);
+      if (byKey.has(k)) return byKey.get(k);
+      if (obj && Number(obj.x) && Number(obj.y)) return { name, x: Number(obj.x), y: Number(obj.y) };
+      return null;
+    };
+
+    const moves = [];
+    let unlocated = 0;
+    readCleanTimedArray(STORAGE_KEYS.attacks, now).forEach((a) => {
+      if (!a || !(Number(a.arrivalAt) > now)) return;
+      const from = coordOf(null, a.attacker);
+      const to = coordOf(null, a.targetPseudo || a.target);
+      if (!from || !to) { unlocated++; return; }
+      const start = Number(a.detectedAt || a.startAt || 0) || now;
+      moves.push({ kind: "attack", from, to, start, end: Number(a.arrivalAt), label: `${from.name} ⚔ ${to.name}` });
+    });
+    readCleanTimedArray(STORAGE_KEYS.movements, now).forEach((m) => {
+      if (!m || m.type !== "convoy" || !(Number(m.arrivalAt) > now)) return;
+      const fn = m.from && m.from.name, tn = m.to && m.to.name;
+      const from = coordOf(m.from, fn);
+      const to = coordOf(m.to, tn);
+      if (!from || !to) { unlocated++; return; }
+      const end = Number(m.arrivalAt);
+      const start = Number(m.startAt || 0) || end - Math.max(1, Number(m.duration || 0)) * 1000;
+      const qty = [m.wood ? formatNumber(m.wood) + " 🪵" : "", m.apples ? formatNumber(m.apples) + " 🍎" : ""].filter(Boolean).join(" ");
+      moves.push({ kind: "convoy", from, to, start, end, label: `${from.name} 🚚 ${to.name}${qty ? " (" + qty + ")" : ""}` });
+    });
+    forumMapData = { at: now, players: Array.from(byKey.values()), moves, unlocated };
+  }
+
+  function forumMapDraw(canvas) {
+    const dpr = window.devicePixelRatio || 1;
+    const W = canvas.clientWidth || 300;
+    const H = canvas.clientHeight || 260;
+    if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
+      canvas.width = Math.round(W * dpr);
+      canvas.height = Math.round(H * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = "#1b2a1f";
+    ctx.fillRect(0, 0, W, H);
+
+    const pts = forumMapData.players;
+    if (!pts.length) {
+      ctx.fillStyle = "#e5e7eb"; ctx.font = "13px sans-serif";
+      ctx.fillText("Aucune coordonnée connue (ouvre la page Membres).", 12, 24);
+      return;
+    }
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    pts.forEach((p) => { minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x); minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y); });
+    const padX = Math.max(8, (maxX - minX) * 0.08), padY = Math.max(8, (maxY - minY) * 0.08);
+    minX -= padX; maxX += padX; minY -= padY; maxY += padY;
+    const m = 22;
+    const sc = Math.min((W - 2 * m) / (maxX - minX), (H - 2 * m) / (maxY - minY));
+    const ox = (W - sc * (maxX - minX)) / 2, oy = (H - sc * (maxY - minY)) / 2;
+    const px = (x) => ox + (x - minX) * sc;
+    const py = (y) => oy + (y - minY) * sc;
+
+    // grille légère
+    ctx.strokeStyle = "rgba(255,255,255,.07)"; ctx.lineWidth = 1;
+    const step = Math.max(10, Math.round((maxX - minX) / 8 / 10) * 10);
+    for (let gx = Math.ceil(minX / step) * step; gx <= maxX; gx += step) { ctx.beginPath(); ctx.moveTo(px(gx), 0); ctx.lineTo(px(gx), H); ctx.stroke(); }
+    for (let gy = Math.ceil(minY / step) * step; gy <= maxY; gy += step) { ctx.beginPath(); ctx.moveTo(0, py(gy)); ctx.lineTo(W, py(gy)); ctx.stroke(); }
+
+    const now = Date.now();
+    forumMapData.moves.forEach((mv) => {
+      const col = mv.kind === "attack" ? "#ef4444" : "#38bdf8";
+      const x1 = px(mv.from.x), y1 = py(mv.from.y), x2 = px(mv.to.x), y2 = py(mv.to.y);
+      ctx.strokeStyle = col; ctx.globalAlpha = 0.45; ctx.lineWidth = 1.5;
+      ctx.setLineDash(mv.kind === "attack" ? [] : [5, 4]);
+      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+      ctx.setLineDash([]); ctx.globalAlpha = 1;
+      const t = Math.max(0, Math.min(1, (now - mv.start) / Math.max(1, mv.end - mv.start)));
+      const cx = x1 + (x2 - x1) * t, cy = y1 + (y2 - y1) * t;
+      ctx.fillStyle = col; ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(cx, cy, 5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    });
+
+    const me = normalizePseudo(getDevUser());
+    ctx.font = "11px sans-serif"; ctx.textBaseline = "middle";
+    pts.forEach((p) => {
+      const isMe = normalizePseudo(p.name) === me;
+      ctx.fillStyle = isMe ? "#facc15" : "#a3e635";
+      ctx.beginPath(); ctx.arc(px(p.x), py(p.y), isMe ? 6 : 4.5, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#f3f4f6";
+      const tx = px(p.x) + 8;
+      ctx.textAlign = tx + 60 > W ? "right" : "left";
+      ctx.fillText(p.name, ctx.textAlign === "right" ? px(p.x) - 8 : tx, py(p.y) - 9);
+    });
+  }
+
+  function forumMapLegendHtml() {
+    const now = Date.now();
+    const rows = forumMapData.moves
+      .slice().sort((a, b) => a.end - b.end)
+      .map((mv) => `<div style="display:flex;justify-content:space-between;gap:8px"><span>${mv.kind === "attack" ? "🔴" : "🔵"} ${esc(mv.label)}</span><b>${esc(formatDuration((mv.end - now) / 1000))}</b></div>`)
+      .join("");
+    const extra = forumMapData.unlocated ? `<div style="opacity:.7">${forumMapData.unlocated} mouvement(s) non localisé(s) (cible hors alliance ou coordonnées inconnues)</div>` : "";
+    return (rows || `<div style="opacity:.7">Aucun mouvement en cours.</div>`) + extra;
+  }
+
+  function setupForumMap() {
+    if (!IS_FORUM || !document.body) return;
+    if (document.getElementById("fmz-forum-map")) return;
+    let open = true;
+    try { open = localStorage.getItem(FORUM_MAP_OPEN_KEY) !== "0"; } catch (e) {}
+
+    const box = document.createElement("div");
+    box.id = "fmz-forum-map";
+    box.style.cssText = "margin:10px 8px;border:1px solid #3f6212;border-radius:8px;background:#14201a;color:#e5e7eb;font:12px sans-serif;overflow:hidden";
+    box.innerHTML = `
+      <div id="fmz-forum-map-head" style="display:flex;justify-content:space-between;align-items:center;padding:8px 10px;background:#1f3326;cursor:pointer;font-weight:700">
+        <span>🗺️ Carte de l'alliance — temps réel</span><span id="fmz-forum-map-arrow">${open ? "▾" : "▸"}</span>
+      </div>
+      <div id="fmz-forum-map-body" style="display:${open ? "block" : "none"}">
+        <canvas id="fmz-forum-map-canvas" style="width:100%;height:280px;display:block"></canvas>
+        <div style="padding:6px 10px;display:flex;gap:12px;flex-wrap:wrap"><span>🟢 colonie</span><span>🟡 moi</span><span>🔴 attaque</span><span>🔵 convoi</span></div>
+        <div id="fmz-forum-map-list" style="padding:4px 10px 10px;display:grid;gap:3px"></div>
+      </div>`;
+
+    const anchor = Array.from(document.querySelectorAll("a, button, input, span, td, div"))
+      .find((e) => e.children.length === 0 && /nouveau sujet/i.test(e.textContent || e.value || ""));
+    const host = anchor && (anchor.closest("table") || anchor.parentElement);
+    if (host && host.parentNode) host.parentNode.insertBefore(box, host);
+    else document.body.insertBefore(box, document.body.firstChild);
+
+    const body = box.querySelector("#fmz-forum-map-body");
+    const canvas = box.querySelector("#fmz-forum-map-canvas");
+    const list = box.querySelector("#fmz-forum-map-list");
+    let lastHtml = "";
+    const tick = () => {
+      if (document.hidden || body.style.display === "none") return;
+      if (Date.now() - forumMapData.at > 2000) forumMapCollect();
+      forumMapDraw(canvas);
+    };
+    const refreshList = () => {
+      if (document.hidden || body.style.display === "none") return;
+      const html = forumMapLegendHtml();
+      if (html !== lastHtml) { lastHtml = html; list.innerHTML = html; }
+    };
+    box.querySelector("#fmz-forum-map-head").addEventListener("click", () => {
+      const nowOpen = body.style.display === "none";
+      body.style.display = nowOpen ? "block" : "none";
+      box.querySelector("#fmz-forum-map-arrow").textContent = nowOpen ? "▾" : "▸";
+      try { localStorage.setItem(FORUM_MAP_OPEN_KEY, nowOpen ? "1" : "0"); } catch (e) {}
+      if (nowOpen) { forumMapCollect(); tick(); refreshList(); }
+    });
+    forumMapCollect(); tick(); refreshList();
+    if (forumMapTimer) clearInterval(forumMapTimer);
+    forumMapTimer = setInterval(() => { tick(); }, 500);
+    setInterval(refreshList, 5000);
+  }
+
   function runPageTick() {
     if (!document.body) return;
     removeLegacyRessourcesPanel();
@@ -8564,6 +8737,7 @@
     if (IS_REINE) scrapeReinePage();
     if (IS_FORUM) {
       scanForumMovements();
+      try { setupForumMap(); } catch (e) {}
     }
     scrapeAllianceMembersTdc();
     applyMemberRanks();
