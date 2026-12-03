@@ -8916,8 +8916,10 @@
       if (nowOpen) { forumMapCollect(); tick(); }
     });
     forumMapCollect(); tick();
-    if (forumMapTimer) clearInterval(forumMapTimer);
-    forumMapTimer = setInterval(() => { tick(); }, 100);
+    // Animation fluide : requestAnimationFrame (≈60 i/s, se met en pause seule quand l'onglet est caché)
+    if (forumMapTimer) cancelAnimationFrame(forumMapTimer);
+    const loop = () => { tick(); forumMapTimer = requestAnimationFrame(loop); };
+    forumMapTimer = requestAnimationFrame(loop);
   }
 
   function runPageTick() {
