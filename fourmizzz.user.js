@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.9.7-worker
+// @version      0.9.9-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.9.7-worker";
+  const SCRIPT_VERSION = "0.9.9-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -8540,6 +8540,7 @@
 
   // ---------- Carte du forum : colonies + mouvements en temps réel ----------
   const FORUM_MAP_OPEN_KEY = "fmz_forum_map_open_v1";
+  const FORUM_MAP_ICONS = { G: "🏭", P: "🏗️", C: "⛏️", R: "🪺", attack: "🚛", convoy: "🪵", unknown: "📍" };
   let forumMapTimer = null;
   let forumMapData = { at: 0, players: [], moves: [], unlocated: 0 };
 
@@ -8570,7 +8571,7 @@
       const to = coordOf(null, a.targetPseudo || a.target);
       if (!from || !to) { unlocated++; return; }
       const start = Number(a.detectedAt || a.startAt || 0) || now;
-      moves.push({ kind: "attack", from, to, start, end: Number(a.arrivalAt), label: `${from.name} ⚔ ${to.name}` });
+      moves.push({ kind: "attack", from, to, start, end: Number(a.arrivalAt), label: `${from.name} → ${to.name}` });
     });
     readCleanTimedArray(STORAGE_KEYS.movements, now).forEach((m) => {
       if (!m || m.type !== "convoy" || !(Number(m.arrivalAt) > now)) return;
@@ -8581,7 +8582,7 @@
       const end = Number(m.arrivalAt);
       const start = Number(m.startAt || 0) || end - Math.max(1, Number(m.duration || 0)) * 1000;
       const qty = [m.wood ? formatNumber(m.wood) + " 🪵" : "", m.apples ? formatNumber(m.apples) + " 🍎" : ""].filter(Boolean).join(" ");
-      moves.push({ kind: "convoy", from, to, start, end, label: `${from.name} 🚚 ${to.name}${qty ? " (" + qty + ")" : ""}` });
+      moves.push({ kind: "convoy", from, to, start, end, label: `${from.name} → ${to.name}${qty ? " (" + qty + ")" : ""}` });
     });
     forumMapData = { at: now, players: Array.from(byKey.values()), moves, unlocated };
   }
@@ -8632,20 +8633,24 @@
       ctx.setLineDash([]); ctx.globalAlpha = 1;
       const t = Math.max(0, Math.min(1, (now - mv.start) / Math.max(1, mv.end - mv.start)));
       const cx = x1 + (x2 - x1) * t, cy = y1 + (y2 - y1) * t;
-      ctx.fillStyle = col; ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5;
-      ctx.beginPath(); ctx.arc(cx, cy, 5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      ctx.font = "18px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText(mv.kind === "attack" ? FORUM_MAP_ICONS.attack : FORUM_MAP_ICONS.convoy, cx, cy);
     });
 
     const me = normalizePseudo(getDevUser());
-    ctx.font = "11px sans-serif"; ctx.textBaseline = "middle";
     pts.forEach((p) => {
-      const isMe = normalizePseudo(p.name) === me;
-      ctx.fillStyle = isMe ? "#facc15" : "#a3e635";
-      ctx.beginPath(); ctx.arc(px(p.x), py(p.y), isMe ? 6 : 4.5, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = "#f3f4f6";
-      const tx = px(p.x) + 8;
-      ctx.textAlign = tx + 60 > W ? "right" : "left";
-      ctx.fillText(p.name, ctx.textAlign === "right" ? px(p.x) - 8 : tx, py(p.y) - 9);
+      const r = rankOf(p.name);
+      const icon = (r && FORUM_MAP_ICONS[r.t]) || FORUM_MAP_ICONS.unknown;
+      const X = px(p.x), Y = py(p.y);
+      if (normalizePseudo(p.name) === me) {
+        ctx.fillStyle = "rgba(250,204,21,.35)"; ctx.strokeStyle = "#facc15"; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(X, Y, 14, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      }
+      ctx.font = "20px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillStyle = "#fff";
+      ctx.fillText(icon, X, Y);
+      ctx.font = "11px sans-serif"; ctx.fillStyle = "#f3f4f6";
+      ctx.fillText(p.name, Math.max(30, Math.min(W - 30, X)), Y + 17);
     });
   }
 
@@ -8653,7 +8658,7 @@
     const now = Date.now();
     const rows = forumMapData.moves
       .slice().sort((a, b) => a.end - b.end)
-      .map((mv) => `<div style="display:flex;justify-content:space-between;gap:8px"><span>${mv.kind === "attack" ? "🔴" : "🔵"} ${esc(mv.label)}</span><b>${esc(formatDuration((mv.end - now) / 1000))}</b></div>`)
+      .map((mv) => `<div style="display:flex;justify-content:space-between;gap:8px"><span>${mv.kind === "attack" ? FORUM_MAP_ICONS.attack : FORUM_MAP_ICONS.convoy} ${esc(mv.label)}</span><b>${esc(formatDuration((mv.end - now) / 1000))}</b></div>`)
       .join("");
     const extra = forumMapData.unlocated ? `<div style="opacity:.7">${forumMapData.unlocated} mouvement(s) non localisé(s) (cible hors alliance ou coordonnées inconnues)</div>` : "";
     return (rows || `<div style="opacity:.7">Aucun mouvement en cours.</div>`) + extra;
@@ -8674,7 +8679,7 @@
       </div>
       <div id="fmz-forum-map-body" style="display:${open ? "block" : "none"}">
         <canvas id="fmz-forum-map-canvas" style="width:100%;height:280px;display:block"></canvas>
-        <div style="padding:6px 10px;display:flex;gap:12px;flex-wrap:wrap"><span>🟢 colonie</span><span>🟡 moi</span><span>🔴 attaque</span><span>🔵 convoi</span></div>
+        <div style="padding:6px 10px;display:flex;gap:12px;flex-wrap:wrap"><span>🏭 grenier</span><span>🏗️ passeur</span><span>⛏️ chasseur</span><span>🪺 recrue</span><span>🚛 attaque</span><span>🪵 convoi</span><span>🟡 moi</span></div>
         <div id="fmz-forum-map-list" style="padding:4px 10px 10px;display:grid;gap:3px"></div>
       </div>`;
 
