@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      0.9.9-worker
+// @version      0.9.91-worker
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "0.9.9-worker";
+  const SCRIPT_VERSION = "0.9.91-worker";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -8540,7 +8540,10 @@
 
   // ---------- Carte du forum : colonies + mouvements en temps réel ----------
   const FORUM_MAP_OPEN_KEY = "fmz_forum_map_open_v1";
-  const FORUM_MAP_ICONS = { G: "🏭", P: "🏗️", C: "⛏️", R: "🪺", attack: "🚛", convoy: "🪵", unknown: "📍" };
+  const FORUM_MAP_ICONS = { colony: "⛰️", attack: "🐜", convoy: "🪵" };
+  const FORUM_MAP_ANIMALS = ["🦓", "🦒", "🐘", "🦏", "🦛", "🐪", "🐫", "🦘", "🦙"];
+  let forumMapAnimals = null;
+  let forumMapAnimalsAt = 0;
   let forumMapTimer = null;
   let forumMapData = { at: 0, players: [], moves: [], unlocated: 0 };
 
@@ -8637,6 +8640,51 @@
     return c;
   }
 
+  // Animaux qui se promènent au hasard sur la plaine (coordonnées normalisées 0..1)
+  function forumMapStepAnimals(W, H) {
+    const now = Date.now();
+    if (!forumMapAnimals) {
+      forumMapAnimals = FORUM_MAP_ANIMALS.map((emoji) => ({
+        emoji, x: 0.08 + Math.random() * 0.84, y: 0.08 + Math.random() * 0.84,
+        vx: 0, vy: 0, until: 0, face: Math.random() > 0.5 ? 1 : -1
+      }));
+      forumMapAnimalsAt = now;
+    }
+    const dt = Math.min(0.5, Math.max(0, (now - forumMapAnimalsAt) / 1000));
+    forumMapAnimalsAt = now;
+    forumMapAnimals.forEach((a) => {
+      if (now >= a.until) {
+        if (Math.random() < 0.3) { a.vx = 0; a.vy = 0; } // pause
+        else {
+          const ang = Math.random() * Math.PI * 2, sp = 8 + Math.random() * 14; // px/s
+          a.vx = Math.cos(ang) * sp; a.vy = Math.sin(ang) * sp;
+        }
+        a.until = now + 2000 + Math.random() * 5000;
+      }
+      a.x += (a.vx * dt) / W;
+      a.y += (a.vy * dt) / H;
+      if (a.x < 0.04) { a.x = 0.04; a.vx = Math.abs(a.vx); }
+      if (a.x > 0.96) { a.x = 0.96; a.vx = -Math.abs(a.vx); }
+      if (a.y < 0.04) { a.y = 0.04; a.vy = Math.abs(a.vy); }
+      if (a.y > 0.96) { a.y = 0.96; a.vy = -Math.abs(a.vy); }
+      if (a.vx > 1) a.face = 1; else if (a.vx < -1) a.face = -1;
+    });
+  }
+
+  function forumMapDrawAnimals(ctx, W, H) {
+    forumMapStepAnimals(W, H);
+    ctx.font = "24px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    forumMapAnimals.forEach((a) => {
+      ctx.save();
+      ctx.translate(a.x * W, a.y * H);
+      ctx.fillStyle = "rgba(0,0,0,.18)";
+      ctx.beginPath(); ctx.ellipse(0, 11, 11, 4, 0, 0, Math.PI * 2); ctx.fill(); // ombre
+      if (a.face > 0) ctx.scale(-1, 1); // les emojis regardent à gauche par défaut
+      ctx.fillText(a.emoji, 0, 0);
+      ctx.restore();
+    });
+  }
+
   function forumMapDraw(canvas) {
     const dpr = window.devicePixelRatio || 1;
     const W = canvas.clientWidth || 300;
@@ -8649,6 +8697,7 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, W, H);
     ctx.drawImage(forumMapBackground(W, H, dpr), 0, 0, W, H);
+    forumMapDrawAnimals(ctx, W, H);
 
     const pts = forumMapData.players;
     if (!pts.length) {
@@ -8684,8 +8733,7 @@
 
     const me = normalizePseudo(getDevUser());
     pts.forEach((p) => {
-      const r = rankOf(p.name);
-      const icon = (r && FORUM_MAP_ICONS[r.t]) || FORUM_MAP_ICONS.unknown;
+      const icon = FORUM_MAP_ICONS.colony;
       const X = px(p.x), Y = py(p.y);
       if (normalizePseudo(p.name) === me) {
         ctx.fillStyle = "rgba(250,204,21,.45)"; ctx.strokeStyle = "#ca8a04"; ctx.lineWidth = 2.5;
@@ -8717,7 +8765,7 @@
       </div>
       <div id="fmz-forum-map-body" style="display:${open ? "block" : "none"}">
         <div style="padding:6px 6px 0"><canvas id="fmz-forum-map-canvas" style="width:100%;height:min(80vh,640px);min-height:440px;display:block;border-radius:8px;border:2px solid #5b3a1e;box-shadow:inset 0 0 0 2px #d9b36a,inset 0 0 14px rgba(0,0,0,.35);box-sizing:border-box"></canvas></div>
-        <div style="padding:8px 12px 10px;display:flex;gap:6px 12px;flex-wrap:wrap"><span>🏭 grenier</span><span>🏗️ passeur</span><span>⛏️ chasseur</span><span>🪺 recrue</span><span>🚛 attaque</span><span>🪵 convoi</span><span>🟡 moi</span></div>
+        <div style="padding:8px 12px 10px;display:flex;gap:6px 12px;flex-wrap:wrap"><span>⛰️ colonie</span><span>🐜 attaque</span><span>🪵 convoi</span><span>🟡 moi</span></div>
       </div>`;
 
     const anchor = Array.from(document.querySelectorAll("a, button, input, span, td, div"))
@@ -8742,7 +8790,7 @@
     });
     forumMapCollect(); tick();
     if (forumMapTimer) clearInterval(forumMapTimer);
-    forumMapTimer = setInterval(() => { tick(); }, 500);
+    forumMapTimer = setInterval(() => { tick(); }, 100);
   }
 
   function runPageTick() {
