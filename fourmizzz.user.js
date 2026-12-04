@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.1.1
+// @version      1.0.9
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "1.1.1";
+  const SCRIPT_VERSION = "1.0.9";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -37,7 +37,6 @@
   const IS_CONSTRUCTION = PATH.includes("construction.php");
   const IS_LABORATOIRE = PATH.includes("laboratoire.php");
   const IS_REINE = PATH.includes("reine.php");
-  const IS_MEMBRE = PATH.includes("membre.php");
   const IS_FORUM = PATH.includes("alliance.php") && /(?:^|[?&])forum_menu(?:[=&]|$)/.test(SEARCH);
 
   const OWN_ALLIANCE_TAG = "LDDLP";
@@ -99,8 +98,6 @@
 
   // Liste des joueurs de l'alliance, importée depuis l'API officielle de Fourmizzz via le Worker
   const ROSTER_STORAGE_KEY = "fmz_alliance_roster_v1";
-  // Coordonnées lues sur les profils joueurs (Membre.php?Pseudo=...) : 100 % local, gardées dans le navigateur
-  const PROFILE_COORDS_KEY = "fmz_profile_coords_v1";
   const ROSTER_REFRESH_MS = 60 * 60 * 1000;
   let rosterState = { players: [], codeRequired: false, fetchedAt: 0, loading: false, fromServer: false, error: "" };
 
@@ -1865,53 +1862,9 @@
     return fb && typeof fb.va === "number" && fb.va > 0 ? fb.va : null;
   }
 
-  let profileCoordsCache = null;
-
-  function loadProfileCoords() {
-    if (profileCoordsCache) return profileCoordsCache;
-    let map = {};
-    try {
-      const raw = JSON.parse(localStorage.getItem(PROFILE_COORDS_KEY) || "{}");
-      if (raw && typeof raw === "object" && !Array.isArray(raw)) map = raw;
-    } catch (e) {}
-    profileCoordsCache = map;
-    return map;
-  }
-
-  // Page « Membre.php?Pseudo=… » : lit « Localisation : x=80 et y=52 » et l'enregistre pour ce joueur.
-  function scrapeMemberProfileCoords() {
-    if (!IS_MEMBRE || !document.body) return false;
-    let pseudo = "";
-    try {
-      const params = new URLSearchParams(window.location.search);
-      for (const [k, v] of params.entries()) {
-        if (k.toLowerCase() === "pseudo") { pseudo = v; break; }
-      }
-    } catch (e) {}
-    const key = normalizePseudo(pseudo);
-    if (!key) return false;
-    const text = document.body.innerText || "";
-    const m = text.match(/Localisation\s*:?\s*x\s*=\s*(-?\d+)\s*et\s*y\s*=\s*(-?\d+)/i);
-    if (!m) return false;
-    const x = Number(m[1]);
-    const y = Number(m[2]);
-    if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
-    const map = loadProfileCoords();
-    const prev = map[key];
-    if (prev && prev.x === x && prev.y === y) return false;
-    map[key] = { pseudo: String(pseudo).trim(), x, y, at: Date.now() };
-    try { localStorage.setItem(PROFILE_COORDS_KEY, JSON.stringify(map)); } catch (e) {}
-    return true;
-  }
-
   function getPlayerCoordinates(pseudo) {
     const norm = normalizePseudo(pseudo);
     if (!norm) return null;
-    // Coordonnées lues sur le profil du joueur : c'est la source la plus fraîche
-    const pc = loadProfileCoords()[norm];
-    if (pc && Number.isFinite(Number(pc.x)) && Number.isFinite(Number(pc.y))) {
-      return { x: Number(pc.x), y: Number(pc.y) };
-    }
     let player = DEFAULT_PLAYERS.find((p) => normalizePseudo(p.name) === norm);
     if (!player) {
       const rp = rosterState.players.find((p) => normalizePseudo(p.pseudo) === norm);
@@ -9795,7 +9748,6 @@
       scanForumMovements();
       try { setupForumMap(); } catch (e) {}
     }
-    try { scrapeMemberProfileCoords(); } catch (e) {}
     scrapeAllianceMembersTdc();
     applyMemberRanks();
     try { setupMembersOrdersBox(); } catch (e) {}
