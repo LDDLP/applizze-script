@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.0.5
+// @version      1.0.3
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "1.0.5";
+  const SCRIPT_VERSION = "1.0.3";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -91,7 +91,7 @@
   };
 
   let promptedThisLoad = false;
-  let authUi = { open: false, mode: "login", busy: false, error: "", info: "", pseudo: "", pass: "", pass2: "", code: "" };
+  let authUi = { open: false, mode: "login", busy: false, error: "", info: "", pseudo: "", pass: "", pass2: "", code: "", showPass: false };
   let cachedWorkerToken = "";
   let loginPromise = null;
   let silentLogin404Count = 0;
@@ -2123,12 +2123,14 @@
       ? `<div class="fmz-au-msg err">Liste en ligne indisponible : liste de secours affichée.</div>`
       : "";
 
+    const pwType = authUi.showPass ? "text" : "password";
+    const eyeBtn = `<button type="button" class="fmz-au-eye" tabindex="-1" aria-label="Afficher ou masquer le mot de passe" title="Afficher / masquer">${authUi.showPass ? "🙈" : "👁️"}</button>`;
     const passBlock = !chosen ? "" : `
         <label class="fmz-au-label" for="fmz-au-pass">${isReg ? "Crée ton mot de passe (4 caractères minimum)" : "Mot de passe"}</label>
-        <input id="fmz-au-pass" class="fmz-au-input" type="password" autocomplete="${isReg ? "new-password" : "current-password"}" placeholder="Mot de passe">
+        <div class="fmz-au-pw"><input id="fmz-au-pass" class="fmz-au-input" type="${pwType}" autocomplete="${isReg ? "new-password" : "current-password"}" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Mot de passe">${eyeBtn}</div>
         ${isReg ? `
         <label class="fmz-au-label" for="fmz-au-pass2">Confirmer le mot de passe</label>
-        <input id="fmz-au-pass2" class="fmz-au-input" type="password" autocomplete="new-password" placeholder="Retape le mot de passe">
+        <div class="fmz-au-pw"><input id="fmz-au-pass2" class="fmz-au-input" type="${pwType}" autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Retape le mot de passe">${eyeBtn}</div>
         ${(rosterState.codeRequired || (chosen && chosen.needsCode)) ? `
         <label class="fmz-au-label" for="fmz-au-code">${chosen && chosen.needsCode ? "Mot de passe admin (pseudo réservé)" : "Code d'alliance"}</label>
         <input id="fmz-au-code" class="fmz-au-input" type="text" autocomplete="off" autocapitalize="off" placeholder="${chosen && chosen.needsCode ? "Mot de passe administrateur" : "Demande-le à un officier"}">
@@ -2224,6 +2226,7 @@
     authUi.open = false;
     authUi.pass = "";
     authUi.pass2 = "";
+    authUi.showPass = false;
     if (markDismissed) {
       try { sessionStorage.setItem("fmz_auth_autoopen_done", "1"); } catch (e) {}
     }
@@ -2336,6 +2339,19 @@
     if (t.closest("#fmz-au-close")) { closeAuthPanel(true); return; }
     if (t.closest("#fmz-au-tab-login")) { authCaptureInputs(); authUi.mode = "login"; authUi.error = ""; renderAuthPanel(); return; }
     if (t.closest("#fmz-au-tab-register")) { authCaptureInputs(); authUi.mode = "register"; authUi.error = ""; renderAuthPanel(); return; }
+    const eye = t.closest(".fmz-au-eye");
+    if (eye) {
+      e.preventDefault();
+      authUi.showPass = !authUi.showPass;
+      const root = document.getElementById("fmz-gb-auth");
+      if (root) {
+        root.querySelectorAll("#fmz-au-pass, #fmz-au-pass2").forEach((inp) => { inp.type = authUi.showPass ? "text" : "password"; });
+        root.querySelectorAll(".fmz-au-eye").forEach((b) => { b.textContent = authUi.showPass ? "🙈" : "👁️"; });
+        const inp = eye.parentElement && eye.parentElement.querySelector("input");
+        if (inp) { try { inp.focus(); const n = inp.value.length; inp.setSelectionRange(n, n); } catch (err) {} }
+      }
+      return;
+    }
     if (t.closest("#fmz-au-submit")) { authSubmit(); return; }
     if (t.closest("#fmz-au-logout")) { authLogout(); return; }
   }
@@ -6090,6 +6106,12 @@
         background:#020617;color:#f8fafc;font-size:16px;margin:0;
       }
       #fmz-gb-auth .fmz-au-input:focus{outline:none;border-color:#22d3ee}
+      #fmz-gb-auth .fmz-au-pw{position:relative}
+      #fmz-gb-auth .fmz-au-pw .fmz-au-input{padding-right:44px}
+      #fmz-gb-auth .fmz-au-eye{
+        position:absolute;right:0;top:0;width:42px;height:40px;margin:0;padding:0;border:0;background:none;
+        color:#94a3b8;font-size:18px;line-height:40px;cursor:pointer;
+      }
       #fmz-gb-auth select.fmz-au-input{appearance:auto;-webkit-appearance:menulist;cursor:pointer}
       #fmz-gb-auth select.fmz-au-input option{background:#020617;color:#f8fafc}
       #fmz-gb-auth .fmz-au-btn{
