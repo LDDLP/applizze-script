@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.0.6
+// @version      1.0.7
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "1.0.6";
+  const SCRIPT_VERSION = "1.0.7";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -4681,7 +4681,7 @@
     return { wood, apples, total: wood + apples };
   }
 
-  // Reste à livrer (bois + pommes confondus : l'ordre porte sur un total de ressources)
+  // Reste à livrer (l'ordre porte sur du bois ; d'éventuelles anciennes livraisons de pommes comptent encore)
   function orderRemaining(o) {
     return Math.max(0, (Number(o && o.amount) || 0) - orderDelivered(o).total);
   }
@@ -5874,10 +5874,10 @@
 
     const rem = orderRemaining(o);
     const wVal = clampNonNegativeInt(rawWood);
-    const aVal = clampNonNegativeInt(rawApples);
+    const aVal = 0; // ordres de convoi : bois uniquement
 
-    if (wVal + aVal > rem) {
-      return { ok: false, message: `⚠️ Max restant : ${formatNumber(rem)} ressources (bois + pommes).` };
+    if (wVal > rem) {
+      return { ok: false, message: `⚠️ Max restant : ${formatNumber(rem)} bois.` };
     }
     if (wVal + aVal <= 0) {
       return { ok: false, message: "⚠️ Indique une quantité supérieure à 0." };
@@ -6827,25 +6827,23 @@
     const lateTxt = isLate ? `⚠️ En retard de ${formatDuration(Math.floor(lateInfo.lateMs / 1000))} · ` : "";
     const statusText = lateTxt + (del.total > 0
       ? `Livré ${formatNumber(del.total)} (${pct}%) · Reste ${formatNumber(rem)}`
-      : `À livrer : ${formatNumber(rem)} ressources`);
+      : `À livrer : ${formatNumber(rem)} bois`);
     const progHtml = del.total > 0 ? `<div class="fmz-gb-prog"><span style="width:${pct}%"></span></div>` : "";
 
     const dr = convoyDrafts[o.id] || {};
-    const defWood = Math.floor(rem / 2);
-    const wVal = dr.wood !== undefined ? Math.min(dr.wood, rem) : defWood;
-    const aVal = dr.apples !== undefined ? Math.min(dr.apples, Math.max(0, rem - wVal)) : rem - defWood;
+    // Les ordres de convoi ne portent que sur le bois (défaut : tout le reste à livrer)
+    const wVal = dr.wood !== undefined ? Math.min(dr.wood, rem) : rem;
 
     let actionBlock = "";
     if (giver && rem > 0) {
       actionBlock = `
-        <div class="fmz-gb-grid2">
-          <div><label class="fmz-gb-lbl">🪵 Bois</label><input class="fmz-gb-inp" data-od-f="wood" data-od-id="${esc(o.id)}" type="number" min="0" max="${rem}" value="${esc(wVal)}"></div>
-          <div><label class="fmz-gb-lbl">🍎 Pommes</label><input class="fmz-gb-inp" data-od-f="apples" data-od-id="${esc(o.id)}" type="number" min="0" max="${rem}" value="${esc(aVal)}"></div>
+        <div>
+          <label class="fmz-gb-lbl">🪵 Bois</label>
+          <input class="fmz-gb-inp" data-od-f="wood" data-od-id="${esc(o.id)}" type="number" min="0" max="${rem}" value="${esc(wVal)}">
         </div>
         <div class="fmz-gb-actions">
           <button class="fmz-gb-btn" data-od-act="allwood" data-od-id="${esc(o.id)}" type="button">Tout 🪵</button>
-          <button class="fmz-gb-btn" data-od-act="allapples" data-od-id="${esc(o.id)}" type="button">Tout 🍎</button>
-          <button class="fmz-gb-btn accent" data-od-act="half" data-od-id="${esc(o.id)}" type="button">50/50</button>
+          <button class="fmz-gb-btn accent" data-od-act="pct49" data-od-id="${esc(o.id)}" type="button">49 %</button>
           <button class="fmz-gb-btn primary" data-od-act="send" data-od-id="${esc(o.id)}" type="button">🚚 Livrer</button>
         </div>`;
     } else if (receiver) {
@@ -7654,25 +7652,22 @@
       const rem = orderRemaining(o);
       const card = target.closest("[data-od-card]");
       const woodInp = card ? card.querySelector('[data-od-f="wood"]') : null;
-      const applesInp = card ? card.querySelector('[data-od-f="apples"]') : null;
 
-      if (act === "allwood" || act === "allapples" || act === "half") {
-        const nextWood = act === "allwood" ? rem : act === "half" ? Math.floor(rem / 2) : 0;
-        const nextApples = rem - nextWood;
-        convoyDrafts[id] = { wood: nextWood, apples: nextApples };
-        if (woodInp) woodInp.value = String(nextWood);
-        if (applesInp) applesInp.value = String(nextApples);
+      if (act === "allwood" || act === "pct49") {
+        // 49 % (et non 50 %) : évite deux convois strictement identiques, pris pour des doublons
+        const nextWood = act === "allwood" ? rem : Math.max(1, Math.floor(rem * 0.49));
+        convoyDrafts[id] = { wood: Math.min(nextWood, rem) };
+        if (woodInp) woodInp.value = String(Math.min(nextWood, rem));
         return;
       }
 
       if (act === "send") {
         const dr = convoyDrafts[id] || {};
-        const rawWood = woodInp ? woodInp.value : (dr.wood !== undefined ? dr.wood : Math.floor(rem / 2));
-        const rawApples = applesInp ? applesInp.value : (dr.apples !== undefined ? dr.apples : rem - Math.floor(rem / 2));
+        const rawWood = woodInp ? woodInp.value : (dr.wood !== undefined ? dr.wood : rem);
         const res = prepareOrderDelivery({
           orderId: id,
           rawWood,
-          rawApples,
+          rawApples: 0,
           redirectToCommerce: true
         });
         lastCommerceMessage = res.message;
@@ -7697,18 +7692,12 @@
       const o = convoyOrders.find((item) => item && String(item.id) === String(id));
       const rem = o ? orderRemaining(o) : 0;
       const card = target.closest("[data-od-card]");
-      const otherField = field === "wood" ? "apples" : "wood";
-      const otherInp = card ? card.querySelector(`[data-od-f="${otherField}"]`) : null;
-      const otherVal = otherInp ? clampNonNegativeInt(otherInp.value) : 0;
-      // bois + pommes ne peuvent pas dépasser le reste à livrer de l'ordre
-      const clamped = Math.min(clampNonNegativeInt(target.value), Math.max(0, rem - otherVal));
+      // le bois ne peut pas dépasser le reste à livrer de l'ordre
+      const clamped = Math.min(clampNonNegativeInt(target.value), rem);
       if (String(clamped) !== String(target.value)) {
         target.value = String(clamped);
       }
-      convoyDrafts[id] = {
-        wood: field === "wood" ? clamped : otherVal,
-        apples: field === "apples" ? clamped : otherVal
-      };
+      convoyDrafts[id] = { wood: clamped };
     }
   }
 
