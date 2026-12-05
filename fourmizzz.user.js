@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.2.1
+// @version      1.2.2
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "1.2.1";
+  const SCRIPT_VERSION = "1.2.0";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -237,7 +237,20 @@
   const ALLIANCE_CFG_KEY = "fmz_alliance_cfg_v1";
   const COORD_TRY_KEY = "fmz_coord_try_v1";
   const COORD_TRY_EVERY_MS = 6 * 60 * 60 * 1000;
-  let allianceCfg = { colonies: null, coords: {} };
+  let allianceCfg = { colonies: null, coords: {}, shares: null };
+  // Pourcentages de partage modifiables par DEADKAT : S, XS, M, X, XL, XXL, R (recrue sans lettre), P, C, G (vide = automatique)
+  const PROD_SHARE_KEYS = ["S", "XS", "M", "X", "XL", "XXL", "R", "P", "C", "G"];
+  function sanitizeShares(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const out = {};
+    PROD_SHARE_KEYS.forEach((k) => {
+      const v = raw[k];
+      if (v === null || v === undefined || v === "") return;
+      const n = Number(v);
+      if (Number.isFinite(n) && n >= 0 && n <= 3) out[k] = n;
+    });
+    return Object.keys(out).length ? out : null;
+  }
   let coordImportBusy = false;
   let coordImportTimer = null;
   try {
@@ -245,18 +258,20 @@
     if (rawCfg && typeof rawCfg === "object") {
       allianceCfg = {
         colonies: Array.isArray(rawCfg.colonies) ? rawCfg.colonies : null,
-        coords: rawCfg.coords && typeof rawCfg.coords === "object" ? rawCfg.coords : {}
+        coords: rawCfg.coords && typeof rawCfg.coords === "object" ? rawCfg.coords : {},
+        shares: sanitizeShares(rawCfg.shares)
       };
     }
   } catch (e) {}
 
   function applyRemoteAllianceCfg(data) {
     if (!data || typeof data !== "object") return false;
-    if (!("colonies" in data) && !("coords" in data)) return false;
+    if (!("colonies" in data) && !("coords" in data) && !("shares" in data)) return false;
     const colonies = Array.isArray(data.colonies) ? data.colonies : null;
     const coords = data.coords && typeof data.coords === "object" ? data.coords : {};
-    if (JSON.stringify([colonies, coords]) === JSON.stringify([allianceCfg.colonies, allianceCfg.coords])) return false;
-    allianceCfg = { colonies, coords };
+    const shares = "shares" in data ? sanitizeShares(data.shares) : allianceCfg.shares;
+    if (JSON.stringify([colonies, coords, shares]) === JSON.stringify([allianceCfg.colonies, allianceCfg.coords, allianceCfg.shares])) return false;
+    allianceCfg = { colonies, coords, shares };
     try { localStorage.setItem(ALLIANCE_CFG_KEY, JSON.stringify(allianceCfg)); } catch (e) {}
     return true;
   }
@@ -266,7 +281,7 @@
     const token = baseUrl ? getStoredToken() : "";
     if (!token) return { ok: false, error: "Non connecté au Worker." };
     const res = await httpJsonRequest("POST", `${baseUrl}/api/config`, body, token);
-    if (res && res.ok && res.data) applyRemoteAllianceCfg({ colonies: res.data.colonies, coords: res.data.coords });
+    if (res && res.ok && res.data) applyRemoteAllianceCfg(Object.assign({ colonies: res.data.colonies, coords: res.data.coords }, "shares" in res.data ? { shares: res.data.shares } : {}));
     return res;
   }
 
@@ -404,7 +419,7 @@
         ? allianceCfg.colonies.filter((c) => c && keys.has(normalizePseudo(c.colony)) && keys.has(normalizePseudo(c.parent)))
         : null;
       if (Object.keys(keepCoords).length !== Object.keys(coords).length || (colonies && colonies.length !== allianceCfg.colonies.length)) {
-        allianceCfg = { colonies, coords: keepCoords };
+        allianceCfg = { colonies, coords: keepCoords, shares: allianceCfg.shares };
         try { localStorage.setItem(ALLIANCE_CFG_KEY, JSON.stringify(allianceCfg)); } catch (e) {}
       }
 
@@ -3532,6 +3547,7 @@
       const cfgData = {};
       if ("colonies" in data) cfgData.colonies = data.colonies;
       if ("coords" in data) cfgData.coords = data.coords;
+      if ("shares" in data) cfgData.shares = data.shares;
       applyRemoteAllianceCfg(cfgData);
     } catch (e) {}
 
@@ -3621,9 +3637,9 @@
     if (new RegExp(edge + "C" + end).test(t)) return { type: "C", tag: "C" };
     const g = t.match(new RegExp(edge + "G(\\d{1,2})" + end));
     if (g) return { type: "G", tag: "G" + g[1] };
-    // Passeur : une lettre S, M ou X juste devant (ex. "S Passeur", "M P3") fixe son palier de part, qui prévaut sur le poids de passeur.
+    // Passeur : un palier S, XS, M, X, XL ou XXL juste devant (ex. "S Passeur", "M P3") fixe son palier de part, qui prévaut sur le poids de passeur.
     const pLv = () => {
-      const m = t.match(new RegExp(edge + "([SMX])[\\s\\-/:]*(?:P\\d{1,2}|passeurs?)" + end, "i"));
+      const m = t.match(new RegExp(edge + "(XXL|XL|XS|S|M|X)[\\s\\-/:]*(?:P\\d{1,2}|passeurs?)" + end, "i"));
       return m ? m[1].toUpperCase() : "";
     };
     const pm = t.match(new RegExp(edge + "P(\\d{1,2})" + end));
@@ -3638,7 +3654,7 @@
     if (pw) { const lv = pLv(); return { type: "P", tag: "P" + (pw[1] || ""), ...(lv ? { lv } : {}) }; }
     if (/recrue/i.test(t)) {
       // Palier de part : une lettre isolee S, M ou X dans le grade (ex. "S Recrue 5")
-      const lv = t.match(new RegExp(edge + "([SMX])" + end));
+      const lv = t.match(new RegExp(edge + "(XXL|XL|XS|S|M|X)" + end));
       return { type: "R", tag: "recrue", lv: lv ? lv[1] : "" };
     }
     return { type: "", tag: "" };
@@ -5410,12 +5426,21 @@
     return !!o && samePseudo(o.from, user);
   }
 
+  // Livreurs autorisés à livrer n'importe quel ordre (sauf ceux qu'ils reçoivent eux-mêmes) : DEADKAT, legrotteuh, peps.
+  const ORDER_DELIVERY_PROXIES = ["deadkat", "legrotteuh", "peps"];
+  function isDeliveryProxy(user) {
+    return ORDER_DELIVERY_PROXIES.includes(normalizePseudo(user));
+  }
+  function canDeliverOrder(o, user) {
+    return !!o && (isOrderGiver(o, user) || (isDeliveryProxy(user) && !samePseudo(o.to, user)));
+  }
+
   function isOrderReceiver(o, user) {
     return !!o && samePseudo(o.to, user);
   }
 
   function getOrdersToDeliver(user) {
-    return convoyOrders.filter((o) => o && o.status !== "done" && isOrderGiver(o, user) && orderRemaining(o) > 0);
+    return convoyOrders.filter((o) => o && o.status !== "done" && canDeliverOrder(o, user) && orderRemaining(o) > 0);
   }
 
   function sortOrdersByTravel(list) {
@@ -5918,7 +5943,7 @@
       let matchingOrder = null;
       if (samePseudo(fromName, senderName) && (cv.wood > 0 || cv.apples > 0)) {
         const candidates = convoyOrders
-          .filter((o) => o && o.status !== "done" && isOrderGiver(o, fromName) && normalizePseudo(o.to) === destNorm && orderRemaining(o) > 0);
+          .filter((o) => o && o.status !== "done" && canDeliverOrder(o, fromName) && normalizePseudo(o.to) === destNorm && orderRemaining(o) > 0);
         if (pendingMatch && pendingMatch.orderId) {
           matchingOrder = candidates.find((o) => String(o.id) === String(pendingMatch.orderId)) || null;
         }
@@ -6529,13 +6554,13 @@
   }
 
   // ---------- Livraison d'un ordre ----------
-  // Seul le donneur de l'ordre peut le livrer.
+  // Seul le donneur de l'ordre (ou DEADKAT, legrotteuh, peps) peut le livrer.
   function prepareOrderDelivery({ orderId, rawWood, rawApples, redirectToCommerce = false, force = false }) {
     const o = convoyOrders.find((item) => item && String(item.id) === String(orderId));
     if (!o) return { ok: false, message: "⚠️ Ordre introuvable." };
 
     const devUser = getDevUser();
-    if (!isOrderGiver(o, devUser)) {
+    if (!canDeliverOrder(o, devUser)) {
       return { ok: false, message: `🔒 Seul ${playerDisplayName(o.from)} peut livrer cet ordre.` };
     }
 
@@ -7503,7 +7528,7 @@
     const del = orderDelivered(o);
     const amount = Number(o.amount) || 0;
     const pct = amount > 0 ? Math.min(100, Math.round((del.total / amount) * 100)) : 0;
-    const giver = isOrderGiver(o, devUser);
+    const giver = canDeliverOrder(o, devUser);
     const receiver = isOrderReceiver(o, devUser);
     const travel = Number(o.travelSec) > 0 ? `⏱️ ${formatDuration(Number(o.travelSec))}` : "⏱️ trajet inconnu";
     const lateInfo = getOrderState(o, now);
@@ -7563,9 +7588,9 @@
   function buildConvoyBubbleHtml(devUser, now, collapsedMap) {
     const withState = convoyOrders.map((o) => ({ o, st: getOrderState(o, now) }));
     const todo = sortOrdersByTravel(withState.filter((x) => x.st.state === "todo" || x.st.state === "late").map((x) => x.o));
-    const myDeliveries = todo.filter((o) => isOrderGiver(o, devUser));
+    const myDeliveries = todo.filter((o) => canDeliverOrder(o, devUser));
     const myReceptions = todo.filter((o) => isOrderReceiver(o, devUser));
-    const others = todo.filter((o) => !isOrderGiver(o, devUser) && !isOrderReceiver(o, devUser));
+    const others = todo.filter((o) => !canDeliverOrder(o, devUser) && !isOrderReceiver(o, devUser));
     const ongoingDirectConvoys = getOngoingDirectConvoys(now);
 
     const listHtml = (list, emptyText) =>
@@ -8421,7 +8446,7 @@
       }
 
       // Toute autre action concerne la livraison : réservée au donneur
-      if (!isOrderGiver(o, getDevUser())) {
+      if (!canDeliverOrder(o, getDevUser())) {
         lastCommerceMessage = `🔒 Seul ${playerDisplayName(o.from)} peut livrer cet ordre.`;
         renderGlobalBubble(true);
         return;
@@ -8644,8 +8669,18 @@
   // Part due : une recrue a droit a 30 % de la moyenne, les autres se partagent le reste a egalite.
   const PROD_MULT_24H = 48;
   const PROD_SHARE_RECRUE = 0.3;
-  // Recrues avec une lettre dans leur grade : S = 3 %, M = 15 %, X = 30 % de la moyenne.
-  const PROD_SHARE_RECRUE_TIERS = { S: 0.03, M: 0.15, X: 0.3 };
+  // Paliers par défaut (% de la moyenne) : S = 3 %, XS = 10 %, M = 20 %, X = 30 %, XL = 50 %, XXL = 75 %.
+  // DEADKAT peut les modifier (allianceCfg.shares) : voir getProdShares().
+  const PROD_TIER_DEFAULTS = { S: 0.03, XS: 0.1, M: 0.2, X: 0.3, XL: 0.5, XXL: 0.75 };
+  const PROD_TIER_ORDER = ["S", "XS", "M", "X", "XL", "XXL"];
+  // Parts effectives : paliers + recrue sans lettre ; P / C / G = null tant que DEADKAT n'a rien fixé (calcul automatique).
+  function getProdShares() {
+    const o = allianceCfg.shares || {};
+    const pick = (k, def) => (o[k] !== undefined && o[k] !== null && Number.isFinite(Number(o[k])) ? Number(o[k]) : def);
+    const out = { R: pick("R", PROD_SHARE_RECRUE), P: pick("P", null), C: pick("C", null), G: pick("G", null) };
+    PROD_TIER_ORDER.forEach((k) => { out[k] = pick(k, PROD_TIER_DEFAULTS[k]); });
+    return out;
+  }
   // Hors recrues : un chasseur a droit a 25 % de plus qu'un passeur (poids 1,25), un grenier a 10 % de plus (poids 1,10).
   // Ce qui reste apres les recrues est reparti au prorata de ces poids, le total de l'alliance reste equilibre.
   const PROD_ROLE_WEIGHT = { C: 1.25, G: 1.1 };
@@ -8793,15 +8828,23 @@
     // Part d'une recrue = 35 % de la moyenne ; les autres se partagent le reste a egalite
     // Chaque recrue a sa part (palier S / M / X, sinon part par defaut) ; les autres se partagent le reste.
     // Un passeur avec une lettre S/M/X devant son grade : la lettre prévaut, il prend la part du palier (comme une recrue).
-    const isFixed = (r) => r.role === "R" || (r.role === "P" && PROD_SHARE_RECRUE_TIERS[r.lv] !== undefined);
-    const recCoef = (r) => (r.role === "P" ? PROD_SHARE_RECRUE_TIERS[r.lv] : (O > 0 ? (PROD_SHARE_RECRUE_TIERS[r.lv] !== undefined ? PROD_SHARE_RECRUE_TIERS[r.lv] : PROD_SHARE_RECRUE) : 1));
-    const recrueShare = O > 0 ? PROD_SHARE_RECRUE : 1;
+    // Un rang est "fixe" (part en % de la moyenne) s'il est recrue, s'il porte un palier S/XS/M/X/XL/XXL,
+    // ou si DEADKAT a fixé un pourcentage pour son rang (P, C, G). Les autres se partagent le reste au prorata de leur poids.
+    const SH = getProdShares();
+    const tierOf = (r) => (r.role === "R" || r.role === "P") && SH[r.lv] !== undefined && PROD_TIER_ORDER.includes(r.lv) ? SH[r.lv] : null;
+    const isFixed = (r) => r.role === "R" || tierOf(r) !== null || ((r.role === "P" || r.role === "C" || r.role === "G") && SH[r.role] !== null);
+    const recCoef = (r) => {
+      if (r.role === "R") return O > 0 ? (tierOf(r) !== null ? tierOf(r) : SH.R) : 1;
+      if (tierOf(r) !== null) return tierOf(r);
+      return SH[r.role];
+    };
+    const recrueShare = O > 0 ? SH.R : 1;
     const recSum = rows.filter(isFixed).reduce((t, r) => t + recCoef(r), 0);
-    // Le reste (apres les recrues) est reparti entre les autres au prorata de leur poids de role (passeur 1, chasseur 1,25, grenier 1,10).
+    // Le reste (apres les rangs fixes) est reparti entre les autres au prorata de leur poids de role (passeur 1, chasseur 1,25, grenier 1,10).
     const weightSum = rows.filter((r) => !isFixed(r)).reduce((t, r) => t + prodRoleWeight(r.role), 0);
     const unit = O > 0 && weightSum > 0 ? (N - recSum) / weightSum : 1; // part d'un passeur
-    const roleCoef = { C: unit * PROD_ROLE_WEIGHT.C, G: unit * PROD_ROLE_WEIGHT.G, P: unit };
-    const otherShare = unit;
+    const roleCoef = { C: SH.C !== null ? SH.C : unit * PROD_ROLE_WEIGHT.C, G: SH.G !== null ? SH.G : unit * PROD_ROLE_WEIGHT.G, P: SH.P !== null ? SH.P : unit };
+    const otherShare = roleCoef.P;
 
     // Ordres en retard (lot > 24 h non solde) : le reste du est reporte, il s'ajoute au nouveau lot
     const lateOrders = convoyOrders.filter((o) => isOrderLate(o, now) && orderRemaining(o) > 0);
@@ -8819,10 +8862,12 @@
       r.lateRecv = lateOrders.filter((o) => normalizePseudo(o.to) === r.key).reduce((t, o) => t + orderRemaining(o), 0);
     });
     rows.sort((a, b) => b.tdc - a.tdc);
+    // Si DEADKAT fixe tous les rangs, la somme des parts peut ne pas faire 100 % : on le signale
+    const shareGap = rows.reduce((t, r) => t + r.shareCoef, 0) - N;
 
     const ats = rows.filter((r) => !r.isLive && r.at > 0).map((r) => r.at);
     return {
-      rows, unknown, N, R, O, total24, totalTdc, totalAvgTdc, partialHist, avg24, otherShare, roleCoef, recrueShare, colonyLinks,
+      rows, unknown, N, R, O, total24, totalTdc, totalAvgTdc, partialHist, avg24, otherShare, roleCoef, recrueShare, shareGap, colonyLinks,
       oldestAt: ats.length ? Math.min.apply(null, ats) : 0,
       now
     };
@@ -8905,7 +8950,7 @@
     if (prodOrdersMsg) html += `<div class="fmz-prod-warn">${esc(prodOrdersMsg)}</div>`;
 
     if (live.length) {
-      html += `<div class="fmz-prod-sub2">Ordres en cours — seul le donneur peut livrer</div>
+      html += `<div class="fmz-prod-sub2">Ordres en cours — seul le donneur (ou DEADKAT / legrotteuh / peps) peut livrer</div>
         <div class="fmz-prod-wrap"><table class="fmz-prod-t fmz-prod-ot"><thead><tr>
         <th>Donneur</th><th>Receveur</th><th>Montant</th><th>Trajet</th><th>État</th><th></th>
         </tr></thead><tbody>`;
@@ -8913,7 +8958,7 @@
         const st = getOrderState(o, now).state;
         const del = orderDelivered(o);
         const rem = orderRemaining(o);
-        const mineG = isOrderGiver(o, me);
+        const mineG = canDeliverOrder(o, me);
         const mineR = isOrderReceiver(o, me);
         const isTodo = st === "todo" || st === "late";
         const roomDot = isTodo && rem > 0 ? (() => {
@@ -8955,7 +9000,7 @@
         <th>Donneur</th><th>Receveur</th><th>Montant</th><th>Trajet</th>
         </tr></thead><tbody>`;
       proposed.forEach((o) => {
-        const mineG = isOrderGiver(o, me);
+        const mineG = canDeliverOrder(o, me);
         html += `<tr class="${mineG ? "fmz-prod-mine-give" : isOrderReceiver(o, me) ? "fmz-prod-mine-recv" : ""}">
           <td><span class="fmz-prod-name">${esc(o.from)}</span></td>
           <td><span class="fmz-prod-name">${esc(o.to)}</span></td>
@@ -9100,7 +9145,7 @@
       #fmz-prod-box .fmz-prod-adm-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 6px; font-size: 12.5px; }
       #fmz-prod-box .fmz-prod-adm-t { min-width: 150px; }
       #fmz-prod-box .fmz-prod-adm input, #fmz-prod-box .fmz-prod-adm select { padding: 3px 6px; border-radius: 6px; border: 1px solid #854d0e; background: #0b1220; color: #f8fafc; font-size: 12.5px; }
-      #fmz-prod-box .fmz-prod-adm input[type=number] { width: 64px; }
+      #fmz-prod-box .fmz-prod-adm input[type=number] { width: 72px; }
       #fmz-prod-box .fmz-prod-adm button { padding: 3px 9px; border-radius: 6px; border: 1px solid #b45309; background: #78350f; color: #fef3c7; font-size: 12px; font-weight: 700; cursor: pointer; }
       #fmz-prod-box .fmz-prod-adm-empty { font-size: 12px; color: #d6b36a; margin: 0 0 6px; }
       #fmz-prod-box .fmz-prod-adm-msg { margin-top: 6px; font-size: 12px; color: #fef3c7; }
@@ -9122,7 +9167,7 @@
     const opts = names.map((n) => `<option value="${esc(normalizePseudo(n))}">${esc(n)}</option>`).join("");
     const nameOf = (key) => names.find((n) => normalizePseudo(n) === key) || key;
     const cols = getProdColonies();
-    let h = `<div class="fmz-prod-adm"><div class="fmz-prod-adm-h">⚙️ Colonies et coordonnées <span>(réservé à DEADKAT)</span></div>`;
+    let h = `<div class="fmz-prod-adm"><div class="fmz-prod-adm-h">⚙️ Colonies, pourcentages et coordonnées <span>(réservé à DEADKAT)</span></div>`;
     cols.forEach((c, i) => {
       const pctTxt = (Number(c.pct) * 100).toFixed(1).replace(/\.0$/, "");
       h += `<div class="fmz-prod-adm-row"><span class="fmz-prod-adm-t"><b>${esc(nameOf(c.colony))}</b> → <b>${esc(nameOf(c.parent))}</b></span>
@@ -9135,6 +9180,20 @@
       <select class="fmz-adm-col"><option value="">Colonie…</option>${opts}</select> → <select class="fmz-adm-par"><option value="">Parent…</option>${opts}</select>
       <input type="number" class="fmz-adm-pct" min="0" max="90" step="0.5" value="29"> %
       <button type="button" data-prod-cfg="col-add">Ajouter</button></div>`;
+    // Pourcentages de partage (part due, en % de la moyenne) pour chaque rang
+    const SH = getProdShares();
+    const shLabel = { S: "S", XS: "XS", M: "M", X: "X", XL: "XL", XXL: "XXL", R: "Recrue (sans lettre)", P: "Passeurs", C: "Chasseurs", G: "Greniers" };
+    h += `<div class="fmz-prod-adm-sub">⚖️ Pourcentages de partage (% de la moyenne)</div>`;
+    h += `<div class="fmz-prod-adm-empty">Passeurs / Chasseurs / Greniers : laisse vide pour le calcul automatique (le reste est réparti entre eux).</div><div class="fmz-prod-adm-shares">`;
+    PROD_SHARE_KEYS.forEach((k) => {
+      const isAuto = k === "P" || k === "C" || k === "G";
+      const v = SH[k];
+      const valTxt = v === null || v === undefined ? "" : String(Math.round(v * 1000) / 10);
+      const def = isAuto ? "auto" : String(Math.round((k === "R" ? PROD_SHARE_RECRUE : PROD_TIER_DEFAULTS[k]) * 1000) / 10);
+      h += `<div class="fmz-prod-adm-row"><span class="fmz-prod-adm-t"><b>${esc(shLabel[k])}</b></span>
+        <input type="number" class="fmz-adm-share" data-share="${k}" min="0" max="300" step="0.5" value="${valTxt}" placeholder="${isAuto ? "auto" : ""}"> % <span style="opacity:.7">(défaut : ${def}${isAuto ? "" : " %"})</span></div>`;
+    });
+    h += `</div><div class="fmz-prod-adm-row"><button type="button" data-prod-cfg="sh-save">Enregistrer les pourcentages</button> <button type="button" data-prod-cfg="sh-reset">Valeurs par défaut</button></div>`;
     const missing = names.filter((n) => !getPlayerCoordinates(n));
     if (missing.length) {
       h += `<div class="fmz-prod-adm-sub">📍 Coordonnées manquantes (l'import automatique n'a pas pu les lire)</div>`;
@@ -9149,13 +9208,13 @@
     return h;
   }
 
-  async function prodCfgSend(body, okMsg) {
+  async function prodCfgSend(body, okMsg, needKey) {
     prodCfgMsg = "Enregistrement…";
     prodLastSig = "";
     setupProductionShareBox();
     const res = await postAllianceConfig(body);
-    if (res && res.ok && res.data && "coords" in res.data) prodCfgMsg = okMsg;
-    else if (res && res.ok) prodCfgMsg = "⚠️ Le Worker n'est pas à jour : déploie le nouveau worker.js.";
+    if (res && res.ok && res.data && (needKey || "coords") in res.data) prodCfgMsg = okMsg;
+    else if (res && res.ok) prodCfgMsg = needKey === "shares" ? "⚠️ Enregistré sur ton navigateur seulement : le Worker n'est pas à jour (op setShares), les autres joueurs ne verront pas ces pourcentages." : "⚠️ Le Worker n'est pas à jour : déploie le nouveau worker.js.";
     else prodCfgMsg = "⚠️ " + ((res && res.error) || "Échec de l'enregistrement.");
     prodLastSig = "";
     setupProductionShareBox();
@@ -9173,6 +9232,29 @@
       return inp && inp.value !== "" && v >= 0 && v <= 90 ? v / 100 : null;
     };
     const idx = Number(el.getAttribute("data-i"));
+    if (act === "sh-save" || act === "sh-reset") {
+      let shares = null;
+      if (act === "sh-save") {
+        const box = el.closest ? el.closest(".fmz-prod-adm") : null;
+        const raw = {};
+        let bad = "";
+        box && box.querySelectorAll(".fmz-adm-share").forEach((inp) => {
+          const k = inp.getAttribute("data-share");
+          const txt = String(inp.value || "").trim().replace(",", ".");
+          if (txt === "") return; // vide = défaut (P / C / G : automatique)
+          const v = Number(txt);
+          if (!Number.isFinite(v) || v < 0 || v > 300) bad = k;
+          else raw[k] = v / 100;
+        });
+        if (bad) return warn("Pourcentage invalide pour " + bad + " (entre 0 et 300).");
+        shares = sanitizeShares(raw);
+      }
+      // Appliqué tout de suite sur ce navigateur, puis envoyé au Worker pour les autres joueurs
+      allianceCfg = { colonies: allianceCfg.colonies, coords: allianceCfg.coords, shares };
+      try { localStorage.setItem(ALLIANCE_CFG_KEY, JSON.stringify(allianceCfg)); } catch (e) {}
+      prodCfgSend({ op: "setShares", shares }, act === "sh-reset" ? "✅ Pourcentages remis par défaut." : "✅ Pourcentages enregistrés (visibles par tous à la prochaine synchro).", "shares");
+      return;
+    }
     if (act === "col-save") {
       if (!cur[idx]) return;
       const pct = pctOf();
@@ -9266,7 +9348,7 @@
     html += `</tbody></table></div>`;
 
     html += `<div class="fmz-prod-note">Tout est calculé sur 24 h : production = TDC moyen des 24 dernières heures (pondéré par la durée de chaque valeur) × 48 · Moyenne = total ÷ nombre de joueurs.${d.partialHist ? `<br>Historique du TDC incomplet pour ${d.partialHist} joueur(s) : avant le premier relevé, leur TDC connu est supposé constant. Il se complète tout seul au fil des relevés.` : ""}<br>
-      Part due : une recrue a droit à ${pctRec} % de la moyenne ; avec une lettre dans son grade : S = ${Math.round(PROD_SHARE_RECRUE_TIERS.S * 100)} %, M = ${Math.round(PROD_SHARE_RECRUE_TIERS.M * 100)} %, X = ${Math.round(PROD_SHARE_RECRUE_TIERS.X * 100)} %. Un passeur avec S, M ou X devant son grade prend le même pourcentage (la lettre prévaut). Hors recrues : un passeur a droit à ${pctOther} % de la moyenne, un chasseur à 25 % de plus (${(d.roleCoef.C * 100).toFixed(1).replace(".", ",")} %), un grenier à 10 % de plus (${(d.roleCoef.G * 100).toFixed(1).replace(".", ",")} %).<br>
+      Part due : une recrue a droit à ${pctRec} % de la moyenne ; avec un palier dans son grade : ${PROD_TIER_ORDER.map((k) => k + " = " + prodFmtPct(getProdShares()[k] * 100, false)).join(", ")}. Un passeur avec un palier devant son grade prend le même pourcentage (le palier prévaut). Hors paliers : un passeur a droit à ${pctOther} % de la moyenne, un chasseur à ${(d.roleCoef.C * 100).toFixed(1).replace(".", ",")} %, un grenier à ${(d.roleCoef.G * 100).toFixed(1).replace(".", ",")} %.${Math.abs(d.shareGap) > 0.005 ? `<br><b style="color:#fbbf24">⚠️ Les parts fixées ne totalisent pas 100 % de la moyenne (écart ${d.shareGap > 0 ? "+" : "−"}${Math.abs(d.shareGap).toFixed(2).replace(".", ",")} part) : le total des partages n'est pas nul. Laisse au moins un rang P / C / G en automatique.</b>` : ""}<br>
       Colonies : une colonie reverse ${d.colonyLinks.length ? "" : "(aucune détectée) "}une part de sa production à son parent${d.colonyLinks.length ? " (" + d.colonyLinks.map((c) => esc(c.colony) + " → " + esc(c.parent) + " " + prodFmtPct(c.pct * 100, false)).join(", ") + ")" : ""} ; le total de l'alliance ne change pas, seule la production nette de chacun change.<br>
       Partage = production nette 24 h − part due : positif, le joueur donne ; négatif, il reçoit.${d.oldestAt ? `<br>Lecture la plus ancienne : ${esc(prodFmtAge(d.now - d.oldestAt))}. ✅ = TDC lu en direct sur cette page.` : ""}</div>`;
 
@@ -9322,7 +9404,7 @@
     try { open = localStorage.getItem(PROD_OPEN_KEY) === "1"; } catch (e) {}
     const d = open ? collectProductionData() : null;
     const sig = open
-      ? JSON.stringify([3, prodOrdersMsg, convoyOrdersSig(d.now), Math.floor(Date.now() / 60000), d.rows.map((r) => [r.key, r.tdc, r.role]), d.unknown, getProdColonies(), allianceCfg.coords, prodCfgMsg, isConvoyAdmin()])
+      ? JSON.stringify([3, prodOrdersMsg, convoyOrdersSig(d.now), Math.floor(Date.now() / 60000), d.rows.map((r) => [r.key, r.tdc, r.role]), d.unknown, getProdColonies(), allianceCfg.coords, allianceCfg.shares, prodCfgMsg, isConvoyAdmin()])
       : "closed";
     if (sig === prodLastSig && wrap.firstChild) return;
     // Ne pas effacer un pourcentage en cours de saisie : on redessine dès que le champ perd le focus
