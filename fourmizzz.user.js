@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.1.2
+// @version      1.1.3
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "1.1.2";
+  const SCRIPT_VERSION = "1.1.3";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -102,8 +102,8 @@
   let rosterState = { players: [], codeRequired: false, fetchedAt: 0, loading: false, fromServer: false, error: "" };
 
   // Espacement minimal entre deux envois du même type (moins d'écritures côté Worker / KV).
-  // Les données les plus changeantes (TDC, stats) ne partent qu'une fois toutes les 30 min ; le dernier état est toujours envoyé.
-  const SEND_MIN_GAP_MS = { players: 30 * 60 * 1000, stats: 30 * 60 * 1000, hunts: 45000, attacks: 45000 };
+  // Les données les plus changeantes (TDC, stats) ne partent qu'une fois toutes les 5 min ; le dernier état est toujours envoyé.
+  const SEND_MIN_GAP_MS = { players: 5 * 60 * 1000, stats: 5 * 60 * 1000, hunts: 20000, attacks: 20000 };
   const pendingSends = {};
   const pendingTimers = {};
 
@@ -3127,14 +3127,14 @@
 
   let presenceByKey = {};
   let presenceFetchedAt = 0;
-  let presenceWriteMs = 10 * 60 * 1000;
+  let presenceWriteMs = 3 * 60 * 1000;
   const presenceClearedLocal = {};
-  const PRESENCE_ONLINE_MS = 12 * 60 * 1000;
+  const PRESENCE_ONLINE_MS = 8 * 60 * 1000;
 
   async function pullPresence(baseUrl, token, force = false) {
     // La présence n'est affichée que dans la bulle Stats : inutile de l'interroger en arrière-plan.
     if (!force && !isStatsBubbleOpen()) return;
-    if (Date.now() - presenceFetchedAt < (force ? 60 * 1000 : 30 * 60 * 1000)) return;
+    if (Date.now() - presenceFetchedAt < (force ? 30 * 1000 : 3 * 60 * 1000)) return;
     presenceFetchedAt = Date.now();
     const res = await httpJsonRequest("GET", `${baseUrl}/api/presence`, undefined, token);
     if (!res.ok || !res.data || res.data.ok !== true) return;
@@ -3174,7 +3174,7 @@
     const clearBtn = key && key !== normalizePseudo(getDevUser()) && isConvoyAdmin()
       ? `<span class="fmz-gb-presence-x" data-presence-clear="${esc(key)}" data-presence-name="${esc(name)}" title="Retirer de la liste (admin)" role="button">✕</span>`
       : "";
-    return `<span class="fmz-gb-presence${p.online ? " on" : ""}" title="Vu actif avec le script (précision ~10 min)">${p.online ? "● " : ""}${esc(p.text)}${clearBtn}</span>`;
+    return `<span class="fmz-gb-presence${p.online ? " on" : ""}" title="Vu actif avec le script (précision ~5 min)">${p.online ? "● " : ""}${esc(p.text)}${clearBtn}</span>`;
   }
 
   async function clearPresenceManually(key, name) {
@@ -3223,14 +3223,14 @@
   const IDLE_AFTER_MS = 10 * 60 * 1000;
 
   function computeSyncDelay() {
-    if (document.hidden) return 15 * 60 * 1000;
+    if (document.hidden) return 5 * 60 * 1000;
     const now = Date.now();
     const idle = now - lastUserActivityAt > IDLE_AFTER_MS;
-    if (hasUrgentMovement(now)) return idle ? 90000 : 45000;
+    if (hasUrgentMovement(now)) return idle ? 90000 : 30000;
     if (idle) return 10 * 60 * 1000;
     const hasOpenOrder = Array.isArray(convoyOrders) && convoyOrders.some((o) => o && o.status !== "done");
-    if (hasOpenOrder) return unchangedStreak >= 4 ? 180000 : 90000;
-    return unchangedStreak >= 4 ? 10 * 60 * 1000 : 3 * 60 * 1000;
+    if (hasOpenOrder) return unchangedStreak >= 4 ? 120000 : 60000;
+    return unchangedStreak >= 4 ? 5 * 60 * 1000 : 90000;
   }
 
   function schedulePull(delay) {
