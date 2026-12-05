@@ -788,6 +788,9 @@
         pseudo: "",
         attackSpeed: null,
         workers: null,
+        food: null,
+        wood: null,
+        resAt: 0,
         buildings: {},
         lab: {},
         updatedAt: 0
@@ -799,6 +802,9 @@
       pseudo: cur.pseudo || playerDisplayName(pseudo),
       attackSpeed: cur.attackSpeed != null && Number.isFinite(Number(cur.attackSpeed)) ? Number(cur.attackSpeed) : null,
       workers: cur.workers != null && Number.isFinite(Number(cur.workers)) && Number(cur.workers) >= 0 ? Number(cur.workers) : null,
+      food: cur.food != null && Number.isFinite(Number(cur.food)) && Number(cur.food) >= 0 ? Number(cur.food) : null,
+      wood: cur.wood != null && Number.isFinite(Number(cur.wood)) && Number(cur.wood) >= 0 ? Number(cur.wood) : null,
+      resAt: Number(cur.resAt || 0),
       buildings: cleanLevelMap(cur.buildings, BUILDING_NAMES),
       lab: cleanLevelMap(cur.lab, LAB_NAMES),
       updatedAt: Number(cur.updatedAt || 0)
@@ -842,12 +848,23 @@
       patch && patch.workers !== undefined
         ? (patch.workers != null && Number.isFinite(Number(patch.workers)) && Number(patch.workers) >= 0 ? Math.floor(Number(patch.workers)) : null)
         : (prev.workers ?? null);
+    // Stocks exacts (pommes / bois) lus sur le cadran : partagés avec l'alliance via le Worker
+    const hasRes = !!patch && patch.food !== undefined && patch.wood !== undefined;
+    const patchFood = hasRes ? Number(patch.food) : NaN;
+    const patchWood = hasRes ? Number(patch.wood) : NaN;
+    const resValid = hasRes && Number.isFinite(patchFood) && patchFood >= 0 && Number.isFinite(patchWood) && patchWood >= 0;
+    const nextFood = resValid ? Math.floor(patchFood) : (prev.food ?? null);
+    const nextWood = resValid ? Math.floor(patchWood) : (prev.wood ?? null);
+    const nextResAt = resValid ? (Number(patch.resAt) || Date.now()) : Number(prev.resAt || 0);
     if (
       map[norm] &&
       sameLevels(prev.buildings, nextBuildings) &&
       sameLevels(prev.lab, nextLab) &&
       (prev.attackSpeed ?? null) === (nextVa ?? null) &&
-      (prev.workers ?? null) === (nextWorkers ?? null)
+      (prev.workers ?? null) === (nextWorkers ?? null) &&
+      (prev.food ?? null) === (nextFood ?? null) &&
+      (prev.wood ?? null) === (nextWood ?? null) &&
+      Number(prev.resAt || 0) === Number(nextResAt || 0)
     ) {
       return prev;
     }
@@ -860,6 +877,9 @@
           ? (patch.attackSpeed != null && Number.isFinite(Number(patch.attackSpeed)) ? Number(patch.attackSpeed) : null)
           : prev.attackSpeed,
       workers: nextWorkers,
+      food: nextFood,
+      wood: nextWood,
+      resAt: nextResAt,
       buildings: nextBuildings,
       lab: nextLab,
       updatedAt: Date.now()
@@ -881,6 +901,7 @@
               ...(curTdc != null && curTdc > 0 ? { tdc: curTdc } : {}),
               attackSpeed: next.attackSpeed,
               workers: next.workers,
+              ...(next.food != null && next.wood != null ? { food: next.food, wood: next.wood, resAt: next.resAt } : {}),
               buildings: next.buildings,
               lab: next.lab,
               updatedAt: next.updatedAt
@@ -908,9 +929,28 @@
       const remoteUpdated = Number(p.updatedAt || 0);
       const localUpdated = Number(prev.updatedAt || 0);
 
-      if (remoteUpdated && localUpdated && remoteUpdated < localUpdated) continue;
+      // Stocks partagés : appliqués seulement s'ils sont plus récents que ceux déjà connus
+      const resPatch = {};
+      if (p.food != null && p.food !== "" && p.wood != null && p.wood !== "") {
+        const rFood = Number(p.food);
+        const rWood = Number(p.wood);
+        const rAt = Number(p.resAt || 0);
+        if (Number.isFinite(rFood) && rFood >= 0 && Number.isFinite(rWood) && rWood >= 0 && rAt > Number(prev.resAt || 0)) {
+          resPatch.food = rFood;
+          resPatch.wood = rWood;
+          resPatch.resAt = rAt;
+        }
+      }
 
-      const patch = {};
+      if (remoteUpdated && localUpdated && remoteUpdated < localUpdated) {
+        if (Object.keys(resPatch).length) {
+          updatePlayerProfile(name, resPatch, false);
+          changed = true;
+        }
+        continue;
+      }
+
+      const patch = { ...resPatch };
       const labLevelVa = p.lab && p.lab["Vitesse d'attaque"] && p.lab["Vitesse d'attaque"].level;
       const rawVa = (labLevelVa !== undefined && labLevelVa !== null && labLevelVa !== "") ? labLevelVa : (p.attackSpeed ?? p.va);
       if (rawVa !== undefined && rawVa !== null && rawVa !== "") {
@@ -4145,24 +4185,82 @@
     }
   }
 
+  // --- Lecture du cadran : par les nœuds de texte (même si le nombre et l'icône sont mélangés dans un même élément),
+  // avec l'icône de CHAQUE ligne comme indice (jamais celles des conteneurs voisins), puis l'ordre d'affichage en secours.
+  const RES_NUM_RE = /^\d[\d\s\u00a0\u202f\u2009]*$/;
+  const RES_MAIL_RE = /mail|messag|enveloppe|envelope|msg|courrier|lettre|inbox|notif/i;
+  const RES_KINDS = [
+    ["workers", /fourmi|ouvri|worker|\bant\b|population/i],
+    ["food", /pomme|nourr|apple|food|fruit/i],
+    ["wood", /bois|mat[eé]r|wood|\blog\b|b[uû]che|tronc/i],
+    ["tdc", /herbe|grass|terrain|tdc|chasse|pelouse|brin/i]
+  ];
+  const resPanelCache = { root: null, nextSearchAt: 0, heads: 0, debugHtml: "" };
+
+  function resIsOwnUi(el) {
+    return !!(el && el.closest && el.closest('[id^="fmz-"]'));
+  }
+  function resIsNumNode(n) {
+    const t = n.nodeValue;
+    return !!t && t.length <= 24 && RES_NUM_RE.test(t.trim());
+  }
+  function resNumNodes(root) {
+    const out = [];
+    const tw = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let n;
+    while ((n = tw.nextNode())) if (resIsNumNode(n)) out.push(n);
+    return out;
+  }
+  function resCountNums(root, cap) {
+    let c = 0;
+    const tw = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let n;
+    while ((n = tw.nextNode())) {
+      if (resIsNumNode(n) && ++c > cap) break;
+    }
+    return c;
+  }
+
   function findResourcePanelRoot() {
+    const cache = resPanelCache;
+    if (cache.root && cache.root.isConnected) return cache.root;
+    cache.root = null;
+    const now = Date.now();
+    if (now < cache.nextSearchAt || !document.body) return null;
+    cache.nextSearchAt = now + 2500;
     const pseudo = String(getDevUser() || "").trim();
     if (!pseudo) return null;
-    const reHead = new RegExp("^S\\d+\\s+" + pseudo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$", "i");
-    const own = (el) => el.closest && (el.closest("#fmz-gb-root") || el.closest("#fmz-gb-left-dock") || el.closest("#fmz-res-diag"));
-    let header = null;
-    for (const el of document.querySelectorAll("div,span,td,th,p,b,strong,a,h1,h2,h3,h4")) {
-      if (el.children.length > 1 || own(el)) continue;
-      if (reHead.test((el.textContent || "").replace(/\s+/g, " ").trim())) { header = el; break; }
+    const reHead = new RegExp("^(S\\d+\\s+)?" + pseudo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$", "i");
+    const heads = [];
+    const tw = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    let n;
+    while ((n = tw.nextNode())) {
+      const t = n.nodeValue;
+      if (!t || t.length > 60) continue;
+      const txt = t.replace(/\s+/g, " ").trim();
+      if (!txt || !reHead.test(txt)) continue;
+      const el = n.parentElement;
+      if (!el || resIsOwnUi(el) || el.closest("script,style,textarea,select,option")) continue;
+      heads.push({ el, prefixed: /^S\d+\s/i.test(txt) });
     }
-    if (!header) return null;
-    let node = header;
-    while (node && node !== document.body) {
-      const nums = Array.from(node.querySelectorAll("*")).filter(
-        (el) => el !== header && el.children.length === 0 && /^\d[\d\s\u00a0\u202f]*$/.test((el.textContent || "").trim())
-      );
-      if (nums.length >= 4) return node;
-      node = node.parentElement;
+    cache.heads = heads.length;
+    cache.debugHtml = "";
+    heads.sort((a, b) => Number(b.prefixed) - Number(a.prefixed));
+    for (const h of heads) {
+      let node = h.el;
+      while (node && node !== document.body) {
+        const c = resCountNums(node, 12);
+        if (c > 11) break; // on est monté trop haut : ce n'est plus le cadran
+        if (c >= 4) {
+          cache.root = node;
+          return node;
+        }
+        node = node.parentElement;
+      }
+    }
+    if (heads.length) {
+      const up = heads[0].el.parentElement && heads[0].el.parentElement.parentElement;
+      cache.debugHtml = ((up || heads[0].el).outerHTML || "").replace(/\s+/g, " ").slice(0, 4000);
     }
     return null;
   }
@@ -4170,45 +4268,98 @@
   function readResourcePanel() {
     const root = findResourcePanelRoot();
     if (!root) return null;
-    const leaves = Array.from(root.querySelectorAll("*")).filter(
-      (el) => el.children.length === 0 && /^\d[\d\s\u00a0\u202f]*$/.test((el.textContent || "").trim())
-    );
-    const ctxOf = (el) => {
+    const nodes = resNumNodes(root);
+    if (nodes.length < 4) {
+      resPanelCache.root = null; // le cadran a été reconstruit : on le recherchera à nouveau
+      return null;
+    }
+    // Nombre de valeurs contenues dans chaque élément : sert à isoler la « ligne » de chaque valeur
+    const cnt = new Map();
+    nodes.forEach((nd) => {
+      for (let e = nd.parentElement; e; e = e.parentElement) {
+        cnt.set(e, (cnt.get(e) || 0) + 1);
+        if (e === root) break;
+      }
+    });
+    const attrsOf = (e) => {
+      let bg = "";
+      try { bg = getComputedStyle(e).backgroundImage || ""; } catch (err) {}
+      const cls = typeof e.className === "string" ? e.className : (e.getAttribute && e.getAttribute("class")) || "";
+      return [e.id || "", cls, e.getAttribute("title") || "", e.getAttribute("alt") || "", e.getAttribute("src") || "",
+        e.getAttribute("data-icon") || "", e.getAttribute("style") || "", bg !== "none" ? bg : ""].join(" ");
+    };
+    const ctxOf = (nd) => {
+      const el = nd.parentElement;
+      let row = el;
+      while (row !== root && row.parentElement && (cnt.get(row.parentElement) || 0) === 1) row = row.parentElement;
       const parts = [];
-      let n = el;
-      for (let i = 0; i < 4 && n && n !== root.parentElement; i++, n = n.parentElement) {
-        parts.push(n.id || "", typeof n.className === "string" ? n.className : "", n.getAttribute ? (n.getAttribute("title") || "") + " " + (n.getAttribute("alt") || "") : "");
-        n.querySelectorAll && n.querySelectorAll("img").forEach((im) => parts.push(im.getAttribute("src") || "", im.getAttribute("alt") || "", im.getAttribute("title") || ""));
-        if (n.parentElement === root) break;
+      for (let e = el; e; e = e.parentElement) {
+        parts.push(attrsOf(e));
+        if (e === row) break;
+      }
+      Array.from(row.querySelectorAll("*")).slice(0, 24).forEach((e) => parts.push(attrsOf(e)));
+      const prev = row.previousElementSibling;
+      if (prev && !cnt.has(prev)) {
+        parts.push(attrsOf(prev));
+        Array.from(prev.querySelectorAll("*")).slice(0, 8).forEach((e) => parts.push(attrsOf(e)));
       }
       return parts.join(" ");
     };
-    const kinds = [
-      ["workers", /fourmi|ouvri|worker|\bant\b/i],
-      ["food", /pomme|nourr|apple|food/i],
-      ["wood", /bois|mat[eé]r|wood|log\b/i],
-      ["tdc", /herbe|grass|terrain|tdc|chasse/i]
-    ];
-    const toInt = (el) => parseInt((el.textContent || "").replace(/[^\d]/g, ""), 10);
+
+    const items = nodes
+      .map((nd) => ({ value: parseInt(nd.nodeValue.replace(/\D/g, ""), 10), ctx: ctxOf(nd) }))
+      .filter((it) => Number.isFinite(it.value));
+    items.forEach((it) => {
+      it.mail = RES_MAIL_RE.test(it.ctx);
+      it.kinds = RES_KINDS.filter(([, re]) => re.test(it.ctx)).map((k) => k[0]);
+      it.how = it.mail ? "courrier (ignoré)" : "";
+    });
+    const live = items.filter((it) => !it.mail);
     const out = {};
+    const used = new Set();
+    // 1) icône / nom reconnu sans ambiguïté
+    live.forEach((it) => {
+      if (it.kinds.length === 1 && !(it.kinds[0] in out)) {
+        out[it.kinds[0]] = it.value;
+        it.how = it.kinds[0] + " (icône)";
+        used.add(it);
+      }
+    });
+    // 2) plusieurs types possibles : le premier encore libre
+    live.forEach((it) => {
+      if (used.has(it)) return;
+      const k = it.kinds.find((kk) => !(kk in out));
+      if (k) {
+        out[k] = it.value;
+        it.how = k + " (icône, ambigu)";
+        used.add(it);
+      }
+    });
+    // 3) ordre d'affichage (ouvrières, pommes, bois, terrain de chasse) ; les petits compteurs de courrier sont écartés
+    const missing = RES_KINDS.map((k) => k[0]).filter((k) => !(k in out));
     let via = "icons";
-    const rest = [];
-    for (const el of leaves) {
-      const ctx = ctxOf(el);
-      if (/mail|message|enveloppe|msg|courrier/i.test(ctx)) continue;
-      const hit = kinds.find(([k, re]) => !(k in out) && re.test(ctx));
-      if (hit) out[hit[0]] = toInt(el);
-      else rest.push(el);
-    }
-    // Sinon : l'ordre d'affichage (ouvrières, pommes, bois, terrain de chasse)
-    const missing = kinds.map((k) => k[0]).filter((k) => !(k in out));
     if (missing.length) {
-      via = Object.keys(out).length ? "mixed" : "order";
-      missing.forEach((k, i) => { if (rest[i]) out[k] = toInt(rest[i]); });
+      let rest = live.filter((it) => !used.has(it));
+      if (rest.length > missing.length) {
+        const drop = new Set(rest.slice().sort((a, b) => a.value - b.value).slice(0, rest.length - missing.length));
+        rest.filter((it) => drop.has(it)).forEach((it) => { it.how = "écarté (petit compteur)"; });
+        rest = rest.filter((it) => !drop.has(it));
+      }
+      missing.forEach((k, i) => {
+        if (rest[i]) {
+          out[k] = rest[i].value;
+          rest[i].how = k + " (ordre)";
+        }
+      });
+      via = Object.keys(out).length > missing.length ? "mixed" : "order";
     }
-    const ok = ["workers", "food", "wood", "tdc"].every((k) => Number.isFinite(out[k]));
-    return { root, values: out, via, ok };
+    const ok = Number.isFinite(out.food) && Number.isFinite(out.wood);
+    const detail = items.map((it) => "  " + it.value + " → " + (it.how || "?") + (it.kinds.length ? "  [" + it.kinds.join(",") + "]" : "")).join("\n");
+    return { root, values: out, via, ok, detail };
   }
+
+  const RES_SHARE_AT_KEY = "fmz_res_share_at_v1";
+  const RES_SHARE_MS = 30 * 60 * 1000; // partage des stocks avec l'alliance : au plus toutes les 30 min (limite KV)
 
   function scanResourcePanel() {
     if (!document.body) return;
@@ -4218,16 +4369,30 @@
     const sig = [v.workers, v.food, v.wood, v.tdc].join("|");
     if (sig === lastResPanelSig) return;
     lastResPanelSig = sig;
-    try {
-      localStorage.setItem(OWN_RES_KEY, JSON.stringify({ ...v, at: Date.now() }));
-    } catch (e) {}
-    // Les ouvrières du cadran remplacent la lecture de la page Reine (synchro au plus toutes les 5 min)
     const now = Date.now();
+    try {
+      localStorage.setItem(OWN_RES_KEY, JSON.stringify({ ...v, at: now }));
+    } catch (e) {}
+    const me = getDevUser();
+    const workersPatch = Number.isFinite(v.workers) ? { workers: v.workers } : {};
+    // Partage des stocks exacts (page joueur de chacun) : une fois au premier relevé, puis toutes les 30 min
+    let lastShare = 0;
+    try { lastShare = Number(localStorage.getItem(RES_SHARE_AT_KEY) || 0); } catch (e) {}
+    const knownMe = getKnownAllianceKeys().has(normalizePseudo(me));
+    const dueShare = !(now - lastShare >= 0 && now - lastShare < RES_SHARE_MS);
+    if (knownMe && dueShare) {
+      try { localStorage.setItem(RES_SHARE_AT_KEY, String(now)); } catch (e) {}
+      lastWorkersSyncAt = now;
+      updatePlayerProfile(me, { ...workersPatch, food: v.food, wood: v.wood, resAt: now }, true);
+      return;
+    }
+    // Entre deux partages : le profil local garde le dernier relevé partagé, seules les ouvrières sont tenues à jour
+    if (!Object.keys(workersPatch).length) return;
     if (now - lastWorkersSyncAt > 5 * 60 * 1000) {
       lastWorkersSyncAt = now;
-      updatePlayerProfile(getDevUser(), { workers: v.workers }, true);
+      updatePlayerProfile(me, workersPatch, true);
     } else {
-      updatePlayerProfile(getDevUser(), { workers: v.workers }, false);
+      updatePlayerProfile(me, workersPatch, false);
     }
   }
 
@@ -4238,12 +4403,16 @@
     const res = readResourcePanel();
     let report;
     if (!res) {
-      report = "Cadran NON trouvé (aucun élément « S5 " + getDevUser() + " » avec au moins 4 nombres).\nURL : " + location.href;
+      report =
+        "Cadran NON trouvé.\nPseudo cherché : « S5 " + getDevUser() + " » (en-têtes trouvés : " + resPanelCache.heads + ")\n" +
+        (resPanelCache.heads ? "En-tête trouvé mais sans 4 nombres à proximité.\n" : "Aucun en-tête à ce nom : le pseudo du script correspond-il à ton compte ?\n") +
+        "URL : " + location.href + (resPanelCache.debugHtml ? "\n\n--- HTML autour de l'en-tête ---\n" + resPanelCache.debugHtml : "");
     } else {
       const v = res.values;
       report =
         "Cadran trouvé (méthode : " + res.via + ", complet : " + (res.ok ? "oui" : "non") + ")\n" +
         "Ouvrières : " + v.workers + "\nPommes : " + v.food + "\nBois : " + v.wood + "\nTerrain de chasse : " + v.tdc + "\n" +
+        "Valeurs lues :\n" + res.detail + "\n" +
         "URL : " + location.href + "\n\n--- HTML ---\n" + res.root.outerHTML.replace(/\s+/g, " ").slice(0, 7000);
     }
     const box = document.createElement("div");
@@ -7375,6 +7544,28 @@
         ? `<b>${formatNumber(workersCount)}</b>`
         : `<span style="color:#94a3b8">Non renseigné (ouvre la page Reine)</span>`;
 
+    // Stocks exacts : cadran en direct pour soi, dernier relevé partagé pour les autres joueurs
+    const profForRes = getPlayerProfile(displayName);
+    const liveRes = isMe ? readOwnResources() : null;
+    const resView =
+      liveRes && Number.isFinite(Number(liveRes.food)) && Number.isFinite(Number(liveRes.wood))
+        ? { food: Number(liveRes.food), wood: Number(liveRes.wood), at: Number(liveRes.at) || 0, live: true }
+        : profForRes.food != null && profForRes.wood != null
+          ? { food: profForRes.food, wood: profForRes.wood, at: Number(profForRes.resAt) || 0, live: false }
+          : null;
+    const agoLabel = (ts) => {
+      const sec = Math.max(0, Math.floor((now - Number(ts || 0)) / 1000));
+      if (!ts) return "";
+      if (sec < 90) return "à l'instant";
+      if (sec < 3600) return `il y a ${Math.round(sec / 60)} min`;
+      if (sec < 86400) return `il y a ${Math.floor(sec / 3600)} h ${Math.round((sec % 3600) / 60)} min`;
+      return `il y a ${Math.floor(sec / 86400)} j`;
+    };
+    const resBadge = (key) =>
+      resView
+        ? `<b>${formatNumber(resView[key])}</b>`
+        : `<span style="color:#94a3b8">Non relevé</span>`;
+
     const coordsBadge =
       coords
         ? `<b>(${coords.x} ; ${coords.y})</b>`
@@ -7436,6 +7627,8 @@
         <div>📐 TDC : ${tdcBadge}</div>
         <div>⚡ Vitesse d'attaque (VA) : ${vaBadge}</div>
         <div>👷 Ouvrières : ${workersBadge}</div>
+        <div>🍎 Pommes : ${resBadge("food")}</div>
+        <div>🪵 Bois : ${resBadge("wood")}</div>
         <div>📍 Coordonnées : ${coordsBadge}</div>
         <div>🎯 Portée actuelle (50%–300%) : ${atkBadge}</div>
         <div>🕒 Portée à l'arrivée : ${arrivalBadge}</div>
@@ -7501,26 +7694,27 @@
       const rows = names.filter((n) => data[n]).map((n) => levelRow(n, data[n]));
       return rows.length ? rows.join("") : `<div class="fmz-gb-empty">${esc(emptyText)}</div>`;
     };
-    const ownRes = isMe ? readOwnResources() : null;
     const stockLine = (icon, label, amount, bName) => {
       const b = (prof.buildings || {})[bName];
       const cap = b ? warehouseCapacity(Number(b.level)) : null;
       const pct = cap ? ` · ${Math.round((amount / cap) * 1000) / 10} % de ${formatNumber(cap)}` : "";
       return `<div class="fmz-gb-row"><div class="fmz-gb-row-top"><span>${icon} <b>${label}</b></span><span><b>${formatNumber(amount)}</b>${pct}</span></div></div>`;
     };
-    const stocksHtml = isMe
-      ? `<div class="fmz-gb-sec">
-          <div class="fmz-gb-sec-title"><span>📦 Stocks actuels</span><span><button type="button" class="fmz-gb-btn" data-res-diag-open="1" title="Diagnostic du cadran">🔎</button></span></div>
+    const stocksHtml = `<div class="fmz-gb-sec">
+          <div class="fmz-gb-sec-title"><span>📦 Stocks actuels</span><span>${isMe ? `<button type="button" class="fmz-gb-btn" data-res-diag-open="1" title="Diagnostic du cadran">🔎</button>` : ""}</span></div>
           <div class="fmz-gb-sec-body">
-            ${ownRes
-              ? stockLine("🍎", "Pommes", ownRes.food, "Entrepôt de Nourriture") +
-                stockLine("🪵", "Bois", ownRes.wood, "Entrepôt de Matériaux") +
-                `<div class="fmz-gb-sub">👷 Ouvrières : <b>${formatNumber(ownRes.workers)}</b> · 🌿 Terrain de chasse : <b>${formatNumber(ownRes.tdc)}</b> cm²</div>
-                 <div class="fmz-gb-sub">Relevé : ${esc(new Date(ownRes.at).toLocaleTimeString("fr-FR"))}</div>`
-              : `<div class="fmz-gb-empty">Cadran de la pomme non lu pour l'instant (appuie sur 🔎 pour le diagnostic).</div>`}
+            ${resView
+              ? stockLine("🍎", "Pommes", resView.food, "Entrepôt de Nourriture") +
+                stockLine("🪵", "Bois", resView.wood, "Entrepôt de Matériaux") +
+                (isMe && liveRes && Number.isFinite(Number(liveRes.workers))
+                  ? `<div class="fmz-gb-sub">👷 Ouvrières : <b>${formatNumber(liveRes.workers)}</b>${Number.isFinite(Number(liveRes.tdc)) ? ` · 🌿 Terrain de chasse : <b>${formatNumber(liveRes.tdc)}</b> cm²` : ""}</div>`
+                  : "") +
+                `<div class="fmz-gb-sub">Relevé : ${resView.live ? `${esc(new Date(resView.at).toLocaleTimeString("fr-FR"))} (cadran en direct)` : `${esc(new Date(resView.at).toLocaleString("fr-FR"))} · ${esc(agoLabel(resView.at))}`}</div>`
+              : isMe
+                ? `<div class="fmz-gb-empty">Cadran de la pomme non lu pour l'instant (appuie sur 🔎 pour le diagnostic).</div>`
+                : `<div class="fmz-gb-empty">Pas encore de relevé pour ${esc(displayName)} : il apparaît dès que ce joueur ouvre le jeu avec le script à jour (v1.1.9).</div>`}
           </div>
-        </div>`
-      : "";
+        </div>`;
     const infraTabHtml = `
       ${stocksHtml}
       <div class="fmz-gb-sec">
