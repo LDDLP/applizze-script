@@ -231,6 +231,99 @@
   ];
 
   const LDDLP_KEYS = new Set(DEFAULT_PLAYERS.map((p) => normalizePseudo(p.name)));
+
+  // ---- Configuration partagée par le Worker : colonies (pourcentages) + coordonnées des joueurs ----
+  // colonies = null : aucune modification faite par DEADKAT, on garde la liste par défaut du script.
+  const ALLIANCE_CFG_KEY = "fmz_alliance_cfg_v1";
+  const COORD_TRY_KEY = "fmz_coord_try_v1";
+  const COORD_TRY_EVERY_MS = 6 * 60 * 60 * 1000;
+  let allianceCfg = { colonies: null, coords: {} };
+  let coordImportBusy = false;
+  let coordImportTimer = null;
+  try {
+    const rawCfg = JSON.parse(localStorage.getItem(ALLIANCE_CFG_KEY) || "null");
+    if (rawCfg && typeof rawCfg === "object") {
+      allianceCfg = {
+        colonies: Array.isArray(rawCfg.colonies) ? rawCfg.colonies : null,
+        coords: rawCfg.coords && typeof rawCfg.coords === "object" ? rawCfg.coords : {}
+      };
+    }
+  } catch (e) {}
+
+  function applyRemoteAllianceCfg(data) {
+    if (!data || typeof data !== "object") return false;
+    if (!("colonies" in data) && !("coords" in data)) return false;
+    const colonies = Array.isArray(data.colonies) ? data.colonies : null;
+    const coords = data.coords && typeof data.coords === "object" ? data.coords : {};
+    if (JSON.stringify([colonies, coords]) === JSON.stringify([allianceCfg.colonies, allianceCfg.coords])) return false;
+    allianceCfg = { colonies, coords };
+    try { localStorage.setItem(ALLIANCE_CFG_KEY, JSON.stringify(allianceCfg)); } catch (e) {}
+    return true;
+  }
+
+  async function postAllianceConfig(body) {
+    const baseUrl = String(WORKER_CONFIG.endpoint || "").replace(/\/+$/, "");
+    const token = baseUrl ? getStoredToken() : "";
+    if (!token) return { ok: false, error: "Non connecté au Worker." };
+    const res = await httpJsonRequest("POST", `${baseUrl}/api/config`, body, token);
+    if (res && res.ok && res.data) applyRemoteAllianceCfg({ colonies: res.data.colonies, coords: res.data.coords });
+    return res;
+  }
+
+  // Import automatique : un joueur qui rejoint l'alliance n'a pas encore de coordonnées → on les lit sur sa page profil.
+  function parseCoordsFromProfileHtml(html) {
+    let text = "";
+    try {
+      const doc = new DOMParser().parseFromString(String(html || ""), "text/html");
+      text = (doc.body && doc.body.textContent) || "";
+    } catch (e) { text = String(html || ""); }
+    text = text.replace(/[\u00a0\u202f]/g, " ").replace(/\s+/g, " ");
+    const m = text.match(/(?:coordonn[ée]es?|position)\s*:?\s*\(?\s*x?\s*[:=]?\s*(\d{1,3})\s*(?:[;,\/]|y\s*[:=]?)\s*y?\s*[:=]?\s*(\d{1,3})/i);
+    if (!m) return null;
+    const x = parseInt(m[1], 10), y = parseInt(m[2], 10);
+    return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
+  }
+
+  async function autoImportMissingCoords() {
+    if (coordImportBusy || !WORKER_CONFIG.enabled) return;
+    const baseUrl = String(WORKER_CONFIG.endpoint || "").replace(/\/+$/, "");
+    if (!baseUrl || !getStoredToken()) return;
+    const auth = readMembersAuth();
+    if (!auth) return;
+    let tries = {};
+    try { tries = JSON.parse(localStorage.getItem(COORD_TRY_KEY) || "{}") || {}; } catch (e) {}
+    const now = Date.now();
+    const todo = auth.names
+      .filter((n) => !getPlayerCoordinates(n) && now - Number(tries[normalizePseudo(n)] || 0) > COORD_TRY_EVERY_MS)
+      .slice(0, 3);
+    if (!todo.length) return;
+    coordImportBusy = true;
+    try {
+      const found = [];
+      for (const name of todo) {
+        tries[normalizePseudo(name)] = Date.now();
+        try {
+          const r = await fetch(`${window.location.origin}/Membre.php?Pseudo=${encodeURIComponent(name)}`, { credentials: "same-origin" });
+          if (r.ok) {
+            const c = parseCoordsFromProfileHtml(await r.text());
+            if (c) found.push({ pseudo: name, x: c.x, y: c.y });
+          }
+        } catch (e) {}
+      }
+      try { localStorage.setItem(COORD_TRY_KEY, JSON.stringify(tries)); } catch (e) {}
+      if (found.length) await postAllianceConfig({ op: "autoCoords", coords: found });
+    } finally {
+      coordImportBusy = false;
+    }
+  }
+
+  function scheduleCoordImport() {
+    if (coordImportTimer) return;
+    coordImportTimer = setTimeout(() => {
+      coordImportTimer = null;
+      autoImportMissingCoords().catch(() => {});
+    }, 4000);
+  }
   try { localStorage.removeItem("fmz_known_members_v1"); } catch (e) {}
 
   // Liste officielle des membres = celle de la page Membres (partagée via le worker).
@@ -293,6 +386,7 @@
         }
       }
     } catch (e) {}
+    try { scheduleCoordImport(); } catch (e) {}
     return !same;
   }
 
@@ -1865,6 +1959,10 @@
   function getPlayerCoordinates(pseudo) {
     const norm = normalizePseudo(pseudo);
     if (!norm) return null;
+    const shared = allianceCfg.coords && allianceCfg.coords[norm];
+    if (shared && Number.isFinite(Number(shared.x)) && Number.isFinite(Number(shared.y))) {
+      return { x: Number(shared.x), y: Number(shared.y) };
+    }
     let player = DEFAULT_PLAYERS.find((p) => normalizePseudo(p.name) === norm);
     if (!player) {
       const rp = rosterState.players.find((p) => normalizePseudo(p.pseudo) === norm);
@@ -3317,6 +3415,12 @@
     if (Array.isArray(data.members) && data.members.length) {
       applyMembersAuth(data.members, "remote");
     }
+    try {
+      const cfgData = {};
+      if ("colonies" in data) cfgData.colonies = data.colonies;
+      if ("coords" in data) cfgData.coords = data.coords;
+      applyRemoteAllianceCfg(cfgData);
+    } catch (e) {}
 
     // Auto-réparation : si le Worker connaît moins de joueurs que ce navigateur (base vidée / incomplète),
     // on oublie les empreintes d'envoi pour que le prochain scan renvoie la liste complète.
@@ -7872,6 +7976,10 @@
     { colony: "legrotteuh", parent: "spartiate61", pct: 0.29 },
     { colony: "peps", parent: "grenouilleqc101", pct: 0.29 }
   ];
+  // Liste effective : celle enregistrée par DEADKAT (partagée par le Worker), sinon la liste par défaut ci-dessus.
+  function getProdColonies() {
+    return Array.isArray(allianceCfg.colonies) ? allianceCfg.colonies : PROD_COLONIES;
+  }
   const PROD_OPEN_KEY = "fmz_prod_box_open_v1";
   const PROD_BOX_ID = "fmz-prod-box";
   let prodLastSig = "";
@@ -7980,7 +8088,7 @@
     const byKey = {};
     rows.forEach((r) => { byKey[r.key] = r; r.tributeOut = 0; r.tributeIn = 0; r.parentName = ""; r.colonyNames = []; });
     const colonyLinks = [];
-    PROD_COLONIES.forEach((c) => {
+    getProdColonies().forEach((c) => {
       const col = byKey[normalizePseudo(c.colony)];
       const par = byKey[normalizePseudo(c.parent)];
       if (!col || !par || col === par) return;
@@ -8291,6 +8399,123 @@
     return box;
   }
 
+  let prodCfgMsg = "";
+
+  function ensureProdAdmStyles() {
+    if (document.getElementById("fmz-prod-adm-style")) return;
+    const st = document.createElement("style");
+    st.id = "fmz-prod-adm-style";
+    st.textContent = `
+      #fmz-prod-box .fmz-prod-adm { margin: 10px 0 0; padding: 10px; border-radius: 10px; border: 1px solid #854d0e; background: #1c1608; color: #fde68a; }
+      #fmz-prod-box .fmz-prod-adm-h { font-size: 13px; font-weight: 700; margin: 0 0 8px; }
+      #fmz-prod-box .fmz-prod-adm-h span { font-weight: 500; color: #fbbf24; font-size: 11px; }
+      #fmz-prod-box .fmz-prod-adm-sub { margin: 10px 0 6px; font-size: 12px; font-weight: 700; color: #fcd34d; }
+      #fmz-prod-box .fmz-prod-adm-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 6px; font-size: 12.5px; }
+      #fmz-prod-box .fmz-prod-adm-t { min-width: 150px; }
+      #fmz-prod-box .fmz-prod-adm input, #fmz-prod-box .fmz-prod-adm select { padding: 3px 6px; border-radius: 6px; border: 1px solid #854d0e; background: #0b1220; color: #f8fafc; font-size: 12.5px; }
+      #fmz-prod-box .fmz-prod-adm input[type=number] { width: 64px; }
+      #fmz-prod-box .fmz-prod-adm button { padding: 3px 9px; border-radius: 6px; border: 1px solid #b45309; background: #78350f; color: #fef3c7; font-size: 12px; font-weight: 700; cursor: pointer; }
+      #fmz-prod-box .fmz-prod-adm-empty { font-size: 12px; color: #d6b36a; margin: 0 0 6px; }
+      #fmz-prod-box .fmz-prod-adm-msg { margin-top: 6px; font-size: 12px; color: #fef3c7; }
+    `;
+    document.head.appendChild(st);
+  }
+
+  function prodAdmMemberNames() {
+    const auth = readMembersAuth();
+    const names = auth ? auth.names.slice() : [];
+    return names.map((n) => playerDisplayName(n)).sort((a, b) => a.localeCompare(b, "fr"));
+  }
+
+  // Réservé à DEADKAT : modifier les pourcentages, ajouter / retirer une colonie, saisir une coordonnée manquante.
+  // Le Worker refuse de toute façon toute modification qui ne vient pas d'un administrateur.
+  function buildProdAdminHtml() {
+    if (!isConvoyAdmin()) return "";
+    const names = prodAdmMemberNames();
+    const opts = names.map((n) => `<option value="${esc(normalizePseudo(n))}">${esc(n)}</option>`).join("");
+    const nameOf = (key) => names.find((n) => normalizePseudo(n) === key) || key;
+    const cols = getProdColonies();
+    let h = `<div class="fmz-prod-adm"><div class="fmz-prod-adm-h">⚙️ Colonies et coordonnées <span>(réservé à DEADKAT)</span></div>`;
+    cols.forEach((c, i) => {
+      const pctTxt = (Number(c.pct) * 100).toFixed(1).replace(/\.0$/, "");
+      h += `<div class="fmz-prod-adm-row"><span class="fmz-prod-adm-t"><b>${esc(nameOf(c.colony))}</b> → <b>${esc(nameOf(c.parent))}</b></span>
+        <input type="number" class="fmz-adm-pct" min="0" max="90" step="0.5" value="${pctTxt}"> %
+        <button type="button" data-prod-cfg="col-save" data-i="${i}">Enregistrer</button>
+        <button type="button" data-prod-cfg="col-del" data-i="${i}" title="Supprimer cette colonie">✕</button></div>`;
+    });
+    if (!cols.length) h += `<div class="fmz-prod-adm-empty">Aucune colonie.</div>`;
+    h += `<div class="fmz-prod-adm-row"><span class="fmz-prod-adm-t">➕ Nouvelle colonie</span>
+      <select class="fmz-adm-col"><option value="">Colonie…</option>${opts}</select> → <select class="fmz-adm-par"><option value="">Parent…</option>${opts}</select>
+      <input type="number" class="fmz-adm-pct" min="0" max="90" step="0.5" value="29"> %
+      <button type="button" data-prod-cfg="col-add">Ajouter</button></div>`;
+    const missing = names.filter((n) => !getPlayerCoordinates(n));
+    if (missing.length) {
+      h += `<div class="fmz-prod-adm-sub">📍 Coordonnées manquantes (l'import automatique n'a pas pu les lire)</div>`;
+      missing.forEach((n) => {
+        h += `<div class="fmz-prod-adm-row" data-name="${esc(n)}"><span class="fmz-prod-adm-t"><b>${esc(n)}</b></span>
+          x <input type="number" class="fmz-adm-x" min="0" max="1000" step="1"> y <input type="number" class="fmz-adm-y" min="0" max="1000" step="1">
+          <button type="button" data-prod-cfg="coord-save">Enregistrer</button></div>`;
+      });
+    }
+    if (prodCfgMsg) h += `<div class="fmz-prod-adm-msg">${esc(prodCfgMsg)}</div>`;
+    h += `</div>`;
+    return h;
+  }
+
+  async function prodCfgSend(body, okMsg) {
+    prodCfgMsg = "Enregistrement…";
+    prodLastSig = "";
+    setupProductionShareBox();
+    const res = await postAllianceConfig(body);
+    if (res && res.ok && res.data && "coords" in res.data) prodCfgMsg = okMsg;
+    else if (res && res.ok) prodCfgMsg = "⚠️ Le Worker n'est pas à jour : déploie le nouveau worker.js.";
+    else prodCfgMsg = "⚠️ " + ((res && res.error) || "Échec de l'enregistrement.");
+    prodLastSig = "";
+    setupProductionShareBox();
+  }
+
+  function handleProdCfgAction(el) {
+    if (!isConvoyAdmin()) return;
+    const act = el.getAttribute("data-prod-cfg");
+    const row = el.closest ? el.closest(".fmz-prod-adm-row") : null;
+    const cur = getProdColonies().map((c) => ({ colony: c.colony, parent: c.parent, pct: c.pct }));
+    const warn = (m) => { prodCfgMsg = "⚠️ " + m; prodLastSig = ""; setupProductionShareBox(); };
+    const pctOf = () => {
+      const inp = row && row.querySelector(".fmz-adm-pct");
+      const v = Number(String(inp ? inp.value : "").replace(",", "."));
+      return inp && inp.value !== "" && v >= 0 && v <= 90 ? v / 100 : null;
+    };
+    const idx = Number(el.getAttribute("data-i"));
+    if (act === "col-save") {
+      if (!cur[idx]) return;
+      const pct = pctOf();
+      if (pct === null) return warn("Pourcentage invalide (entre 0 et 90).");
+      cur[idx].pct = pct;
+      prodCfgSend({ op: "setColonies", colonies: cur }, "✅ Pourcentage enregistré (visible par tous à la prochaine synchro).");
+    } else if (act === "col-del") {
+      if (!cur[idx]) return;
+      cur.splice(idx, 1);
+      prodCfgSend({ op: "setColonies", colonies: cur }, "✅ Colonie supprimée.");
+    } else if (act === "col-add") {
+      const col = row && row.querySelector(".fmz-adm-col") ? row.querySelector(".fmz-adm-col").value : "";
+      const par = row && row.querySelector(".fmz-adm-par") ? row.querySelector(".fmz-adm-par").value : "";
+      const pct = pctOf();
+      if (!col || !par) return warn("Choisis la colonie et son parent.");
+      if (col === par) return warn("La colonie et son parent doivent être différents.");
+      if (pct === null) return warn("Pourcentage invalide (entre 0 et 90).");
+      const at = cur.findIndex((c) => normalizePseudo(c.colony) === col);
+      if (at >= 0) cur[at] = { colony: col, parent: par, pct };
+      else cur.push({ colony: col, parent: par, pct });
+      prodCfgSend({ op: "setColonies", colonies: cur }, "✅ Colonie enregistrée.");
+    } else if (act === "coord-save") {
+      const name = row ? row.getAttribute("data-name") : "";
+      const xi = parseInt(row && row.querySelector(".fmz-adm-x") ? row.querySelector(".fmz-adm-x").value : "", 10);
+      const yi = parseInt(row && row.querySelector(".fmz-adm-y") ? row.querySelector(".fmz-adm-y").value : "", 10);
+      if (!name || !Number.isFinite(xi) || !Number.isFinite(yi) || xi < 0 || yi < 0) return warn("Coordonnées invalides.");
+      prodCfgSend({ op: "setCoords", pseudo: name, x: xi, y: yi }, "✅ Coordonnées enregistrées.");
+    }
+  }
+
   function buildProductionHtml(d, open) {
     const arrow = open ? "▴" : "▾";
     let html = `<button type="button" class="fmz-prod-btn" id="fmz-prod-btn"><span>📊 Production de ressource et partage</span><span>${arrow}</span></button>`;
@@ -8358,6 +8583,7 @@
       Colonies : une colonie reverse ${d.colonyLinks.length ? "" : "(aucune détectée) "}une part de sa production à son parent${d.colonyLinks.length ? " (" + d.colonyLinks.map((c) => esc(c.colony) + " → " + esc(c.parent) + " " + prodFmtPct(c.pct * 100, false)).join(", ") + ")" : ""} ; le total de l'alliance ne change pas, seule la production nette de chacun change.<br>
       Partage = production nette 24 h − part due : positif, le joueur donne ; négatif, il reçoit.${d.oldestAt ? `<br>Lecture la plus ancienne : ${esc(prodFmtAge(d.now - d.oldestAt))}. ✅ = TDC lu en direct sur cette page.` : ""}</div>`;
 
+    html += buildProdAdminHtml();
     html += buildProdOrdersHtml(d);
 
     if (d.unknown.length) {
@@ -8374,11 +8600,19 @@
       const anchor = findProdAnchor();
       if (!anchor || !anchor.parentNode) return;
       ensureProdStyles();
+      ensureProdAdmStyles();
       wrap = document.createElement("div");
       wrap.id = PROD_BOX_ID;
       anchor.parentNode.insertBefore(wrap, anchor);
       prodLastSig = "";
       wrap.addEventListener("click", (ev) => {
+        const cfgEl = ev.target && ev.target.closest ? ev.target.closest("[data-prod-cfg]") : null;
+        if (cfgEl) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          handleProdCfgAction(cfgEl);
+          return;
+        }
         const actEl = ev.target && ev.target.closest ? ev.target.closest("[data-prod-act]") : null;
         if (actEl) {
           ev.preventDefault();
@@ -8401,9 +8635,12 @@
     try { open = localStorage.getItem(PROD_OPEN_KEY) === "1"; } catch (e) {}
     const d = open ? collectProductionData() : null;
     const sig = open
-      ? JSON.stringify([2, prodOrdersMsg, convoyOrdersSig(d.now), Math.floor(Date.now() / 60000), d.rows.map((r) => [r.key, r.tdc, r.role]), d.unknown])
+      ? JSON.stringify([3, prodOrdersMsg, convoyOrdersSig(d.now), Math.floor(Date.now() / 60000), d.rows.map((r) => [r.key, r.tdc, r.role]), d.unknown, getProdColonies(), allianceCfg.coords, prodCfgMsg, isConvoyAdmin()])
       : "closed";
     if (sig === prodLastSig && wrap.firstChild) return;
+    // Ne pas effacer un pourcentage en cours de saisie : on redessine dès que le champ perd le focus
+    const focused = document.activeElement;
+    if (open && wrap.firstChild && focused && wrap.contains(focused) && /^(INPUT|SELECT|TEXTAREA)$/.test(focused.tagName)) return;
     prodLastSig = sig;
     wrap.innerHTML = buildProductionHtml(d, open);
   }
@@ -8570,6 +8807,7 @@
     };
     DEFAULT_PLAYERS.forEach((p) => addPlayer(p.name));
     (rosterState.players || []).forEach((p) => addPlayer(p.pseudo));
+    ((readMembersAuth() || { names: [] }).names || []).forEach((n) => addPlayer(n));
 
     const coordOf = (obj, name) => {
       const k = normalizePseudo(name);
