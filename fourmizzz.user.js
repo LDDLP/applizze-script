@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.1.7
+// @version      1.1.8
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "1.1.7";
+  const SCRIPT_VERSION = "1.1.8";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -683,6 +683,35 @@
     "Etable à cochenilles", "Etable à pucerons", "Laboratoire", "Loge Impériale", "Salle d'analyse",
     "Salle de combat", "Solarium"
   ];
+  // Production journalière de nourriture de la Champignonnière, niveaux 0 à 50 (table Toolzzz, valeurs vérifiées en jeu).
+  const CHAMPI_PROD_PER_DAY = [
+    0, 122, 208, 354, 601, 1022, 1738, 2954, 5023, 8538, 14515, 24676, 41949, 71313, 121232, 206094, 350361, 595613,
+    1012542, 1721322, 2926247, 4974619, 8456853, 14376650, 24440304, 41548517, 70632480, 120075215, 204127866,
+    347017372, 589929532, 1002880205, 1704896348, 2898323792, 4927150446, 8376155759, 14239464790, 24207090143,
+    41152053243, 69958490513, 118929433873, 202180037584, 343706063892, 584300308617, 993310524649, 1688627891904,
+    2870667416236, 4880134607601, 8296228832922, 14103589015968, 23976101327146
+  ];
+  // Capacité d'un entrepôt (nourriture ou matériaux) : 500 + 1 200 × 2^niveau
+  function warehouseCapacity(level) {
+    const n = Number(level);
+    return Number.isFinite(n) && n >= 0 && n <= 50 ? 500 + 1200 * Math.pow(2, n) : null;
+  }
+  // Ligne d'information liée au niveau d'un bâtiment (production de la champi, capacité des entrepôts)
+  function buildingLevelInfoHtml(name, v) {
+    const f = foldName(name);
+    const lvl = Number(v && v.level);
+    const tgt = v && v.targetLevel != null ? Number(v.targetLevel) : null;
+    let icon = "", label = "", fn = null, unit = "";
+    if (f === "champignonniere") { icon = "🍄"; label = "Production"; unit = " nourriture / jour"; fn = (n) => (n >= 0 && n < CHAMPI_PROD_PER_DAY.length ? CHAMPI_PROD_PER_DAY[n] : null); }
+    else if (f === "entrepot de nourriture") { icon = "🍎"; label = "Capacité"; unit = " nourriture"; fn = warehouseCapacity; }
+    else if (f === "entrepot de materiaux") { icon = "🪵"; label = "Capacité"; unit = " matériaux"; fn = warehouseCapacity; }
+    if (!fn) return "";
+    const cur = fn(lvl);
+    if (cur == null) return "";
+    const next = tgt ? fn(tgt) : null;
+    return `<div class="fmz-gb-sub">${icon} ${label} : <b>${formatNumber(cur)}</b>${unit}${next != null ? ` → <b>${formatNumber(next)}</b> au niveau ${tgt}` : ""}</div>`;
+  }
+
   const LAB_NAMES = [
     "Acide", "Architecture", "Armes", "Bouclier Thoracique", "Communication avec les animaux", "Génétique",
     "Poison", "Technique de ponte", "Vitesse de chasse", "Vitesse d'attaque"
@@ -7332,6 +7361,7 @@
             <span>niv. <b>${lvl}</b>${tgt ? ` → <b>${tgt}</b>` : ""}</span>
           </div>
           ${tgt && left ? `<div class="fmz-gb-sub">⏳ ${esc(left)}</div>` : ""}
+          ${buildingLevelInfoHtml(name, v)}
         </div>`;
     };
     const listHtml = (names, data, emptyText) => {
