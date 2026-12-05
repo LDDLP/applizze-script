@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.1.5
+// @version      1.1.7
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "1.1.5";
+  const SCRIPT_VERSION = "1.1.7";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -736,6 +736,22 @@
     }
   }
 
+  // Bâtiments visibles par tous les membres ; les autres ne sont visibles que par DEADKAT (et par le joueur lui-même).
+  const PUBLIC_BUILDING_FOLDS = ["entrepot de nourriture", "entrepot de materiaux", "champignonniere"];
+  function isPublicBuilding(name) { return PUBLIC_BUILDING_FOLDS.includes(foldName(name)); }
+  // Technologies : visibles uniquement par DEADKAT (et par le joueur lui-même). La VA reste partagée à part.
+  function canSeeTechnologies(ownerPseudo) {
+    return normalizePseudo(ownerPseudo) === normalizePseudo(getDevUser()) || CONVOY_ADMINS.includes(normalizePseudo(getDevUser()));
+  }
+  function filterBuildingsForViewer(buildings, ownerPseudo) {
+    const src = buildings && typeof buildings === "object" ? buildings : {};
+    const isOwner = normalizePseudo(ownerPseudo) === normalizePseudo(getDevUser());
+    if (isOwner || CONVOY_ADMINS.includes(normalizePseudo(getDevUser()))) return { ...src };
+    const out = {};
+    for (const [k, v] of Object.entries(src)) if (isPublicBuilding(k)) out[k] = v;
+    return out;
+  }
+
   function getPlayerProfile(pseudo) {
     const norm = normalizePseudo(pseudo);
     if (!norm) {
@@ -873,9 +889,9 @@
         if (Number.isFinite(vaNum) && vaNum >= 0) patch.attackSpeed = vaNum;
       }
       if (p.buildings && typeof p.buildings === "object") {
-        patch.buildings = p.buildings;
+        patch.buildings = filterBuildingsForViewer(p.buildings, name);
       }
-      if (p.lab && typeof p.lab === "object") {
+      if (p.lab && typeof p.lab === "object" && canSeeTechnologies(name)) {
         patch.lab = p.lab;
       }
       if (p.workers !== undefined && p.workers !== null && p.workers !== "") {
@@ -3908,6 +3924,47 @@
     }
   }
 
+  // Pages du jeu rechargées en arrière-plan (comme la page Membres) : le joueur n'a plus à ouvrir
+  // Construction / Laboratoire pour que ses bâtiments et technologies soient à jour sur sa fiche.
+  const OWN_PAGES_FETCH_KEY = "fmz_own_pages_fetch_at_v1";
+  const OWN_PAGES_FETCH_EVERY_MS = 15 * 60 * 1000;
+  let ownPagesFetchBusy = false;
+
+  function htmlToLinedText(html) {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    doc.querySelectorAll("script,style,noscript").forEach((el) => el.remove());
+    doc.querySelectorAll("br").forEach((el) => el.replaceWith("\n"));
+    doc.querySelectorAll("tr,td,th,div,p,li,h1,h2,h3,h4,h5,h6,table,ul,ol").forEach((el) => el.appendChild(doc.createTextNode("\n")));
+    return ((doc.body && doc.body.textContent) || "").replace(/[ \t\u00a0]+/g, " ").replace(/ *\n+ */g, "\n");
+  }
+
+  async function refreshOwnProfilePagesInBackground(force = false) {
+    if (ownPagesFetchBusy) return;
+    let last = 0;
+    try { last = Number(localStorage.getItem(OWN_PAGES_FETCH_KEY) || 0); } catch (e) {}
+    if (!force && Date.now() - last < OWN_PAGES_FETCH_EVERY_MS) return;
+    ownPagesFetchBusy = true;
+    try {
+      try { localStorage.setItem(OWN_PAGES_FETCH_KEY, String(Date.now())); } catch (e) {}
+      const grab = async (path) => {
+        const res = await fetch(`${window.location.origin}/${path}`, { credentials: "same-origin" });
+        return res.ok ? htmlToLinedText(await res.text()) : "";
+      };
+      if (!IS_CONSTRUCTION) {
+        const t = await grab("construction.php");
+        if (t) scrapeConstructionPage(true, t);
+      }
+      if (!IS_LABORATOIRE) {
+        const t = await grab("laboratoire.php");
+        if (t) scrapeLaboratoirePage(true, t);
+      }
+    } catch (e) {
+      // pas de réseau / page indisponible : on réessaiera au prochain passage
+    } finally {
+      ownPagesFetchBusy = false;
+    }
+  }
+
   function parseLevelEntryFromLine(lineText) {
     const clean = String(lineText || "").replace(/\s+/g, " ").trim();
     if (!clean) return null;
@@ -3959,13 +4016,15 @@
     return { remainingText: "", finishAt: 0 };
   }
 
-  function scrapeConstructionPage(forceScan = false) {
-    if (!IS_CONSTRUCTION || !document.body) return 0;
+  function scrapeConstructionPage(forceScan = false, textOverride = null) {
+    if (textOverride == null && (!IS_CONSTRUCTION || !document.body)) return 0;
     const now = Date.now();
-    const text = readPageTextWithoutOwnUi();
-    const sig = text.replace(/\s+/g, " ").trim();
-    if (!forceScan && sig && sig === lastConstructionSig) return 0;
-    lastConstructionSig = sig;
+    const text = textOverride != null ? textOverride : readPageTextWithoutOwnUi();
+    if (textOverride == null) {
+      const sig = text.replace(/\s+/g, " ").trim();
+      if (!forceScan && sig && sig === lastConstructionSig) return 0;
+      lastConstructionSig = sig;
+    }
 
     const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     const timers = extractActiveTimersFromLines(lines, now);
@@ -4042,13 +4101,15 @@
     return n;
   }
 
-  function scrapeLaboratoirePage(forceScan = false) {
-    if (!IS_LABORATOIRE || !document.body) return 0;
+  function scrapeLaboratoirePage(forceScan = false, textOverride = null) {
+    if (textOverride == null && (!IS_LABORATOIRE || !document.body)) return 0;
     const now = Date.now();
-    const text = readPageTextWithoutOwnUi();
-    const sig = text.replace(/\s+/g, " ").trim();
-    if (!forceScan && sig && sig === lastLaboSig) return 0;
-    lastLaboSig = sig;
+    const text = textOverride != null ? textOverride : readPageTextWithoutOwnUi();
+    if (textOverride == null) {
+      const sig = text.replace(/\s+/g, " ").trim();
+      if (!forceScan && sig && sig === lastLaboSig) return 0;
+      lastLaboSig = sig;
+    }
 
     const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     const timers = extractActiveTimersFromLines(lines, now);
@@ -7258,8 +7319,43 @@
       )
     ).sort((a, b) => a.localeCompare(b, "fr"));
 
-    const activeTab = selectedPlayerTab === "deliveries" ? "deliveries" : "combats";
-    const tabBodyHtml = activeTab === "deliveries" ? livraisonsTabHtml : combatsTabHtml;
+    const prof = getPlayerProfile(displayName);
+    const bldgsShown = filterBuildingsForViewer(prof.buildings, displayName);
+    const levelRow = (name, v) => {
+      const lvl = Number(v.level);
+      const tgt = v.targetLevel != null ? Number(v.targetLevel) : null;
+      const left = v.finishAt && Number(v.finishAt) > now ? formatDuration(Math.ceil((Number(v.finishAt) - now) / 1000)) : (v.remainingText || "");
+      return `
+        <div class="fmz-gb-row">
+          <div class="fmz-gb-row-top">
+            <span><b>${esc(name)}</b></span>
+            <span>niv. <b>${lvl}</b>${tgt ? ` → <b>${tgt}</b>` : ""}</span>
+          </div>
+          ${tgt && left ? `<div class="fmz-gb-sub">⏳ ${esc(left)}</div>` : ""}
+        </div>`;
+    };
+    const listHtml = (names, data, emptyText) => {
+      const rows = names.filter((n) => data[n]).map((n) => levelRow(n, data[n]));
+      return rows.length ? rows.join("") : `<div class="fmz-gb-empty">${esc(emptyText)}</div>`;
+    };
+    const infraTabHtml = `
+      <div class="fmz-gb-sec">
+        <div class="fmz-gb-sec-title"><span>🏛️ Bâtiments</span><span>${Object.keys(bldgsShown).length}</span></div>
+        <div class="fmz-gb-sec-body">
+          ${listHtml(BUILDING_NAMES, bldgsShown, `Aucun bâtiment lu pour ${displayName} (le script doit lire sa page Construction).`)}
+        </div>
+      </div>
+      ${canSeeTechnologies(displayName) ? `<div class="fmz-gb-sec">
+        <div class="fmz-gb-sec-title"><span>🧪 Technologies</span><span>${Object.keys(prof.lab || {}).length}</span></div>
+        <div class="fmz-gb-sec-body">
+          ${listHtml(LAB_NAMES, prof.lab || {}, `Aucune technologie lue pour ${displayName} (le script doit lire sa page Laboratoire).`)}
+        </div>
+      </div>` : ""}
+      ${prof.updatedAt ? `<div class="fmz-gb-sub">Dernière mise à jour : ${esc(new Date(prof.updatedAt).toLocaleString("fr-FR"))}</div>` : ""}
+    `;
+
+    const activeTab = selectedPlayerTab === "deliveries" ? "deliveries" : selectedPlayerTab === "infra" ? "infra" : "combats";
+    const tabBodyHtml = activeTab === "deliveries" ? livraisonsTabHtml : activeTab === "infra" ? infraTabHtml : combatsTabHtml;
 
     return `
       <div class="fmz-gb-head">
@@ -7285,6 +7381,7 @@
       <div class="fmz-gb-tabs">
         <button class="fmz-gb-tab ${activeTab === "combats" ? "active" : ""}" data-player-tab="combats" type="button">Combats</button>
         <button class="fmz-gb-tab ${activeTab === "deliveries" ? "active" : ""}" data-player-tab="deliveries" type="button">Livraisons</button>
+        <button class="fmz-gb-tab ${activeTab === "infra" ? "active" : ""}" data-player-tab="infra" type="button">Bâtiments</button>
       </div>
 
       ${tabBodyHtml}
@@ -7725,6 +7822,7 @@
       if (IS_LABORATOIRE) scrapeLaboratoirePage(true);
       scrapeAllianceMembersTdc(true);
       refreshMembersInBackground(true);
+      refreshOwnProfilePagesInBackground(true);
       checkScriptUpdate(true);
       pullFromWorker(true).finally(() => renderGlobalBubble(true));
       return;
@@ -10073,7 +10171,9 @@
       }, 3000);
       setTimeout(maybeAutoOpenAuth, 1200);
       setTimeout(() => refreshMembersInBackground(false), 4000);
+      setTimeout(() => refreshOwnProfilePagesInBackground(false), 9000);
       setInterval(() => { if (!document.hidden) refreshMembersInBackground(false); }, 2 * 60 * 1000);
+      setInterval(() => { if (!document.hidden) refreshOwnProfilePagesInBackground(false); }, 5 * 60 * 1000);
       setTimeout(() => tryStartGuide(0), 3500);
 
       ["pointerdown", "keydown", "touchstart", "scroll"].forEach((evName) => {
