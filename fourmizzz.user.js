@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.1.4
+// @version      1.1.3
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "1.1.4";
+  const SCRIPT_VERSION = "1.1.3";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -384,6 +384,34 @@
           stats.avgTdc = stats.topPlayers.length ? Math.round(stats.totalTdc / stats.topPlayers.length) : 0;
           writeAllianceStats(stats);
         }
+      }
+    } catch (e) {}
+    // Anciens membres : rangs, fiches, coordonnées, colonies et liste d'alliance sont aussi nettoyés
+    try {
+      const ranks = readRankMap();
+      let rChanged = false;
+      for (const k of Object.keys(ranks)) if (!keys.has(k)) { delete ranks[k]; rChanged = true; }
+      if (rChanged) writeRankMap(ranks);
+
+      const profiles = readPlayerProfilesMap();
+      let pChanged = false;
+      for (const k of Object.keys(profiles)) if (!k.startsWith("_") && !keys.has(k)) { delete profiles[k]; pChanged = true; }
+      if (pChanged) writePlayerProfilesMap(profiles);
+
+      const coords = allianceCfg.coords || {};
+      const keepCoords = Object.fromEntries(Object.entries(coords).filter(([k]) => keys.has(k)));
+      const colonies = Array.isArray(allianceCfg.colonies)
+        ? allianceCfg.colonies.filter((c) => c && keys.has(normalizePseudo(c.colony)) && keys.has(normalizePseudo(c.parent)))
+        : null;
+      if (Object.keys(keepCoords).length !== Object.keys(coords).length || (colonies && colonies.length !== allianceCfg.colonies.length)) {
+        allianceCfg = { colonies, coords: keepCoords };
+        try { localStorage.setItem(ALLIANCE_CFG_KEY, JSON.stringify(allianceCfg)); } catch (e) {}
+      }
+
+      if (Array.isArray(rosterState.players)) {
+        const before = rosterState.players.length;
+        rosterState.players = rosterState.players.filter((p) => keys.has(normalizePseudo(p && p.pseudo)));
+        if (rosterState.players.length !== before) saveRosterToCache();
       }
     } catch (e) {}
     try { scheduleCoordImport(); } catch (e) {}
@@ -3508,8 +3536,13 @@
     if (new RegExp(edge + "C" + end).test(t)) return { type: "C", tag: "C" };
     const g = t.match(new RegExp(edge + "G(\\d{1,2})" + end));
     if (g) return { type: "G", tag: "G" + g[1] };
+    // Passeur : une lettre S, M ou X juste devant (ex. "S Passeur", "M P3") fixe son palier de part, qui prévaut sur le poids de passeur.
+    const pLv = () => {
+      const m = t.match(new RegExp(edge + "([SMX])[\\s\\-/:]*(?:P\\d{1,2}|passeurs?)" + end, "i"));
+      return m ? m[1].toUpperCase() : "";
+    };
     const pm = t.match(new RegExp(edge + "P(\\d{1,2})" + end));
-    if (pm) return { type: "P", tag: "P" + pm[1] };
+    if (pm) { const lv = pLv(); return { type: "P", tag: "P" + pm[1], ...(lv ? { lv } : {}) }; }
     // Rôles écrits en toutes lettres (ex. "Chef // Grenier", "Passeur // Gestionnaire chaine",
     // "Diplomate // Chasseur") : même priorité C, puis G, puis P, puis recrue.
     const word = (w) => new RegExp(edge + w + "s?" + end, "i");
@@ -3517,7 +3550,7 @@
     const gw = t.match(new RegExp(edge + "grenier" + "s?(?:\\s*(\\d{1,2}))?" + end, "i"));
     if (gw) return { type: "G", tag: "G" + (gw[1] || "") };
     const pw = t.match(new RegExp(edge + "passeur" + "s?(?:\\s*(\\d{1,2}))?" + end, "i"));
-    if (pw) return { type: "P", tag: "P" + (pw[1] || "") };
+    if (pw) { const lv = pLv(); return { type: "P", tag: "P" + (pw[1] || ""), ...(lv ? { lv } : {}) }; }
     if (/recrue/i.test(t)) {
       // Palier de part : une lettre isolee S, M ou X dans le grade (ex. "S Recrue 5")
       const lv = t.match(new RegExp(edge + "([SMX])" + end));
@@ -3561,6 +3594,7 @@
   // Grade affiché à gauche du pseudo : [G1], [P2], [C], [R] (recrue)
   function rankBadgeText(r) {
     if (!r || !r.t) return "";
+    if (r.t === "P" && r.lv) return `[${r.lv} ${r.tag}]`;
     if (r.t === "G" || r.t === "P") return `[${r.tag}]`;
     if (r.t === "R") return r.lv ? `[R-${r.lv}]` : "[R]";
     return `[${r.t}]`;
@@ -7986,6 +8020,7 @@
 
   function prodRoleLabel(t, lv) {
     if (t === "R" && lv) return "Recrue " + lv;
+    if (t === "P" && lv) return "Passeur " + lv;
     return ({ G: "Grenier", C: "Chasseur", P: "Passeur", R: "Recrue" })[t] || "Rôle ?";
   }
 
@@ -8078,7 +8113,7 @@
       if (tdc > 0) {
         const rk = ranks[e.key];
         const av = prodTdcAverage(entry && entry.hist, tdc, at, now);
-        rows.push({ key: e.key, name: e.name, tdc, at, isLive, role: (rk && rk.t) || "", lv: (rk && rk.t === "R" && rk.lv) || "", avgTdc: av.avg, coverMs: av.coverMs });
+        rows.push({ key: e.key, name: e.name, tdc, at, isLive, role: (rk && rk.t) || "", lv: (rk && (rk.t === "R" || rk.t === "P") && rk.lv) || "", avgTdc: av.avg, coverMs: av.coverMs });
       } else {
         unknown.push(e.name);
       }
@@ -8111,11 +8146,13 @@
     const avg24 = N ? total24 / N : 0;
     // Part d'une recrue = 35 % de la moyenne ; les autres se partagent le reste a egalite
     // Chaque recrue a sa part (palier S / M / X, sinon part par defaut) ; les autres se partagent le reste.
-    const recCoef = (r) => (O > 0 ? (PROD_SHARE_RECRUE_TIERS[r.lv] !== undefined ? PROD_SHARE_RECRUE_TIERS[r.lv] : PROD_SHARE_RECRUE) : 1);
+    // Un passeur avec une lettre S/M/X devant son grade : la lettre prévaut, il prend la part du palier (comme une recrue).
+    const isFixed = (r) => r.role === "R" || (r.role === "P" && PROD_SHARE_RECRUE_TIERS[r.lv] !== undefined);
+    const recCoef = (r) => (r.role === "P" ? PROD_SHARE_RECRUE_TIERS[r.lv] : (O > 0 ? (PROD_SHARE_RECRUE_TIERS[r.lv] !== undefined ? PROD_SHARE_RECRUE_TIERS[r.lv] : PROD_SHARE_RECRUE) : 1));
     const recrueShare = O > 0 ? PROD_SHARE_RECRUE : 1;
-    const recSum = rows.filter((r) => r.role === "R").reduce((t, r) => t + recCoef(r), 0);
+    const recSum = rows.filter(isFixed).reduce((t, r) => t + recCoef(r), 0);
     // Le reste (apres les recrues) est reparti entre les autres au prorata de leur poids de role (passeur 1, chasseur 1,25, grenier 1,10).
-    const weightSum = rows.filter((r) => r.role !== "R").reduce((t, r) => t + prodRoleWeight(r.role), 0);
+    const weightSum = rows.filter((r) => !isFixed(r)).reduce((t, r) => t + prodRoleWeight(r.role), 0);
     const unit = O > 0 && weightSum > 0 ? (N - recSum) / weightSum : 1; // part d'un passeur
     const roleCoef = { C: unit * PROD_ROLE_WEIGHT.C, G: unit * PROD_ROLE_WEIGHT.G, P: unit };
     const otherShare = unit;
@@ -8128,7 +8165,7 @@
       r.net = r.p24 - r.tributeOut + r.tributeIn; // production reellement disponible apres colonies (24 h)
       r.dev = r.net - avg24;
       r.devPct = avg24 ? (r.dev / avg24) * 100 : 0;
-      r.shareCoef = r.role === "R" ? recCoef(r) : (O > 0 ? (roleCoef[r.role] !== undefined ? roleCoef[r.role] : roleCoef.P) : 1);
+      r.shareCoef = isFixed(r) ? recCoef(r) : (O > 0 ? (roleCoef[r.role] !== undefined ? roleCoef[r.role] : roleCoef.P) : 1);
       r.due = avg24 * r.shareCoef;
       r.flow = r.net - r.due; // > 0 : doit donner, < 0 : doit recevoir
       r.state = r.net > avg24 ? "up" : r.net < avg24 ? "down" : "eq";
@@ -8579,7 +8616,7 @@
     html += `</tbody></table></div>`;
 
     html += `<div class="fmz-prod-note">Tout est calculé sur 24 h : production = TDC moyen des 24 dernières heures (pondéré par la durée de chaque valeur) × 48 · Moyenne = total ÷ nombre de joueurs.${d.partialHist ? `<br>Historique du TDC incomplet pour ${d.partialHist} joueur(s) : avant le premier relevé, leur TDC connu est supposé constant. Il se complète tout seul au fil des relevés.` : ""}<br>
-      Part due : une recrue a droit à ${pctRec} % de la moyenne ; avec une lettre dans son grade : S = ${Math.round(PROD_SHARE_RECRUE_TIERS.S * 100)} %, M = ${Math.round(PROD_SHARE_RECRUE_TIERS.M * 100)} %, X = ${Math.round(PROD_SHARE_RECRUE_TIERS.X * 100)} %. Hors recrues : un passeur a droit à ${pctOther} % de la moyenne, un chasseur à 25 % de plus (${(d.roleCoef.C * 100).toFixed(1).replace(".", ",")} %), un grenier à 10 % de plus (${(d.roleCoef.G * 100).toFixed(1).replace(".", ",")} %).<br>
+      Part due : une recrue a droit à ${pctRec} % de la moyenne ; avec une lettre dans son grade : S = ${Math.round(PROD_SHARE_RECRUE_TIERS.S * 100)} %, M = ${Math.round(PROD_SHARE_RECRUE_TIERS.M * 100)} %, X = ${Math.round(PROD_SHARE_RECRUE_TIERS.X * 100)} %. Un passeur avec S, M ou X devant son grade prend le même pourcentage (la lettre prévaut). Hors recrues : un passeur a droit à ${pctOther} % de la moyenne, un chasseur à 25 % de plus (${(d.roleCoef.C * 100).toFixed(1).replace(".", ",")} %), un grenier à 10 % de plus (${(d.roleCoef.G * 100).toFixed(1).replace(".", ",")} %).<br>
       Colonies : une colonie reverse ${d.colonyLinks.length ? "" : "(aucune détectée) "}une part de sa production à son parent${d.colonyLinks.length ? " (" + d.colonyLinks.map((c) => esc(c.colony) + " → " + esc(c.parent) + " " + prodFmtPct(c.pct * 100, false)).join(", ") + ")" : ""} ; le total de l'alliance ne change pas, seule la production nette de chacun change.<br>
       Partage = production nette 24 h − part due : positif, le joueur donne ; négatif, il reçoit.${d.oldestAt ? `<br>Lecture la plus ancienne : ${esc(prodFmtAge(d.now - d.oldestAt))}. ✅ = TDC lu en direct sur cette page.` : ""}</div>`;
 
@@ -8799,9 +8836,10 @@
   function forumMapCollect() {
     const now = Date.now();
     const byKey = new Map();
+    const known = getKnownAllianceKeys();
     const addPlayer = (name) => {
       const k = normalizePseudo(name);
-      if (!k || byKey.has(k)) return;
+      if (!k || byKey.has(k) || !known.has(k)) return;
       const c = getPlayerCoordinates(name);
       if (c) byKey.set(k, { name: playerDisplayName(name), x: c.x, y: c.y });
     };
@@ -8812,6 +8850,7 @@
     const coordOf = (obj, name) => {
       const k = normalizePseudo(name);
       if (byKey.has(k)) return byKey.get(k);
+      if (!known.has(k)) return null; // ancien membre : plus affiché sur la carte
       if (obj && Number(obj.x) && Number(obj.y)) return { name, x: Number(obj.x), y: Number(obj.y) };
       return null;
     };
