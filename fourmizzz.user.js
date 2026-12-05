@@ -4130,6 +4130,139 @@
     return n;
   }
 
+  // ===== Cadran de la pomme (en haut à gauche, sur toutes les pages) : ouvrières, pommes, bois, terrain de chasse =====
+  // Lu directement dans la page, même fermé : textContent voit aussi les éléments masqués.
+  const OWN_RES_KEY = "fmz_own_resources_v1";
+  let lastResPanelSig = "";
+  let lastWorkersSyncAt = 0;
+
+  function readOwnResources() {
+    try {
+      const r = JSON.parse(localStorage.getItem(OWN_RES_KEY) || "null");
+      return r && typeof r === "object" ? r : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function findResourcePanelRoot() {
+    const pseudo = String(getDevUser() || "").trim();
+    if (!pseudo) return null;
+    const reHead = new RegExp("^S\\d+\\s+" + pseudo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$", "i");
+    const own = (el) => el.closest && (el.closest("#fmz-gb-root") || el.closest("#fmz-gb-left-dock") || el.closest("#fmz-res-diag"));
+    let header = null;
+    for (const el of document.querySelectorAll("div,span,td,th,p,b,strong,a,h1,h2,h3,h4")) {
+      if (el.children.length > 1 || own(el)) continue;
+      if (reHead.test((el.textContent || "").replace(/\s+/g, " ").trim())) { header = el; break; }
+    }
+    if (!header) return null;
+    let node = header;
+    while (node && node !== document.body) {
+      const nums = Array.from(node.querySelectorAll("*")).filter(
+        (el) => el !== header && el.children.length === 0 && /^\d[\d\s\u00a0\u202f]*$/.test((el.textContent || "").trim())
+      );
+      if (nums.length >= 4) return node;
+      node = node.parentElement;
+    }
+    return null;
+  }
+
+  function readResourcePanel() {
+    const root = findResourcePanelRoot();
+    if (!root) return null;
+    const leaves = Array.from(root.querySelectorAll("*")).filter(
+      (el) => el.children.length === 0 && /^\d[\d\s\u00a0\u202f]*$/.test((el.textContent || "").trim())
+    );
+    const ctxOf = (el) => {
+      const parts = [];
+      let n = el;
+      for (let i = 0; i < 4 && n && n !== root.parentElement; i++, n = n.parentElement) {
+        parts.push(n.id || "", typeof n.className === "string" ? n.className : "", n.getAttribute ? (n.getAttribute("title") || "") + " " + (n.getAttribute("alt") || "") : "");
+        n.querySelectorAll && n.querySelectorAll("img").forEach((im) => parts.push(im.getAttribute("src") || "", im.getAttribute("alt") || "", im.getAttribute("title") || ""));
+        if (n.parentElement === root) break;
+      }
+      return parts.join(" ");
+    };
+    const kinds = [
+      ["workers", /fourmi|ouvri|worker|\bant\b/i],
+      ["food", /pomme|nourr|apple|food/i],
+      ["wood", /bois|mat[eé]r|wood|log\b/i],
+      ["tdc", /herbe|grass|terrain|tdc|chasse/i]
+    ];
+    const toInt = (el) => parseInt((el.textContent || "").replace(/[^\d]/g, ""), 10);
+    const out = {};
+    let via = "icons";
+    const rest = [];
+    for (const el of leaves) {
+      const ctx = ctxOf(el);
+      if (/mail|message|enveloppe|msg|courrier/i.test(ctx)) continue;
+      const hit = kinds.find(([k, re]) => !(k in out) && re.test(ctx));
+      if (hit) out[hit[0]] = toInt(el);
+      else rest.push(el);
+    }
+    // Sinon : l'ordre d'affichage (ouvrières, pommes, bois, terrain de chasse)
+    const missing = kinds.map((k) => k[0]).filter((k) => !(k in out));
+    if (missing.length) {
+      via = Object.keys(out).length ? "mixed" : "order";
+      missing.forEach((k, i) => { if (rest[i]) out[k] = toInt(rest[i]); });
+    }
+    const ok = ["workers", "food", "wood", "tdc"].every((k) => Number.isFinite(out[k]));
+    return { root, values: out, via, ok };
+  }
+
+  function scanResourcePanel() {
+    if (!document.body) return;
+    const res = readResourcePanel();
+    if (!res || !res.ok) return;
+    const v = res.values;
+    const sig = [v.workers, v.food, v.wood, v.tdc].join("|");
+    if (sig === lastResPanelSig) return;
+    lastResPanelSig = sig;
+    try {
+      localStorage.setItem(OWN_RES_KEY, JSON.stringify({ ...v, at: Date.now() }));
+    } catch (e) {}
+    // Les ouvrières du cadran remplacent la lecture de la page Reine (synchro au plus toutes les 5 min)
+    const now = Date.now();
+    if (now - lastWorkersSyncAt > 5 * 60 * 1000) {
+      lastWorkersSyncAt = now;
+      updatePlayerProfile(getDevUser(), { workers: v.workers }, true);
+    } else {
+      updatePlayerProfile(getDevUser(), { workers: v.workers }, false);
+    }
+  }
+
+  // Outil de diagnostic : montre ce que le script lit dans le cadran et copie son code HTML
+  function showResourceDiag() {
+    const old = document.getElementById("fmz-res-diag");
+    if (old) old.remove();
+    const res = readResourcePanel();
+    let report;
+    if (!res) {
+      report = "Cadran NON trouvé (aucun élément « S5 " + getDevUser() + " » avec au moins 4 nombres).\nURL : " + location.href;
+    } else {
+      const v = res.values;
+      report =
+        "Cadran trouvé (méthode : " + res.via + ", complet : " + (res.ok ? "oui" : "non") + ")\n" +
+        "Ouvrières : " + v.workers + "\nPommes : " + v.food + "\nBois : " + v.wood + "\nTerrain de chasse : " + v.tdc + "\n" +
+        "URL : " + location.href + "\n\n--- HTML ---\n" + res.root.outerHTML.replace(/\s+/g, " ").slice(0, 7000);
+    }
+    const box = document.createElement("div");
+    box.id = "fmz-res-diag";
+    box.style.cssText = "position:fixed;inset:8% 4% auto 4%;z-index:2147483647;background:#1e293b;color:#e2e8f0;border:1px solid #64748b;border-radius:10px;padding:10px;font:12px sans-serif;box-shadow:0 8px 30px rgba(0,0,0,.6)";
+    box.innerHTML = `<div style="display:flex;gap:6px;margin-bottom:6px"><button type="button" data-res-diag="copy" style="padding:5px 10px">📋 Copier</button><button type="button" data-res-diag="close" style="padding:5px 10px">✕ Fermer</button></div><textarea readonly style="width:100%;height:46vh;background:#0f172a;color:#e2e8f0;border:1px solid #475569;font:11px monospace"></textarea>`;
+    box.querySelector("textarea").value = report;
+    box.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-res-diag]");
+      if (!b) return;
+      if (b.getAttribute("data-res-diag") === "close") { box.remove(); return; }
+      const ta = box.querySelector("textarea");
+      ta.select();
+      try { navigator.clipboard.writeText(ta.value); } catch (e2) { document.execCommand("copy"); }
+      b.textContent = "✓ Copié";
+    });
+    document.body.appendChild(box);
+  }
+
   function scrapeLaboratoirePage(forceScan = false, textOverride = null) {
     if (textOverride == null && (!IS_LABORATOIRE || !document.body)) return 0;
     const now = Date.now();
@@ -7368,7 +7501,28 @@
       const rows = names.filter((n) => data[n]).map((n) => levelRow(n, data[n]));
       return rows.length ? rows.join("") : `<div class="fmz-gb-empty">${esc(emptyText)}</div>`;
     };
+    const ownRes = isMe ? readOwnResources() : null;
+    const stockLine = (icon, label, amount, bName) => {
+      const b = (prof.buildings || {})[bName];
+      const cap = b ? warehouseCapacity(Number(b.level)) : null;
+      const pct = cap ? ` · ${Math.round((amount / cap) * 1000) / 10} % de ${formatNumber(cap)}` : "";
+      return `<div class="fmz-gb-row"><div class="fmz-gb-row-top"><span>${icon} <b>${label}</b></span><span><b>${formatNumber(amount)}</b>${pct}</span></div></div>`;
+    };
+    const stocksHtml = isMe
+      ? `<div class="fmz-gb-sec">
+          <div class="fmz-gb-sec-title"><span>📦 Stocks actuels</span><span><button type="button" class="fmz-gb-btn" data-res-diag-open="1" title="Diagnostic du cadran">🔎</button></span></div>
+          <div class="fmz-gb-sec-body">
+            ${ownRes
+              ? stockLine("🍎", "Pommes", ownRes.food, "Entrepôt de Nourriture") +
+                stockLine("🪵", "Bois", ownRes.wood, "Entrepôt de Matériaux") +
+                `<div class="fmz-gb-sub">👷 Ouvrières : <b>${formatNumber(ownRes.workers)}</b> · 🌿 Terrain de chasse : <b>${formatNumber(ownRes.tdc)}</b> cm²</div>
+                 <div class="fmz-gb-sub">Relevé : ${esc(new Date(ownRes.at).toLocaleTimeString("fr-FR"))}</div>`
+              : `<div class="fmz-gb-empty">Cadran de la pomme non lu pour l'instant (appuie sur 🔎 pour le diagnostic).</div>`}
+          </div>
+        </div>`
+      : "";
     const infraTabHtml = `
+      ${stocksHtml}
       <div class="fmz-gb-sec">
         <div class="fmz-gb-sec-title"><span>🏛️ Bâtiments</span><span>${Object.keys(bldgsShown).length}</span></div>
         <div class="fmz-gb-sec-body">
@@ -7691,6 +7845,11 @@
         presenceClearBtn.getAttribute("data-presence-clear") || "",
         presenceClearBtn.getAttribute("data-presence-name") || ""
       );
+      return;
+    }
+
+    if (target.closest("[data-res-diag-open]")) {
+      showResourceDiag();
       return;
     }
 
@@ -10149,6 +10308,7 @@
     if (IS_CONSTRUCTION) scrapeConstructionPage();
     if (IS_LABORATOIRE) scrapeLaboratoirePage();
     if (IS_REINE) scrapeReinePage();
+    try { scanResourcePanel(); } catch (e) {}
     if (IS_FORUM) {
       scanForumMovements();
       try { setupForumMap(); } catch (e) {}
