@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.2
+// @version      1.2.0
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,7 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "1.2";
+  const SCRIPT_VERSION = "1.2.0";
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -4380,7 +4380,16 @@
     try { lastShare = Number(localStorage.getItem(RES_SHARE_AT_KEY) || 0); } catch (e) {}
     const knownMe = getKnownAllianceKeys().has(normalizePseudo(me));
     const dueShare = !(now - lastShare >= 0 && now - lastShare < RES_SHARE_MS);
-    if (knownMe && dueShare) {
+    // Écart entre la vraie valeur du cadran et l'estimation vue par les autres (dépenses, convois non vus…)
+    let drift = false;
+    if (knownMe && !dueShare && now - lastShare >= STOCK_DRIFT_MIN_GAP_MS) {
+      const est = estimatePlayerStock(me, now, { sharedOnly: true });
+      if (est && est.known) {
+        if (est.capWood && Math.abs(est.wood - v.wood) > STOCK_DRIFT_PCT * est.capWood) drift = true;
+        if (est.capFood && Math.abs(est.food - v.food) > STOCK_DRIFT_PCT * est.capFood) drift = true;
+      }
+    }
+    if (knownMe && (dueShare || drift)) {
       try { localStorage.setItem(RES_SHARE_AT_KEY, String(now)); } catch (e) {}
       lastWorkersSyncAt = now;
       updatePlayerProfile(me, { ...workersPatch, food: v.food, wood: v.wood, resAt: now }, true);
@@ -4394,6 +4403,133 @@
     } else {
       updatePlayerProfile(me, workersPatch, false);
     }
+  }
+
+  // ===== Estimation des stocks entre deux relevés du cadran =====
+  // Dernier relevé réel + production (bois : 1 par cm² de TDC toutes les 30 min ; pommes : champignonnière)
+  // + convois reçus arrivés − convois envoyés. Les dépenses sont rattrapées par le prochain relevé (écart > 2 % → envoi immédiat).
+  const WOOD_TICK_MS = 30 * 60 * 1000;
+  const STOCK_FRESH_MS = 30 * 60 * 1000; // sous ce délai, la valeur n'est pas marquée « estimée »
+  const STOCK_DRIFT_PCT = 0.02; // écart cadran / estimation qui déclenche un envoi immédiat
+  const STOCK_DRIFT_MIN_GAP_MS = 5 * 60 * 1000;
+
+  function stockCapsOf(prof) {
+    const bw = (prof.buildings || {})["Entrepôt de Matériaux"];
+    const bf = (prof.buildings || {})["Entrepôt de Nourriture"];
+    return {
+      capWood: bw ? warehouseCapacity(Number(bw.level)) : null,
+      capFood: bf ? warehouseCapacity(Number(bf.level)) : null
+    };
+  }
+
+  // Tous les convois connus (en route et récemment arrivés) : mouvements, livraisons d'ordres, journal local
+  function collectStockConvoys() {
+    const map = new Map();
+    const add = (fromName, toName, wood, apples, sentAt, arrivalAt) => {
+      const w = Number(wood) || 0;
+      const a = Number(apples) || 0;
+      const arr = Number(arrivalAt) || 0;
+      const fromN = normalizePseudo(fromName);
+      const toN = normalizePseudo(toName);
+      if (!fromN || !toN || !arr || w + a <= 0) return;
+      const key = `${fromN}|${toN}|${w}|${a}|${Math.round(arr / 60000)}`;
+      const sent = Number(sentAt) || 0;
+      const cur = map.get(key);
+      if (!cur) map.set(key, { fromN, toN, wood: w, apples: a, sentAt: sent, arrivalAt: arr });
+      else if (!cur.sentAt && sent) cur.sentAt = sent;
+    };
+    try {
+      readJsonArray(STORAGE_KEYS.movements).forEach((m) => {
+        if (m && m.type === "convoy") add((m.from && m.from.name) || m.createdBy, m.to && m.to.name, m.wood, m.apples, m.startAt, m.arrivalAt);
+      });
+    } catch (e) {}
+    try {
+      (convoyOrders || []).forEach((o) => {
+        if (!o || !Array.isArray(o.deliveries)) return;
+        o.deliveries.forEach((d) => add((d && (d.by || d.loggedBy)) || o.from, o.to, d && d.wood, d && d.apples, d && d.at, d && d.arrivalAt));
+      });
+    } catch (e) {}
+    try {
+      (convoyLog || []).forEach((c) => c && add(c.from, c.to, c.wood, c.apples, 0, c.arrivalAt));
+    } catch (e) {}
+    return Array.from(map.values());
+  }
+
+  // opts.sharedOnly : ne part que du dernier relevé partagé (ce que voient les autres), pas du cadran en direct
+  function estimatePlayerStock(pseudo, now = Date.now(), opts = {}) {
+    const norm = normalizePseudo(pseudo);
+    if (!norm) return null;
+    const prof = getPlayerProfile(pseudo);
+    const caps = stockCapsOf(prof);
+    let base = prof.food != null && prof.wood != null && prof.resAt > 0 ? { food: prof.food, wood: prof.wood, at: prof.resAt } : null;
+    if (!opts.sharedOnly && norm === normalizePseudo(getDevUser())) {
+      const live = readOwnResources();
+      if (live && Number.isFinite(Number(live.food)) && Number.isFinite(Number(live.wood)) && Number(live.at) > (base ? base.at : 0)) {
+        base = { food: Number(live.food), wood: Number(live.wood), at: Number(live.at) };
+      }
+    }
+    if (!base) return { known: false, ...caps };
+
+    const dt = Math.max(0, now - base.at);
+    let wood = base.wood;
+    let food = base.food;
+    const tdc = getPlayerTdc(pseudo);
+    if (tdc > 0 && dt > 0) wood += Math.floor((tdc * dt) / WOOD_TICK_MS);
+    const champ = (prof.buildings || {})["Champignonnière"];
+    const perDay = champ ? CHAMPI_PROD_PER_DAY[Number(champ.level)] : null;
+    if (perDay > 0 && dt > 0) food += Math.floor((perDay * dt) / 86400000);
+
+    let inflightWood = 0;
+    let inflightFood = 0;
+    for (const c of collectStockConvoys()) {
+      if (c.fromN === norm && c.sentAt > base.at && c.sentAt <= now) {
+        wood -= c.wood;
+        food -= c.apples;
+      }
+      if (c.toN === norm) {
+        if (c.arrivalAt > base.at && c.arrivalAt <= now) {
+          wood += c.wood;
+          food += c.apples;
+        } else if (c.arrivalAt > now) {
+          inflightWood += c.wood;
+          inflightFood += c.apples;
+        }
+      }
+    }
+    wood = Math.max(0, wood);
+    food = Math.max(0, food);
+    if (caps.capWood) wood = Math.min(wood, caps.capWood);
+    if (caps.capFood) food = Math.min(food, caps.capFood);
+    return { known: true, wood, food, ...caps, at: base.at, estimated: dt > STOCK_FRESH_MS, inflightWood, inflightFood };
+  }
+
+  // Place restante pour du bois chez un joueur (convois déjà en route comptés)
+  function roomForWood(pseudo, now = Date.now()) {
+    const est = estimatePlayerStock(pseudo, now);
+    if (!est || !est.known || !est.capWood) return { known: false, est };
+    return { known: true, room: Math.max(0, est.capWood - est.wood - est.inflightWood), est };
+  }
+
+  function stockAgoLabel(ts, now = Date.now()) {
+    if (!ts) return "";
+    const sec = Math.max(0, Math.floor((now - Number(ts)) / 1000));
+    if (sec < 90) return "à l'instant";
+    if (sec < 3600) return `il y a ${Math.round(sec / 60)} min`;
+    if (sec < 86400) return `il y a ${Math.floor(sec / 3600)} h ${Math.round((sec % 3600) / 60)} min`;
+    return `il y a ${Math.floor(sec / 86400)} j`;
+  }
+
+  // Ligne « place chez le destinataire » d'une carte d'ordre
+  function orderRoomHtml(o, wantWood, now) {
+    const to = pnHtml(playerDisplayName(o.to));
+    const r = roomForWood(o.to, now);
+    if (!r.known) return `<div class="fmz-gb-sub">📦 Place chez ${to} : inconnue</div>`;
+    const need = Math.max(0, Number(wantWood) || 0);
+    const dot = r.room <= 0 ? "🔴" : r.room >= need ? "🟢" : "🟠";
+    const approx = r.est.estimated ? "≈ " : "";
+    const txt = r.room <= 0 ? "entrepôt plein" : `${approx}${formatNumber(r.room)} bois`;
+    const age = r.est.estimated ? ` · relevé ${stockAgoLabel(r.est.at, now)}` : "";
+    return `<div class="fmz-gb-sub">${dot} Place chez ${to} : <b>${txt}</b>${age}</div>`;
   }
 
   // Outil de diagnostic : montre ce que le script lit dans le cadran et copie son code HTML
@@ -4776,6 +4912,7 @@
   });
   let convoyLog = readJsonArray(STORAGE_KEYS.convoyLog);
   const convoyDrafts = {};
+  const convoyBlocked = {}; // ordres dont l'envoi a été suspendu (entrepôt plein) : { [orderId]: { wood, message } }
   let lastCommerceMessage = "";
   let accountDrawerOpen = false;
 
@@ -6393,7 +6530,7 @@
 
   // ---------- Livraison d'un ordre ----------
   // Seul le donneur de l'ordre peut le livrer.
-  function prepareOrderDelivery({ orderId, rawWood, rawApples, redirectToCommerce = false }) {
+  function prepareOrderDelivery({ orderId, rawWood, rawApples, redirectToCommerce = false, force = false }) {
     const o = convoyOrders.find((item) => item && String(item.id) === String(orderId));
     if (!o) return { ok: false, message: "⚠️ Ordre introuvable." };
 
@@ -6411,6 +6548,23 @@
     }
     if (wVal + aVal <= 0) {
       return { ok: false, message: "⚠️ Indique une quantité supérieure à 0." };
+    }
+
+    // Place disponible chez le destinataire : on suspend l'envoi s'il n'y a pas assez de place (sauf « Envoyer quand même »)
+    if (!force) {
+      const room = roomForWood(o.to, Date.now());
+      if (room.known && wVal > room.room) {
+        const who = playerDisplayName(o.to);
+        const approx = room.est && room.est.estimated ? " (estimation)" : "";
+        return {
+          ok: false,
+          blocked: true,
+          wood: wVal,
+          message: room.room <= 0
+            ? `🚫 Entrepôt de Matériaux de ${who} plein${approx} : plus aucune place pour du bois.`
+            : `🚫 Entrepôt de Matériaux de ${who} presque plein${approx} : place pour ${formatNumber(room.room)} bois seulement.`
+        };
+      }
     }
 
     const destName = o.to;
@@ -7386,6 +7540,11 @@
       ? `<div class="fmz-gb-actions"><button class="fmz-gb-btn" data-od-act="cancel" data-od-id="${esc(o.id)}" type="button">🗑️ Annuler l'ordre</button></div>`
       : "";
 
+    const blk = giver && rem > 0 ? convoyBlocked[o.id] : null;
+    const blockHtml = blk
+      ? `<div class="fmz-gb-sub" style="color:#fca5a5;font-weight:700">${esc(blk.message)}</div>
+         <div class="fmz-gb-actions"><button class="fmz-gb-btn" data-od-act="sendforce" data-od-id="${esc(o.id)}" type="button">⚠️ Envoyer quand même</button></div>`
+      : "";
     return `
       <div class="fmz-gb-row${isLate ? " late" : ""}" data-od-card="${esc(o.id)}">
         <div class="fmz-gb-row-top">
@@ -7394,7 +7553,9 @@
         </div>
         <div class="fmz-gb-tdc">${esc(statusText)}</div>
         ${progHtml}
+        ${rem > 0 ? orderRoomHtml(o, giver ? wVal : rem, now) : ""}
         ${actionBlock}
+        ${blockHtml}
         ${adminBlock}
       </div>`;
   }
@@ -7545,25 +7706,19 @@
         : `<span style="color:#94a3b8">Non renseigné (ouvre la page Reine)</span>`;
 
     // Stocks exacts : cadran en direct pour soi, dernier relevé partagé pour les autres joueurs
-    const profForRes = getPlayerProfile(displayName);
     const liveRes = isMe ? readOwnResources() : null;
-    const resView =
-      liveRes && Number.isFinite(Number(liveRes.food)) && Number.isFinite(Number(liveRes.wood))
-        ? { food: Number(liveRes.food), wood: Number(liveRes.wood), at: Number(liveRes.at) || 0, live: true }
-        : profForRes.food != null && profForRes.wood != null
-          ? { food: profForRes.food, wood: profForRes.wood, at: Number(profForRes.resAt) || 0, live: false }
-          : null;
-    const agoLabel = (ts) => {
-      const sec = Math.max(0, Math.floor((now - Number(ts || 0)) / 1000));
-      if (!ts) return "";
-      if (sec < 90) return "à l'instant";
-      if (sec < 3600) return `il y a ${Math.round(sec / 60)} min`;
-      if (sec < 86400) return `il y a ${Math.floor(sec / 3600)} h ${Math.round((sec % 3600) / 60)} min`;
-      return `il y a ${Math.floor(sec / 86400)} j`;
-    };
+    const liveFresh =
+      !!liveRes && Number.isFinite(Number(liveRes.food)) && Number.isFinite(Number(liveRes.wood)) && now - Number(liveRes.at || 0) < 5 * 60 * 1000;
+    const estView = liveFresh ? null : estimatePlayerStock(displayName, now);
+    const resView = liveFresh
+      ? { food: Number(liveRes.food), wood: Number(liveRes.wood), at: Number(liveRes.at) || 0, live: true, estimated: false }
+      : estView && estView.known
+        ? { food: estView.food, wood: estView.wood, at: estView.at, live: false, estimated: !!estView.estimated }
+        : null;
+    const agoLabel = (ts) => stockAgoLabel(ts, now);
     const resBadge = (key) =>
       resView
-        ? `<b>${formatNumber(resView[key])}</b>`
+        ? `${resView.estimated ? "≈ " : ""}<b>${formatNumber(resView[key])}</b>${resView.estimated ? ` <span style="color:#94a3b8">(estimé)</span>` : ""}`
         : `<span style="color:#94a3b8">Non relevé</span>`;
 
     const coordsBadge =
@@ -7698,7 +7853,7 @@
       const b = (prof.buildings || {})[bName];
       const cap = b ? warehouseCapacity(Number(b.level)) : null;
       const pct = cap ? ` · ${Math.round((amount / cap) * 1000) / 10} % de ${formatNumber(cap)}` : "";
-      return `<div class="fmz-gb-row"><div class="fmz-gb-row-top"><span>${icon} <b>${label}</b></span><span><b>${formatNumber(amount)}</b>${pct}</span></div></div>`;
+      return `<div class="fmz-gb-row"><div class="fmz-gb-row-top"><span>${icon} <b>${label}</b></span><span>${resView && resView.estimated ? "≈ " : ""}<b>${formatNumber(amount)}</b>${pct}</span></div></div>`;
     };
     const stocksHtml = `<div class="fmz-gb-sec">
           <div class="fmz-gb-sec-title"><span>📦 Stocks actuels</span><span>${isMe ? `<button type="button" class="fmz-gb-btn" data-res-diag-open="1" title="Diagnostic du cadran">🔎</button>` : ""}</span></div>
@@ -7709,10 +7864,14 @@
                 (isMe && liveRes && Number.isFinite(Number(liveRes.workers))
                   ? `<div class="fmz-gb-sub">👷 Ouvrières : <b>${formatNumber(liveRes.workers)}</b>${Number.isFinite(Number(liveRes.tdc)) ? ` · 🌿 Terrain de chasse : <b>${formatNumber(liveRes.tdc)}</b> cm²` : ""}</div>`
                   : "") +
-                `<div class="fmz-gb-sub">Relevé : ${resView.live ? `${esc(new Date(resView.at).toLocaleTimeString("fr-FR"))} (cadran en direct)` : `${esc(new Date(resView.at).toLocaleString("fr-FR"))} · ${esc(agoLabel(resView.at))}`}</div>`
+                `<div class="fmz-gb-sub">${resView.live
+                  ? `Relevé : ${esc(new Date(resView.at).toLocaleTimeString("fr-FR"))} (cadran en direct)`
+                  : resView.estimated
+                    ? `Estimation depuis le dernier relevé réel : ${esc(new Date(resView.at).toLocaleString("fr-FR"))} · ${esc(agoLabel(resView.at))} (production, convois et plafond de l'entrepôt pris en compte ; corrigée dès que ${esc(displayName)} ouvre le jeu)`
+                    : `Relevé : ${esc(new Date(resView.at).toLocaleString("fr-FR"))} · ${esc(agoLabel(resView.at))}`}</div>`
               : isMe
                 ? `<div class="fmz-gb-empty">Cadran de la pomme non lu pour l'instant (appuie sur 🔎 pour le diagnostic).</div>`
-                : `<div class="fmz-gb-empty">Pas encore de relevé pour ${esc(displayName)} : il apparaît dès que ce joueur ouvre le jeu avec le script à jour (v1.1.9).</div>`}
+                : `<div class="fmz-gb-empty">Pas encore de relevé pour ${esc(displayName)} : il apparaît dès que ce joueur ouvre le jeu avec le script à jour (v1.2.0).</div>`}
           </div>
         </div>`;
     const infraTabHtml = `
@@ -8273,6 +8432,7 @@
       const woodInp = card ? card.querySelector('[data-od-f="wood"]') : null;
 
       if (act === "allwood" || act === "pct49") {
+        delete convoyBlocked[id];
         // 49 % (et non 50 %) : évite deux convois strictement identiques, pris pour des doublons
         const nextWood = act === "allwood" ? rem : Math.max(1, Math.floor(rem * 0.49));
         convoyDrafts[id] = { wood: Math.min(nextWood, rem) };
@@ -8280,15 +8440,19 @@
         return;
       }
 
-      if (act === "send") {
+      if (act === "send" || act === "sendforce") {
         const dr = convoyDrafts[id] || {};
-        const rawWood = woodInp ? woodInp.value : (dr.wood !== undefined ? dr.wood : rem);
+        const blocked = convoyBlocked[id];
+        const rawWood = woodInp ? woodInp.value : (dr.wood !== undefined ? dr.wood : (blocked ? blocked.wood : rem));
         const res = prepareOrderDelivery({
           orderId: id,
           rawWood,
           rawApples: 0,
-          redirectToCommerce: true
+          redirectToCommerce: true,
+          force: act === "sendforce"
         });
+        if (res.blocked) convoyBlocked[id] = { wood: res.wood, message: res.message };
+        else delete convoyBlocked[id];
         lastCommerceMessage = res.message;
         renderGlobalBubble(true);
       }
@@ -8317,6 +8481,7 @@
         target.value = String(clamped);
       }
       convoyDrafts[id] = { wood: clamped };
+      delete convoyBlocked[id];
     }
   }
 
@@ -8751,11 +8916,15 @@
         const mineG = isOrderGiver(o, me);
         const mineR = isOrderReceiver(o, me);
         const isTodo = st === "todo" || st === "late";
-        const stateTxt = st === "late"
+        const roomDot = isTodo && rem > 0 ? (() => {
+          const rr = roomForWood(o.to, now);
+          return rr.known ? (rr.room <= 0 ? " 🔴" : rr.room >= rem ? " 🟢" : " 🟠") : "";
+        })() : "";
+        const stateTxt = (st === "late"
           ? `⚠️ En retard · Reste ${formatNumber(rem)}`
           : st === "todo"
             ? (del.total > 0 ? `Reste ${formatNumber(rem)}` : "À livrer")
-            : st === "processing" ? "⏳ En route" : "✅ Soldé";
+            : st === "processing" ? "⏳ En route" : "✅ Soldé") + roomDot;
         let actions = "";
         if (mineG && isTodo) actions += `<button type="button" class="fmz-prod-mini" data-prod-act="open-cv">🚚 Livrer</button>`;
         if (admin && isTodo) actions += ` <button type="button" class="fmz-prod-mini" data-prod-act="cancel" data-prod-id="${esc(o.id)}">🗑️</button>`;
