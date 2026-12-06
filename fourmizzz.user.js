@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.2.3
+// @version      1.2.4
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.2.3";
+    return "1.2.4";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -2284,7 +2284,11 @@
 
     rosterState.loading = true;
     rosterState.error = "";
-    if (authUi.open) { authCaptureInputs(); renderAuthPanel(); }
+    if (authUi.open) {
+      const ae = document.activeElement;
+      const typing = ae && ae.classList && ae.classList.contains("fmz-au-input");
+      if (!typing) { authCaptureInputs(); renderAuthPanel(); }
+    }
 
     const res = await httpJsonRequest("GET", `${baseUrl}/api/auth/roster`);
     rosterState.loading = false;
@@ -2428,12 +2432,31 @@
         e.stopPropagation();
       });
     }
+    // Mémorise le champ actif et le curseur : la réécriture complète du panneau ne doit pas couper la saisie.
+    let keepId = "", keepStart = null, keepEnd = null;
+    try {
+      const ae = document.activeElement;
+      if (ae && wrap.contains(ae) && ae.id) {
+        keepId = ae.id;
+        keepStart = ae.selectionStart;
+        keepEnd = ae.selectionEnd;
+      }
+    } catch (err) {}
     wrap.innerHTML = authPanelHtml();
     const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v || ""; };
     setVal("fmz-au-pseudo", authUi.pseudo);
     setVal("fmz-au-pass", authUi.pass);
     setVal("fmz-au-pass2", authUi.pass2);
     setVal("fmz-au-code", authUi.code);
+    if (keepId) {
+      const el = document.getElementById(keepId);
+      if (el) {
+        try {
+          el.focus({ preventScroll: true });
+          if (keepStart !== null && el.setSelectionRange && el.type !== "select-one") el.setSelectionRange(keepStart, keepEnd);
+        } catch (err) {}
+      }
+    }
   }
 
   function openAuthPanel(mode, errorText, pseudo) {
@@ -3018,7 +3041,7 @@
   function resolveWorkerEndpoint(kind) {
     if (kind === "hunts" || kind === "attacks" || kind === "movements") return "/api/movements";
     if (kind === "orders") return "/api/orders";
-    if (kind === "players") return "/api/players";
+    if (kind === "players" || kind === "stats") return "/api/players";
     return "/api/state";
   }
 
