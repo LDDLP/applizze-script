@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.2.6
+// @version      1.2.7
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.2.6";
+    return "1.2.7";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -4520,7 +4520,9 @@
     const dt = Math.max(0, now - base.at);
     let wood = base.wood;
     let food = base.food;
-    const tdc = getPlayerTdc(pseudo);
+    const tdcRaw = getPlayerTdc(pseudo);
+    const wk = knownWorkersOf(pseudo);
+    const tdc = wk != null ? Math.min(tdcRaw, wk) : tdcRaw; // pas plus de bois que d'ouvrières
     if (tdc > 0 && dt > 0) wood += Math.floor((tdc * dt) / WOOD_TICK_MS);
     const champ = (prof.buildings || {})["Champignonnière"];
     const perDay = champ ? CHAMPI_PROD_PER_DAY[Number(champ.level)] : null;
@@ -8814,9 +8816,12 @@
   // hist = points [horodatage, tdc] ; cur = TDC actuel ; curAt = moment où cur a été relevé.
   // Avant le premier point connu on suppose la première valeur ; sans historique, le TDC actuel est supposé constant.
   // Retourne { avg, coverMs } : coverMs = durée réellement couverte par l'historique (0 = aucun historique).
-  function prodTdcAverage(hist, cur, curAt, now) {
+  // cap : nombre d'ouvrières connu → la production ne dépasse pas ce nombre (TDC utile = min(TDC, ouvrières))
+  function prodTdcAverage(hist, cur, curAt, now, cap) {
     const W = 24 * 60 * 60 * 1000;
-    let pts = cleanTdcHist(hist).map((h) => [Math.min(h[0], now), h[1]]);
+    const lim = cap > 0 ? cap : Infinity;
+    cur = Math.min(cur, lim);
+    let pts = cleanTdcHist(hist).map((h) => [Math.min(h[0], now), Math.min(h[1], lim)]);
     if (!pts.length) return { avg: cur, coverMs: 0 };
     const last = pts[pts.length - 1];
     if (last[1] !== cur) pts.push([Math.min(Math.max(curAt || now, last[0]), now), cur]);
@@ -8828,6 +8833,20 @@
       if (e > s) total += pts[i][1] * (e - s);
     }
     return { avg: total / W, coverMs: Math.min(W, Math.max(0, now - pts[0][0])) };
+  }
+
+  // Ouvrières connues d'un joueur (relevé partagé ; en direct pour soi-même), sinon null
+  function knownWorkersOf(pseudo) {
+    let w = null;
+    try {
+      const prof = getPlayerProfile(pseudo);
+      if (prof && Number(prof.workers) > 0) w = Math.floor(Number(prof.workers));
+      if (normalizePseudo(pseudo) === normalizePseudo(getDevUser())) {
+        const live = readOwnResources();
+        if (live && Number(live.workers) > 0) w = Math.floor(Number(live.workers));
+      }
+    } catch (e) {}
+    return w;
   }
 
   function collectProductionData() {
@@ -8865,8 +8884,9 @@
       }
       if (tdc > 0) {
         const rk = ranks[e.key];
-        const av = prodTdcAverage(entry && entry.hist, tdc, at, now);
-        rows.push({ key: e.key, name: e.name, tdc, at, isLive, role: (rk && rk.t) || "", lv: (rk && (rk.t === "R" || rk.t === "P") && rk.lv) || "", avgTdc: av.avg, coverMs: av.coverMs });
+        const workers = knownWorkersOf(e.name);
+        const av = prodTdcAverage(entry && entry.hist, tdc, at, now, workers);
+        rows.push({ key: e.key, name: e.name, tdc, workers, capped: workers != null && tdc > workers, at, isLive, role: (rk && rk.t) || "", lv: (rk && (rk.t === "R" || rk.t === "P") && rk.lv) || "", avgTdc: av.avg, coverMs: av.coverMs });
       } else {
         unknown.push(e.name);
       }
@@ -9405,7 +9425,7 @@
       html += `<tr class="${cls}">
         <td><span class="fmz-prod-name">${i + 1}. ${esc(r.name)}${liveTag}</span><span class="fmz-prod-role">${esc(prodRoleLabel(r.role, r.lv))} · ${prodFmtPct(r.shareCoef * 100, false)} de la moyenne</span></td>
         <td>${formatNumber(r.tdc)}</td>
-        <td>${formatNumber(Math.round(r.avgTdc))}${coverTxt}</td>
+        <td>${formatNumber(Math.round(r.avgTdc))}${coverTxt}${r.capped ? `<span class="fmz-prod-sub">👷 plafonné : ${formatNumber(r.workers)} ouvrières</span>` : ""}</td>
         <td class="fmz-prod-v">${formatNumber(Math.round(r.p24))}</td>
         <td>${colonyTxt}</td>
         <td class="fmz-prod-v">${formatNumber(Math.round(r.net))}</td>
@@ -9419,7 +9439,7 @@
     html += `<tr class="fmz-prod-sum"><td>Moyenne</td><td>${formatNumber(Math.round(d.totalTdc / d.N))}</td><td>${formatNumber(Math.round(d.totalAvgTdc / d.N))}</td><td>${formatNumber(Math.round(d.avg24))}</td><td>—</td><td>${formatNumber(Math.round(d.avg24))}</td><td>—</td><td>—</td><td>—</td></tr>`;
     html += `</tbody></table></div>`;
 
-    html += `<div class="fmz-prod-note">Tout est calculé sur 24 h : production = TDC moyen des 24 dernières heures (pondéré par la durée de chaque valeur) × 48 · Moyenne = total ÷ nombre de joueurs.${d.partialHist ? `<br>Historique du TDC incomplet pour ${d.partialHist} joueur(s) : avant le premier relevé, leur TDC connu est supposé constant. Il se complète tout seul au fil des relevés.` : ""}<br>
+    html += `<div class="fmz-prod-note">Tout est calculé sur 24 h : production = TDC moyen des 24 dernières heures (pondéré par la durée de chaque valeur) × 48, plafonné au nombre d'ouvrières quand il est connu (👷) · Moyenne = total ÷ nombre de joueurs.${d.partialHist ? `<br>Historique du TDC incomplet pour ${d.partialHist} joueur(s) : avant le premier relevé, leur TDC connu est supposé constant. Il se complète tout seul au fil des relevés.` : ""}<br>
       Part due : une recrue a droit à ${pctRec} % de la moyenne ; avec un palier dans son grade : ${PROD_TIER_ORDER.map((k) => k + " = " + prodFmtPct(getProdShares()[k] * 100, false)).join(", ")}. Un passeur avec un palier devant son grade prend le même pourcentage (le palier prévaut). Hors paliers : un passeur a droit à ${pctOther} % de la moyenne, un chasseur à ${(d.roleCoef.C * 100).toFixed(1).replace(".", ",")} %, un grenier à ${(d.roleCoef.G * 100).toFixed(1).replace(".", ",")} %.${Math.abs(d.shareGap) > 0.005 ? `<br><b style="color:#fbbf24">⚠️ Les parts fixées ne totalisent pas 100 % de la moyenne (écart ${d.shareGap > 0 ? "+" : "−"}${Math.abs(d.shareGap).toFixed(2).replace(".", ",")} part) : le total des partages n'est pas nul. Laisse au moins un rang P / C / G en automatique.</b>` : ""}<br>
       Colonies : une colonie reverse ${d.colonyLinks.length ? "" : "(aucune détectée) "}une part de sa production à son parent${d.colonyLinks.length ? " (" + d.colonyLinks.map((c) => esc(c.colony) + " → " + esc(c.parent) + " " + prodFmtPct(c.pct * 100, false)).join(", ") + ")" : ""} ; le total de l'alliance ne change pas, seule la production nette de chacun change.<br>
       Partage = production nette 24 h − part due : positif, le joueur donne ; négatif, il reçoit.${d.oldestAt ? `<br>Lecture la plus ancienne : ${esc(prodFmtAge(d.now - d.oldestAt))}. ✅ = TDC lu en direct sur cette page.` : ""}</div>`;
