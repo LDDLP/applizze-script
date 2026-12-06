@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.2.4
+// @version      1.2.5
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.2.4";
+    return "1.2.5";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -4948,8 +4948,8 @@
   }
 
   function getAllActiveHunts(now = Date.now()) {
-    return readCleanTimedArray(STORAGE_KEYS.hunts, now)
-      .filter((h) => h && Number(h.arrivalAt || 0) > now)
+    return dedupeForumHunts(readCleanTimedArray(STORAGE_KEYS.hunts, now)
+      .filter((h) => h && Number(h.arrivalAt || 0) > now))
       .sort((a, b) => Number(a.arrivalAt || 0) - Number(b.arrivalAt || 0));
   }
 
@@ -6295,9 +6295,38 @@
       Math.abs(Number(a.arrivalAt || 0) - Number(b.arrivalAt || 0)) <= 180000;
   }
 
+  // Heure affichée dans le libellé d'arrivée (« demain à 02h33 », « ≈ à 02h33 ») → minutes dans la journée, ou null
+  function huntLabelClock(h) {
+    const m = String((h && h.arrivalLabel) || "").match(/(\d{1,2})\s*h\s*(\d{2})/i);
+    return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+  }
+
+  // Même chasse vue par deux sources (forum / joueur) : même joueur et même TDC, et soit la même heure d'arrivée
+  // (à 3 min près), soit le même horaire affiché dans le libellé (le décompte calculé peut dériver de plusieurs heures).
+  function isSameHuntAcrossSources(a, b) {
+    if (normalizePseudo(a.player) !== normalizePseudo(b.player)) return false;
+    const dt = Math.abs(Number(a.arrivalAt || 0) - Number(b.arrivalAt || 0));
+    if (dt <= 180000) return true;
+    const areaA = Number(a.area || 0), areaB = Number(b.area || 0);
+    if (!areaA || areaA !== areaB) return false;
+    const ca = huntLabelClock(a), cb = huntLabelClock(b);
+    return ca !== null && ca === cb && dt < 12 * 3600 * 1000;
+  }
+
+  // 1) une chasse du joueur (réelle) l'emporte sur la même chasse lue sur le forum ;
+  // 2) deux copies « forum » de la même chasse (message posté/relu plusieurs fois, ids différents) ne font plus qu'une.
   function dedupeForumHunts(list) {
-    const real = list.filter((h) => h && h.source !== "forum");
-    return list.filter((h) => h && (h.source !== "forum" || !real.some((r) => sameHuntKey(r, h))));
+    const clean = list.filter(Boolean);
+    const real = clean.filter((h) => h.source !== "forum");
+    const out = real.slice();
+    for (const h of clean) {
+      if (h.source !== "forum") continue;
+      if (real.some((r) => isSameHuntAcrossSources(r, h))) continue;
+      if (out.some((o) => o.source === "forum" && isSameHuntAcrossSources(o, h) &&
+          Number(o.area || 0) === Number(h.area || 0))) continue;
+      out.push(h);
+    }
+    return out;
   }
 
   function resolveForumAuthor(raw) {
@@ -6402,7 +6431,7 @@
       }
 
       const storedHunt = readCleanTimedArray(STORAGE_KEYS.hunts, now);
-      const addedHunt = foundHunt.filter((h) => !storedHunt.some((x) => x && sameHuntKey(x, h)));
+      const addedHunt = foundHunt.filter((h) => !storedHunt.some((x) => x && (sameHuntKey(x, h) || isSameHuntAcrossSources(x, h))));
       if (addedHunt.length) {
         writeJsonArray(STORAGE_KEYS.hunts, storedHunt.concat(addedHunt));
         addedHunt.forEach((h) => send({
