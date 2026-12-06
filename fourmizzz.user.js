@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.2.2
+// @version      1.2.3
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -22,7 +22,15 @@
   const HOST = window.location.hostname.toLowerCase();
   if (HOST !== "s5.fourmizzz.fr") return;
 
-  const SCRIPT_VERSION = "1.2.0";
+  // Version lue depuis l'en-tête du script installé (plus de constante à oublier de mettre à jour)
+  const SCRIPT_VERSION = (() => {
+    try {
+      if (typeof GM_info !== "undefined" && GM_info && GM_info.script && GM_info.script.version) {
+        return String(GM_info.script.version);
+      }
+    } catch (e) {}
+    return "1.2.3";
+  })();
 
   const PATH = window.location.pathname.toLowerCase();
   const HREF = window.location.href.toLowerCase();
@@ -8113,7 +8121,10 @@
     }
 
     const activeInputs = Array.from(document.querySelectorAll("#fmz-gb-card input, #fmz-gb-card textarea, #fmz-gb-card select"));
-    const isTypingInCard = activeInputs.some((el) => document.activeElement === el);
+    // Ne jamais redessiner pendant une saisie : ni dans nos cartes, ni dans un champ du jeu (clavier mobile)
+    const ae = document.activeElement;
+    const isTypingInGame = !!(ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) && !ae.closest("#fmz-gb-auth"));
+    const isTypingInCard = isTypingInGame || activeInputs.some((el) => document.activeElement === el);
 
     const rootSig = [
       devUser,
