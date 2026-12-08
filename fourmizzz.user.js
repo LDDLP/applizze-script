@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.2.10
+// @version      1.2.11
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.2.10";
+    return "1.2.11";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -3671,7 +3671,7 @@
     if (g) return { type: "G", tag: "G" + (g[1] || "") };
     // Passeur : un palier S, XS, M, X, XL ou XXL juste devant (ex. "S Passeur", "M P3") fixe son palier de part, qui prévaut sur le poids de passeur.
     const pLv = () => {
-      const m = t.match(new RegExp(edge + "(XXL|XL|XS|S|M|X)[\\s\\-/:]*(?:P\\d{1,2}|passeurs?)" + end, "i"));
+      const m = t.match(new RegExp(edge + "(XXL|XL|XS|S|M|X)[^A-Za-zÀ-ÿ0-9]*(?:P\\d{1,2}|passeurs?)" + end, "i"));
       return m ? m[1].toUpperCase() : "";
     };
     const pm = t.match(new RegExp(edge + "P(\\d{1,2})" + end));
@@ -7813,10 +7813,17 @@
         ? { food: estView.food, wood: estView.wood, at: estView.at, live: false, estimated: !!estView.estimated }
         : null;
     const agoLabel = (ts) => stockAgoLabel(ts, now);
-    const resBadge = (key) =>
-      resView
-        ? `${resView.estimated ? "≈ " : ""}<b>${formatNumber(resView[key])}</b>${resView.estimated ? ` <span style="color:#94a3b8">(estimé)</span>` : ""}`
-        : `<span style="color:#94a3b8">Non relevé</span>`;
+    const resBadge = (key) => {
+      if (!resView) return `<span style="color:#94a3b8">Non relevé</span>`;
+      let capTxt = "";
+      try {
+        const bName = key === "food" ? "Entrepôt de Nourriture" : "Entrepôt de Matériaux";
+        const b = ((getPlayerProfile(displayName) || {}).buildings || {})[bName];
+        const cap = b ? warehouseCapacity(Number(b.level)) : null;
+        if (cap) capTxt = ` <span style="color:#94a3b8">/ <b>${formatNumber(cap)}</b> max</span>`;
+      } catch (e) {}
+      return `${resView.estimated ? "≈ " : ""}<b>${formatNumber(resView[key])}</b>${capTxt}${resView.estimated ? ` <span style="color:#94a3b8">(estimé)</span>` : ""}`;
+    };
 
     const coordsBadge =
       coords
