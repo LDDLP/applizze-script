@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.2.7
+// @version      1.2.9
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.2.7";
+    return "1.2.9";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -7948,8 +7948,9 @@
     const stockLine = (icon, label, amount, bName) => {
       const b = (prof.buildings || {})[bName];
       const cap = b ? warehouseCapacity(Number(b.level)) : null;
-      const pct = cap ? ` · ${Math.round((amount / cap) * 1000) / 10} % de ${formatNumber(cap)}` : "";
-      return `<div class="fmz-gb-row"><div class="fmz-gb-row-top"><span>${icon} <b>${label}</b></span><span>${resView && resView.estimated ? "≈ " : ""}<b>${formatNumber(amount)}</b>${pct}</span></div></div>`;
+      const capTxt = cap ? ` / <b>${formatNumber(cap)}</b>` : "";
+      const pct = cap ? ` · ${Math.round((amount / cap) * 1000) / 10} %` : "";
+      return `<div class="fmz-gb-row"><div class="fmz-gb-row-top"><span>${icon} <b>${label}</b></span><span>${resView && resView.estimated ? "≈ " : ""}<b>${formatNumber(amount)}</b>${capTxt}${pct}</span></div></div>`;
     };
     const stocksHtml = `<div class="fmz-gb-sec">
           <div class="fmz-gb-sec-title"><span>📦 Stocks actuels</span><span>${isMe ? `<button type="button" class="fmz-gb-btn" data-res-diag-open="1" title="Diagnostic du cadran">🔎</button>` : ""}</span></div>
@@ -9087,6 +9088,9 @@
     } else if (!proposed.length) {
       html += `<div class="fmz-prod-note">Aucun ordre à générer : personne n'a de solde de partage.</div>`;
     } else {
+      if (fresh > 0) {
+        html += `<div class="fmz-prod-note">ℹ️ ${fresh} ordre(s) du lot en cours (moins de 24 h) sont conservés : les nouveaux ordres s'y ajoutent, rien n'est effacé.</div>`;
+      }
       html += `<div class="fmz-prod-sub2">Ordres proposés — chaque donneur est attribué au receveur au trajet le plus court</div>
         <div class="fmz-prod-wrap"><table class="fmz-prod-t fmz-prod-ot"><thead><tr>
         <th>Donneur</th><th>Receveur</th><th>Montant</th><th>Trajet</th>
@@ -9549,6 +9553,22 @@
     return moFlights(o, now).total;
   }
 
+  // Livraison faite par un autre joueur que le donneur de l'ordre (DEADKAT, legrotteuh, peps ou un admin).
+  // onlyFlying : ne considère que les convois encore en route.
+  function moProxyHtml(o, now, onlyFlying) {
+    const by = [];
+    for (const d of (o && o.deliveries) || []) {
+      if (!d) continue;
+      if (onlyFlying && !(Number(d.arrivalAt) > now)) continue;
+      const who = d.by || d.loggedBy;
+      if (!who || samePseudo(who, o.from)) continue;
+      const label = playerDisplayName(who);
+      if (!by.includes(label)) by.push(label);
+    }
+    if (!by.length) return "";
+    return `<span class="fmz-mo-sub fmz-mo-proxy">🔁 Livré par ${by.map((b) => pnHtml(b)).join(", ")} à la place de ${pnHtml(playerDisplayName(o.from))}</span>`;
+  }
+
   function ensureMoStyles() {
     if (document.getElementById("fmz-mo-style")) return;
     const st = document.createElement("style");
@@ -9567,6 +9587,7 @@
       #fmz-mo-box tr.fmz-mo-mine td { box-shadow: inset 2px 0 0 #fbbf24; }
       #fmz-mo-box .fmz-mo-red { color: #fca5a5; font-weight: 700; }
       #fmz-mo-box .fmz-mo-sub { display: block; font-size: 11px; color: #94a3b8; }
+      #fmz-mo-box .fmz-mo-proxy { color: #fbbf24; }
       #fmz-mo-box .fmz-mo-empty { font-size: 12.5px; color: #94a3b8; }
     `;
     document.head.appendChild(st);
@@ -9605,7 +9626,7 @@
         stateHtml = (del.total > 0 ? `Reste ${formatNumber(rem)}` : "À livrer") + (fly ? ` <span class="fmz-mo-sub">${formatNumber(fly)} en route</span>` : "") + lateIn;
       }
       const cls = (st.state === "late" ? "fmz-mo-late " : "") + (isOrderGiver(o, me) ? "fmz-mo-mine" : "");
-      return `<tr class="${cls}">${names(o)}<td>${stateHtml}</td></tr>`;
+      return `<tr class="${cls}">${names(o)}<td>${stateHtml}${moProxyHtml(o, now, false)}</td></tr>`;
     }).join("");
 
     const procRows = proc.map(({ o, fl }) => {
@@ -9615,12 +9636,12 @@
         : esc(moFmtClock(fl.nextAt, now));
       return `<tr class="${cls}"><td>${pnHtml(playerDisplayName(o.from))}</td><td>${pnHtml(playerDisplayName(o.to))}</td>`
         + `<td class="fmz-mo-num">${formatNumber(fl.total)}<span class="fmz-mo-sub">sur ${formatNumber(o.amount)}</span></td>`
-        + `<td>dans ${esc(moFmtDur((fl.nextAt - now) / 1000))}<span class="fmz-mo-sub">${sub}</span></td></tr>`;
+        + `<td>dans ${esc(moFmtDur((fl.nextAt - now) / 1000))}<span class="fmz-mo-sub">${sub}</span>${moProxyHtml(o, now, true)}</td></tr>`;
     }).join("");
 
     const doneRows = done.map(({ o, st }) => {
       const cls = isOrderGiver(o, me) ? "fmz-mo-mine" : "";
-      return `<tr class="${cls}">${names(o)}<td>${esc(moFmtClock(st.treatedAt, now))}<span class="fmz-mo-sub">archivé dans ${esc(moFmtDur((st.expiresAt - now) / 1000))}</span></td></tr>`;
+      return `<tr class="${cls}">${names(o)}<td>${esc(moFmtClock(st.treatedAt, now))}<span class="fmz-mo-sub">archivé dans ${esc(moFmtDur((st.expiresAt - now) / 1000))}</span>${moProxyHtml(o, now, false)}</td></tr>`;
     }).join("");
 
     return section("📥 Ordres en attente de traitement", pend.length, "<th>Donneur</th><th>Receveur</th><th>Montant</th><th>État</th>", pendRows, "Aucun ordre en attente.")
