@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.2.9
+// @version      1.2.10
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.2.9";
+    return "1.2.10";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -3666,8 +3666,9 @@
     const edge = "(?:^|[^A-Za-zÀ-ÿ0-9])";
     const end = "(?![A-Za-zÀ-ÿ0-9])";
     if (new RegExp(edge + "C" + end).test(t)) return { type: "C", tag: "C" };
-    const g = t.match(new RegExp(edge + "G(\\d{1,2})" + end));
-    if (g) return { type: "G", tag: "G" + g[1] };
+    // G seul (ou G1, G2…) = grenier
+    const g = t.match(new RegExp(edge + "G(\\d{1,2})?" + end));
+    if (g) return { type: "G", tag: "G" + (g[1] || "") };
     // Passeur : un palier S, XS, M, X, XL ou XXL juste devant (ex. "S Passeur", "M P3") fixe son palier de part, qui prévaut sur le poids de passeur.
     const pLv = () => {
       const m = t.match(new RegExp(edge + "(XXL|XL|XS|S|M|X)[\\s\\-/:]*(?:P\\d{1,2}|passeurs?)" + end, "i"));
