@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.3.2
+// @version      1.4.0
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -201,6 +201,10 @@
   let allianceAttackSort = "time";
   let selectedPlayerKey = "";
   let selectedPlayerTab = "combats";
+  // Page joueur : graphiques + alertes (données calculées par le Worker, mises en cache ici)
+  let insightRange = "d1"; // "d1" = 24 h, "d7" = 7 jours
+  let playerInsightRev = 0;
+  const playerInsightCache = {}; // clé joueur -> { at, loading, data, error }
   let allianceStatsPageOpen = false;
   let allianceStatsTab = "tdc";
   // Période affichée dans les Stats alliance (jours) et cache de l'historique TDC reçu du Worker
@@ -7415,6 +7419,21 @@
       .fmz-gb-presence{flex:none;font-size:11px;font-weight:500;color:#94a3b8;white-space:nowrap}
       .fmz-gb-presence.on{color:#34d399}
       .fmz-gb-presence-x{display:inline-block;margin-left:6px;padding:2px 6px;color:#f87171;font-weight:700;cursor:pointer}
+      .fmz-al{margin:0 0 10px 0;padding:8px 10px;border-radius:12px;border:1px solid rgba(34,197,94,.45);background:rgba(34,197,94,.07)}
+      .fmz-al.bad{border-color:rgba(239,68,68,.7);background:rgba(239,68,68,.11)}
+      .fmz-al-title{display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:700;color:#e2e8f0;margin-bottom:3px}
+      .fmz-al-count{font-size:11px;font-weight:700;color:#86efac}
+      .fmz-al.bad .fmz-al-count{color:#fca5a5}
+      .fmz-al-row{display:flex;gap:6px;font-size:11.5px;line-height:1.4;padding:2px 0;color:#cbd5e1}
+      .fmz-al-row.bad{color:#fecaca}
+      .fmz-al-row.ok{color:#a7f3d0}
+      .fmz-al-row.na{color:#94a3b8}
+      .fmz-ch{margin:0 0 8px 0;padding:8px 10px;border-radius:12px;border:1px solid rgba(148,163,184,.25);background:rgba(9,15,28,.55)}
+      .fmz-ch-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:12px;font-weight:700;color:#e2e8f0}
+      .fmz-ch-sum{font-size:11px;font-weight:500;color:#94a3b8;text-align:right}
+      .fmz-ch svg{display:block;width:100%;height:auto;margin-top:4px}
+      .fmz-ch-range{margin-bottom:8px !important}
+      .fmz-ch-note{font-size:10.5px;color:#94a3b8;margin:4px 0 2px}
       .fmz-rk{font-weight:400}
       .fmz-rk-G{color:#1de98b}
       .fmz-rk-P{color:#ffa726}
@@ -8317,8 +8336,11 @@
       ${prof.updatedAt ? `<div class="fmz-gb-sub">Dernière mise à jour : ${esc(new Date(prof.updatedAt).toLocaleString("fr-FR"))}</div>` : ""}
     `;
 
-    const activeTab = selectedPlayerTab === "deliveries" ? "deliveries" : selectedPlayerTab === "infra" ? "infra" : "combats";
-    const tabBodyHtml = activeTab === "deliveries" ? livraisonsTabHtml : activeTab === "infra" ? infraTabHtml : combatsTabHtml;
+    requestPlayerInsight(displayName, key);
+    const alertsHtml = renderPlayerAlertsHtml(key, resView, prof, now);
+
+    const activeTab = selectedPlayerTab === "deliveries" ? "deliveries" : selectedPlayerTab === "infra" ? "infra" : selectedPlayerTab === "charts" ? "charts" : "combats";
+    const tabBodyHtml = activeTab === "deliveries" ? livraisonsTabHtml : activeTab === "infra" ? infraTabHtml : activeTab === "charts" ? renderPlayerChartsHtml(key) : combatsTabHtml;
 
     return `
       <div class="fmz-gb-head">
@@ -8341,13 +8363,249 @@
         </select>
       </div>
 
+      ${alertsHtml}
+
       <div class="fmz-gb-tabs">
         <button class="fmz-gb-tab ${activeTab === "combats" ? "active" : ""}" data-player-tab="combats" type="button">Combats</button>
         <button class="fmz-gb-tab ${activeTab === "deliveries" ? "active" : ""}" data-player-tab="deliveries" type="button">Livraisons</button>
         <button class="fmz-gb-tab ${activeTab === "infra" ? "active" : ""}" data-player-tab="infra" type="button">Bâtiments</button>
+        <button class="fmz-gb-tab ${activeTab === "charts" ? "active" : ""}" data-player-tab="charts" type="button">📈 Graph.</button>
       </div>
 
       ${tabBodyHtml}
+    `;
+  }
+
+  // ---- Page joueur : alertes + graphiques ---------------------------------------------------
+  const INSIGHT_STALE_MS = 2 * 60 * 1000;
+  const WAREHOUSE_FULL_RATIO = 0.99;
+
+  function requestPlayerInsight(displayName, key, force = false) {
+    try {
+      if (!WORKER_CONFIG.enabled) return;
+      const baseUrl = String(WORKER_CONFIG.endpoint || "").replace(/\/+$/, "");
+      const token = baseUrl ? getStoredToken() : "";
+      if (!token) return;
+      const c = playerInsightCache[key] || (playerInsightCache[key] = { at: 0, loading: false, data: null, error: "" });
+      if (c.loading) return;
+      if (!force && c.at && Date.now() - c.at < INSIGHT_STALE_MS) return;
+      c.loading = true;
+      c.at = Date.now(); // même en cas d'erreur : pas de boucle de requêtes
+      httpJsonRequest("GET", `${baseUrl}/api/player-insight?pseudo=${encodeURIComponent(displayName)}`, undefined, token)
+        .then((res) => {
+          if (res && res.ok && res.data && res.data.ok === true) {
+            c.data = res.data;
+            c.error = "";
+          } else {
+            c.error = (res && res.data && res.data.error) || "indisponible (mettre le Worker à jour ?)";
+          }
+        })
+        .catch(() => {
+          c.error = "indisponible";
+        })
+        .finally(() => {
+          c.loading = false;
+          c.at = Date.now();
+          playerInsightRev++;
+          try {
+            renderGlobalBubble(false);
+          } catch (e) {}
+        });
+    } catch (e) {}
+  }
+
+  const insightHourFmt = new Intl.DateTimeFormat("fr-FR", { timeZone: "Europe/Paris", hour: "2-digit", hour12: false });
+  const insightDayFmt = new Intl.DateTimeFormat("fr-FR", { timeZone: "Europe/Paris", day: "2-digit", month: "2-digit" });
+  function insightDateTime(ts) {
+    return new Date(ts).toLocaleString("fr-FR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", timeZone: "Europe/Paris" });
+  }
+  function insightMinutesText(m) {
+    m = Math.round(Number(m) || 0);
+    if (m < 60) return `${m} min`;
+    const h = Math.floor(m / 60);
+    const r = m % 60;
+    return r ? `${h} h ${String(r).padStart(2, "0")}` : `${h} h`;
+  }
+
+  function renderPlayerAlertsHtml(key, resView, prof, now) {
+    const rows = [];
+    const c = playerInsightCache[key];
+    const d = c && c.data;
+    const add = (lvl, icon, text) => rows.push({ lvl, html: `<span>${icon}</span><span>${text}</span>` });
+
+    // 1) Perte de TDC inexpliquée (non récupérée chez un autre membre de l'alliance)
+    if (d) {
+      const losses = (d.alerts && d.alerts.tdcLoss) || [];
+      if (losses.length) {
+        losses.slice(0, 4).forEach((l) =>
+          add("bad", "📉", `Perte de TDC inexpliquée : <b>−${formatNumber(l.loss)} cm²</b> (−${esc(String(l.pct).replace(".", ","))} %) vers ${esc(insightDateTime(l.at))}, de ${formatNumber(l.from)} à ${formatNumber(l.to)} cm², non récupérée par un membre de l'alliance.`)
+        );
+        if (losses.length > 4) add("bad", "📉", `… et ${losses.length - 4} autre(s) perte(s) inexpliquée(s).`);
+      } else {
+        add("ok", "📉", "Aucune perte de TDC inexpliquée (24 h).");
+      }
+    } else {
+      add("na", "📉", c && c.error ? `Perte de TDC : ${esc(c.error)}` : "Perte de TDC : chargement…");
+    }
+
+    // 2) 0 connexion depuis 24 h : statut « en ligne » (script) ou, sans le script, aucun gain de TDC
+    if (d) {
+      const inact = d.alerts && d.alerts.inactive;
+      if (inact && inact.mode === "script") {
+        add("bad", "💤", `<b>0 connexion depuis 24 h</b> (dernière vue : ${esc(insightDateTime(inact.lastSeenAt))} · ${esc(stockAgoLabel(inact.lastSeenAt, now))}).`);
+      } else if (inact && inact.mode === "tdc") {
+        add(
+          "bad",
+          "💤",
+          `<b>0 connexion depuis 24 h</b> (joueur sans le script) : aucun gain de TDC ni mouvement lancé${inact.lastGainAt ? ` · dernier gain ${esc(insightDateTime(inact.lastGainAt))}` : ""}.`
+        );
+      } else if (d.check === "script") {
+        const recent = d.lastSeenAt && now - Number(d.lastSeenAt) < PRESENCE_ONLINE_MS;
+        add("ok", "🟢", recent ? "En ligne maintenant (script)." : `Connecté dans les 24 h (vu ${esc(stockAgoLabel(d.lastSeenAt, now))}).`);
+      } else if (d.check === "tdc") {
+        add("ok", "🟢", "Actif dans les 24 h (gain de TDC ou mouvement lancé).");
+      } else {
+        add("na", "💤", "Connexion : pas assez de recul pour conclure (joueur sans le script, TDC suivi depuis moins de 24 h).");
+      }
+    } else {
+      add("na", "💤", c && c.error ? `Connexion : ${esc(c.error)}` : "Connexion : chargement…");
+    }
+
+    // 3) Entrepôts pleins (calculé ici : stocks relevés ou estimés + capacité)
+    if (!resView) {
+      add("na", "📦", "Entrepôts : stocks non relevés pour ce joueur.");
+    } else {
+      let full = 0;
+      let known = 0;
+      [
+        ["food", "🍎", "Nourriture", "Entrepôt de Nourriture"],
+        ["wood", "🪵", "Matériaux", "Entrepôt de Matériaux"]
+      ].forEach(([k, icon, label, bName]) => {
+        const b = ((prof && prof.buildings) || {})[bName];
+        const cap = b ? warehouseCapacity(Number(b.level)) : null;
+        if (!cap) return;
+        known++;
+        const amount = Number(resView[k]);
+        if (Number.isFinite(amount) && amount >= cap * WAREHOUSE_FULL_RATIO) {
+          full++;
+          add("bad", icon, `<b>Entrepôt de ${label} plein</b> : ${resView.estimated ? "≈ " : ""}${formatNumber(amount)} / ${formatNumber(cap)}${resView.estimated ? " (estimé)" : ""}.`);
+        }
+      });
+      if (!full) add(known ? "ok" : "na", "📦", known ? "Entrepôts non pleins." : "Entrepôts : capacité inconnue (bâtiments non lus).");
+    }
+
+    const bad = rows.filter((r) => r.lvl === "bad").length;
+    return `
+      <div class="fmz-al ${bad ? "bad" : ""}">
+        <div class="fmz-al-title"><span>🚨 Alertes</span><span class="fmz-al-count">${bad ? `${bad} alerte${bad > 1 ? "s" : ""}` : "RAS"}</span></div>
+        ${rows.map((r) => `<div class="fmz-al-row ${r.lvl}">${r.html}</div>`).join("")}
+      </div>`;
+  }
+
+  function insightBarSvg(values, labels, color, fmt) {
+    const W = 300, H = 84, padT = 6, padB = 14, padX = 4;
+    const n = values.length;
+    const max = Math.max(1, ...values);
+    const bw = (W - padX * 2) / n;
+    const innerH = H - padT - padB;
+    let g = "";
+    values.forEach((v, i) => {
+      const h = v > 0 ? Math.max(2, (v / max) * innerH) : 0;
+      const x = padX + i * bw;
+      if (h > 0) g += `<rect x="${(x + 1).toFixed(1)}" y="${(H - padB - h).toFixed(1)}" width="${Math.max(1, bw - 2).toFixed(1)}" height="${h.toFixed(1)}" rx="1.5" fill="${color}"></rect>`;
+      g += `<rect x="${x.toFixed(1)}" y="${padT}" width="${bw.toFixed(1)}" height="${innerH}" fill="transparent"><title>${esc(labels[i])} : ${esc(fmt(v))}</title></rect>`;
+      const showTick = n <= 8 || i % 6 === 0 || i === n - 1;
+      if (showTick) g += `<text x="${(x + bw / 2).toFixed(1)}" y="${H - 3}" text-anchor="middle" font-size="8" fill="#94a3b8">${esc(labels[i])}</text>`;
+    });
+    return `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg"><line x1="${padX}" x2="${W - padX}" y1="${H - padB}" y2="${H - padB}" stroke="rgba(148,163,184,.35)" stroke-width="1"></line>${g}</svg>`;
+  }
+
+  function insightLineSvg(values, labels, color) {
+    const W = 300, H = 84, padT = 8, padB = 14, padX = 6;
+    const n = values.length;
+    const known = values.filter((v) => v != null);
+    if (!known.length) return "";
+    const lo = Math.min(...known);
+    const hi = Math.max(...known);
+    const span = hi - lo || 1;
+    const innerH = H - padT - padB;
+    const stepX = n > 1 ? (W - padX * 2) / (n - 1) : 0;
+    const px = (i) => padX + i * stepX;
+    const py = (v) => (hi === lo ? padT + innerH / 2 : padT + innerH - ((v - lo) / span) * innerH);
+    let path = "";
+    let pen = false;
+    values.forEach((v, i) => {
+      if (v == null) { pen = false; return; }
+      path += `${pen ? "L" : "M"}${px(i).toFixed(1)} ${py(v).toFixed(1)} `;
+      pen = true;
+    });
+    let dots = "";
+    values.forEach((v, i) => {
+      if (v == null) return;
+      dots += `<circle cx="${px(i).toFixed(1)}" cy="${py(v).toFixed(1)}" r="${n <= 8 ? 2.6 : 1.8}" fill="${color}"><title>${esc(labels[i])} : ${esc(formatNumber(v))}</title></circle>`;
+    });
+    let ticks = "";
+    values.forEach((v, i) => {
+      if (n <= 8 || i % 6 === 0 || i === n - 1) ticks += `<text x="${px(i).toFixed(1)}" y="${H - 3}" text-anchor="middle" font-size="8" fill="#94a3b8">${esc(labels[i])}</text>`;
+    });
+    return `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg"><line x1="${padX}" x2="${W - padX}" y1="${H - padB}" y2="${H - padB}" stroke="rgba(148,163,184,.35)" stroke-width="1"></line><path d="${path}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linejoin="round"></path>${dots}${ticks}</svg>`;
+  }
+
+  function renderPlayerChartsHtml(key) {
+    const c = playerInsightCache[key];
+    const d = c && c.data;
+    const rangeBtns = `
+      <div class="fmz-gb-tabs fmz-ch-range">
+        <button class="fmz-gb-tab ${insightRange === "d1" ? "active" : ""}" data-insight-range="d1" type="button">1 j</button>
+        <button class="fmz-gb-tab ${insightRange === "d7" ? "active" : ""}" data-insight-range="d7" type="button">7 j</button>
+      </div>`;
+    if (!d) {
+      return `${rangeBtns}<div class="fmz-gb-empty">${c && c.error ? `Graphiques indisponibles : ${esc(c.error)}` : "Chargement des graphiques…"}</div>`;
+    }
+    const range = insightRange === "d7" ? "d7" : "d1";
+    const bs = (d.buckets && d.buckets[range]) || [];
+    const ser = (d.series && d.series[range]) || {};
+    const labels = bs.map((b) => (range === "d1" ? `${insightHourFmt.format(new Date(b[0]))} h` : insightDayFmt.format(new Date(b[0]))));
+    const sum = (arr) => (arr || []).reduce((n, v) => n + (Number(v) || 0), 0);
+    const per = range === "d1" ? "24 h" : "7 j";
+
+    const countChart = (k, icon, title, color) => {
+      const vals = ser[k] || [];
+      const total = sum(vals);
+      return `
+        <div class="fmz-ch">
+          <div class="fmz-ch-head"><span>${icon} ${title}</span><span class="fmz-ch-sum">${total} sur ${per}</span></div>
+          ${insightBarSvg(vals, labels, color, (v) => String(v))}
+        </div>`;
+    };
+
+    const connVals = ser.conn || [];
+    const connHtml = !d.hasScript
+      ? `<div class="fmz-ch"><div class="fmz-ch-head"><span>🟢 Connexions</span></div><div class="fmz-gb-empty">Aucune connexion enregistrée : ce joueur n'a pas encore été vu avec le script.</div></div>`
+      : `<div class="fmz-ch">
+          <div class="fmz-ch-head"><span>🟢 Connexions</span><span class="fmz-ch-sum">${esc(insightMinutesText(sum(connVals)))} actif sur ${per}</span></div>
+          ${insightBarSvg(connVals, labels, "#34d399", insightMinutesText)}
+        </div>`;
+
+    const wVals = (ser.workers || []).map((v) => (v == null ? null : Number(v)));
+    const wKnown = wVals.filter((v) => v != null);
+    const wDelta = wKnown.length > 1 ? wKnown[wKnown.length - 1] - wKnown[0] : 0;
+    const wHtml = `
+      <div class="fmz-ch">
+        <div class="fmz-ch-head"><span>👷 Ouvrières</span><span class="fmz-ch-sum">${wKnown.length ? `${formatNumber(wKnown[wKnown.length - 1])}${wDelta ? ` (${wDelta > 0 ? "+" : "−"}${formatNumber(Math.abs(wDelta))} sur ${per})` : ""}` : "—"}</span></div>
+        ${wKnown.length ? insightLineSvg(wVals, labels, "#2dd4bf") : `<div class="fmz-gb-empty">Pas encore d'historique d'ouvrières (se remplit au fil des relevés).</div>`}
+      </div>`;
+
+    return `
+      ${rangeBtns}
+      ${connHtml}
+      ${countChart("atkOut", "🗡️", "Attaques envoyées", "#f87171")}
+      ${countChart("atkIn", "⚔️", "Attaques reçues", "#fb923c")}
+      ${countChart("convOut", "📤", "Convois envoyés", "#60a5fa")}
+      ${countChart("convIn", "📥", "Convois reçus", "#a78bfa")}
+      ${countChart("huntOut", "🏹", "Chasses envoyées", "#fbbf24")}
+      ${wHtml}
+      <div class="fmz-ch-note">Historique conservé 7 jours, rempli à partir de la mise à jour du Worker. Attaques et convois : ceux vus par les membres équipés du script ou lus sur le forum.</div>
     `;
   }
 
@@ -8384,6 +8642,8 @@
       playersOpen ? "1" : "0",
       selectedPlayerKey,
       selectedPlayerTab,
+      playerInsightRev,
+      insightRange,
       allianceStatsPageOpen ? "1" : "0",
       allianceStatsTab,
       allianceStatsPeriod,
@@ -8646,6 +8906,13 @@
       return;
     }
 
+    const insightRangeBtn = target.closest("[data-insight-range]");
+    if (insightRangeBtn && insightRangeBtn.closest("#fmz-gb-card")) {
+      insightRange = insightRangeBtn.getAttribute("data-insight-range") === "d7" ? "d7" : "d1";
+      renderGlobalBubble(true);
+      return;
+    }
+
     const playerTabBtn = target.closest("[data-player-tab]");
     if (playerTabBtn && playerTabBtn.closest("#fmz-gb-card")) {
       selectedPlayerTab = playerTabBtn.getAttribute("data-player-tab") || "combats";
@@ -8812,6 +9079,7 @@
       refreshMembersInBackground(true);
       refreshOwnProfilePagesInBackground(true);
       checkScriptUpdate(true);
+      Object.keys(playerInsightCache).forEach((k) => { playerInsightCache[k].at = 0; }); // graphiques + alertes rechargés
       pullFromWorker(true).finally(() => renderGlobalBubble(true));
       return;
     }
