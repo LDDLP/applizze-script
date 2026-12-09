@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.3.1
+// @version      1.3.2
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.3.1";
+    return "1.3.2";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -5919,12 +5919,25 @@
       return String(el.value) === strVal;
     };
 
+    // Vraie saisie du navigateur : les évènements générés sont « de confiance », donc acceptés par les
+    // autocomplétions qui ignorent ou effacent les évènements simulés
+    const execInsertText = (el, strVal) => {
+      if (typeof document.execCommand !== "function") return false;
+      try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) {} }
+      try { el.select(); } catch (e) {}
+      let ok = false;
+      try { ok = document.execCommand("insertText", false, strVal); } catch (e) {}
+      return !!ok && String(el.value) === strVal;
+    };
+
     const writeField = (el, val, typed = false) => {
       if (!el || val === undefined || val === null || val === "") return false;
       const strVal = String(val);
       if (typed && el.tagName !== "SELECT" && el.tagName !== "TEXTAREA") {
         if (String(el.value) === strVal) return true;
-        try { return typeInto(el, strVal); } catch (e) {}
+        try { if (execInsertText(el, strVal)) return true; } catch (e) {}
+        try { if (typeInto(el, strVal)) return true; } catch (e) {}
+        // sinon : valeur posée d'un coup (suite de la fonction)
       }
       if (el.tagName === "SELECT") {
         const target = strVal.trim().toLowerCase();
@@ -5981,7 +5994,18 @@
     };
     let applesEl = findField(RE_APPLES, []);
     let woodEl = findField(RE_WOOD, [applesEl]);
-    let recipientEl = findField(RE_RECIPIENT, [applesEl, woodEl]);
+    // Libellé de la ligne du tableau : plus fiable que les attributs du champ (accepté seulement s'il n'y a qu'un champ concerné)
+    const byRowLabel = (re) => {
+      const m = fields.filter((f) => {
+        const r = f.closest("tr");
+        return r && re.test(foldName(r.textContent));
+      });
+      return m.length === 1 ? m[0] : null;
+    };
+    let recipientEl = byRowLabel(/destinataire/);
+    if (!recipientEl || recipientEl === applesEl || recipientEl === woodEl) {
+      recipientEl = findField(RE_RECIPIENT, [applesEl, woodEl]);
+    }
     if (!recipientEl) {
       recipientEl =
         fields.find((f) => f !== applesEl && f !== woodEl && f.tagName !== "SELECT" && /^(text|search|)$/.test(String(f.type || "").toLowerCase())) ||
@@ -6059,18 +6083,16 @@
     return true;
   }
 
-  // Vérifie quelques instants après la saisie : le site peut avoir vidé le champ
+  // Vérifie quelques instants après la saisie : le site peut avoir vidé le champ ou laissé son menu ouvert
   function ensureCommerceRecipient(el, name) {
     if (!el || !el.isConnected || !name) return;
     const want = foldName(name);
-    if (foldName(el.value) === want) return;
-    if (pickRecipientSuggestion(el, name)) {
-      setTimeout(() => {
-        if (!String(el.value || "").trim()) forceSetCommerceRecipient(el, name);
-      }, 300);
-      return;
-    }
-    if (!String(el.value || "").trim()) forceSetCommerceRecipient(el, name);
+    // Menu ouvert : on valide la suggestion (renseigne aussi d'éventuels champs cachés du site)
+    const picked = pickRecipientSuggestion(el, name);
+    setTimeout(() => {
+      if (!el.isConnected) return;
+      if (foldName(el.value) !== want && !String(el.value || "").trim()) forceSetCommerceRecipient(el, name);
+    }, picked ? 300 : 0);
   }
 
   // Remplit, puis revérifie plusieurs fois (le site peut vider le champ après coup) ; à défaut, indique le pseudo à saisir
@@ -6099,7 +6121,7 @@
       const rel = lastRes && lastRes.recipientEl;
       if (rel && String(rel.value || "").trim()) return;
       const diag = rel
-        ? `champ détecté : name="${rel.name || ""}" id="${rel.id || ""}" type="${rel.type || rel.tagName}"`
+        ? `champ détecté : name="${rel.name || ""}" id="${rel.id || ""}" placeholder="${rel.placeholder || ""}" type="${rel.type || rel.tagName}"`
         : `aucun champ destinataire trouvé (${(lastRes && lastRes.totalVisibleFields) || 0} champs visibles)`;
       lastCommerceMessage = `⚠️ Destinataire non rempli (${diag}). Saisis « ${data.recipient} » (copié dans le presse-papiers).`;
       showImportedToast(`Saisis le destinataire : ${data.recipient}`);
