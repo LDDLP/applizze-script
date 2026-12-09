@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.2.11
+// @version      1.3.0
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -202,7 +202,11 @@
   let selectedPlayerKey = "";
   let selectedPlayerTab = "combats";
   let allianceStatsPageOpen = false;
-  let allianceStatsTab = "hunts";
+  let allianceStatsTab = "tdc";
+  // Période affichée dans les Stats alliance (jours) et cache de l'historique TDC reçu du Worker
+  let allianceStatsPeriod = 7;
+  const tdcHistCache = {};
+  let tdcHistRev = 0;
   let historyRev = 0;
   let buildingHubTab = "buildings";
   let updateAvailableInfo = { available: false, remoteVersion: "" };
@@ -1588,6 +1592,7 @@
   }
 
   const ALLIANCE_STATS_TABS = [
+    { key: "tdc", label: "📊 TDC", title: "TDC total de l'alliance", unit: " cm²", color: "#2dd4bf", chart: true },
     { key: "hunts", label: "🏹 Chassé", title: "Total terrain chassé", unit: " cm²", color: "#34d399" },
     { key: "atk_ok", label: "✅ Réussies", title: "Attaques réussies", unit: "", color: "#38bdf8" },
     { key: "atk_fail", label: "❌ Échouées", title: "Attaques échouées", unit: "", color: "#f87171" },
@@ -1622,10 +1627,10 @@
     return { rows, since: now, wood: 0, apples: 0 };
   }
 
-  function computeAllianceStats(tabKey, now = Date.now()) {
+  function computeAllianceStats(tabKey, now = Date.now(), days = HISTORY_DAYS) {
     if (tabKey === "workers" || tabKey === "va") return computeProfileRanking(tabKey, now);
     const hist = readAllianceHistory();
-    const from = now - HISTORY_DAYS * 86400000;
+    const from = now - days * 86400000;
     const knownKeys = getKnownAllianceKeys();
     const useKnown = knownKeys && knownKeys.size > 0;
     const totals = new Map();
@@ -1669,9 +1674,229 @@
     };
   }
 
+  function allianceStatsHeadHtml(activeKey) {
+    const tabsHtml = ALLIANCE_STATS_TABS.map((t) =>
+      `<button class="fmz-gb-tab ${t.key === activeKey ? "active" : ""}" data-ap-tab="${t.key}" type="button">${t.label}</button>`
+    ).join("");
+    return `
+      <div class="fmz-gb-head">
+        <b>📈 Stats alliance ${OWN_ALLIANCE_TAG}</b>
+        <div class="fmz-gb-head-actions">
+          <button id="fmz-gb-ap-back" class="fmz-gb-btn" type="button" title="Retour au tableau de bord">← Retour</button>
+          <button id="fmz-gb-ap-close" class="fmz-gb-btn" type="button" title="Réduire">Réduire ▾</button>
+        </div>
+      </div>
+      <div class="fmz-gb-tabs fmz-ap-tabs">${tabsHtml}</div>`;
+  }
+
+  function allianceStatsPeriodHtml() {
+    return `<div class="fmz-ap-period">${[[1, "1 j"], [7, "7 j"], [30, "30 j"]].map(([d, l]) =>
+      `<button class="fmz-ap-per ${allianceStatsPeriod === d ? "active" : ""}" data-ap-period="${d}" type="button">${l}</button>`
+    ).join("")}</div>`;
+  }
+
+  function allianceStatsPeriodLabel() {
+    return allianceStatsPeriod === 1 ? "dernières 24 h" : `${allianceStatsPeriod} derniers jours`;
+  }
+
+  // ---- Onglet « TDC » : courbe du TDC total + gains par joueur (données de l'historique du Worker) ----
+  function fmtCompactNum(n) {
+    const a = Math.abs(n);
+    const f = (v, u) => (Math.round(v * 100) / 100).toLocaleString("fr-FR") + u;
+    if (a >= 1e12) return f(n / 1e12, " T");
+    if (a >= 1e9) return f(n / 1e9, " G");
+    if (a >= 1e6) return f(n / 1e6, " M");
+    if (a >= 1e3) return f(n / 1e3, " k");
+    return String(Math.round(n));
+  }
+  function fmtSignedNum(n) {
+    const r = Math.round(n);
+    return (r > 0 ? "+" : r < 0 ? "−" : "") + formatNumber(Math.abs(r));
+  }
+  function fmtSignedPct(p) {
+    return (p > 0 ? "+" : p < 0 ? "−" : "") + Math.abs(p).toLocaleString("fr-FR", { maximumFractionDigits: 2 }) + " %";
+  }
+  function fmtStatsDateTime(ts) {
+    return new Date(ts).toLocaleString("fr-FR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+  }
+
+  async function fetchTdcHist(range, force = false) {
+    const c = tdcHistCache[range] || (tdcHistCache[range] = { at: 0, data: null, loading: false, error: "" });
+    if (c.loading) return;
+    if (!force && Date.now() - c.at < (c.data ? 60000 : 15000)) return;
+    if (!WORKER_CONFIG.enabled) { c.error = "Mode local : pas d'historique partagé."; c.at = Date.now(); return; }
+    const baseUrl = String(WORKER_CONFIG.endpoint || "").replace(/\/+$/, "");
+    if (!baseUrl) { c.error = "URL du Worker manquante."; c.at = Date.now(); return; }
+    c.loading = true;
+    try {
+      let token = await ensureWorkerToken(baseUrl, false);
+      if (!token) {
+        c.error = "Connexion requise.";
+      } else {
+        const url = `${baseUrl}/api/tdchist?range=${range}`;
+        let res = await httpJsonRequest("GET", url, undefined, token);
+        if (!res.ok && res.status === 401) {
+          setStoredToken("");
+          token = await ensureWorkerToken(baseUrl, true);
+          if (token) res = await httpJsonRequest("GET", url, undefined, token);
+        }
+        if (res.ok && res.data && Array.isArray(res.data.series) && res.data.series.length) {
+          c.data = res.data;
+          c.error = "";
+        } else {
+          c.error = (res && res.error) || "Historique indisponible.";
+        }
+      }
+    } catch (e) {
+      c.error = "Erreur réseau.";
+    } finally {
+      c.at = Date.now();
+      c.loading = false;
+      tdcHistRev++;
+      renderGlobalBubble(true);
+    }
+  }
+
+  const TDC_CHART = { W: 320, H: 170, L: 8, R: 8, T: 16, B: 22 };
+
+  function buildTdcChartSvg(d, color) {
+    const { W, H, L, R, T, B } = TDC_CHART;
+    const pts = d.series;
+    const t0 = d.from;
+    const t1 = d.now;
+    const vals = pts.map((p) => p[1]);
+    const dataLo = Math.min(...vals);
+    const dataHi = Math.max(...vals);
+    let lo = dataLo;
+    let hi = dataHi;
+    if (hi === lo) {
+      const pad = Math.max(1, hi * 0.01);
+      lo -= pad; hi += pad;
+    } else {
+      const pad = (hi - lo) * 0.12;
+      lo -= pad; hi += pad;
+    }
+    const x = (t) => L + ((Math.min(Math.max(t, t0), t1) - t0) / Math.max(1, t1 - t0)) * (W - L - R);
+    const y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
+    let line = `M${x(pts[0][0]).toFixed(1)} ${y(pts[0][1]).toFixed(1)}`;
+    for (let i = 1; i < pts.length; i++) {
+      line += ` H${x(pts[i][0]).toFixed(1)} V${y(pts[i][1]).toFixed(1)}`;
+    }
+    if (pts.length === 1) line += ` H${(W - R).toFixed(1)}`;
+    const lastX = pts.length === 1 ? W - R : x(pts[pts.length - 1][0]);
+    const area = `${line} V${H - B} H${x(pts[0][0]).toFixed(1)} Z`;
+    const fmtT = (t) => d.range === 1
+      ? new Date(t).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })
+      : new Date(t).toLocaleDateString("fr-FR", { day: "2-digit", month: "2-digit" });
+    const grid = [0.25, 0.5, 0.75].map((f) => {
+      const gy = (T + f * (H - T - B)).toFixed(1);
+      return `<line x1="${L}" x2="${W - R}" y1="${gy}" y2="${gy}" stroke="rgba(148,163,184,.14)" stroke-width="1"/>`;
+    }).join("");
+    return `
+      <svg viewBox="0 0 ${W} ${H}" width="100%" data-tdc-chart="1" data-lo="${lo}" data-hi="${hi}" style="display:block;cursor:pointer" role="img" aria-label="Courbe du TDC total">
+        ${grid}
+        <path d="${area}" fill="${color}" fill-opacity="0.16" stroke="none"/>
+        <path d="${line}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+        <circle cx="${lastX.toFixed(1)}" cy="${y(pts[pts.length - 1][1]).toFixed(1)}" r="3" fill="${color}"/>
+        <text x="${L}" y="11" fill="#94a3b8" font-size="9">${esc(fmtCompactNum(dataHi))}</text>
+        <text x="${L}" y="${H - B - 4}" fill="#94a3b8" font-size="9">${esc(fmtCompactNum(dataLo))}</text>
+        <text x="${L}" y="${H - 6}" fill="#94a3b8" font-size="9">${esc(fmtT(pts[0][0]))}</text>
+        <text x="${W - R}" y="${H - 6}" fill="#94a3b8" font-size="9" text-anchor="end">${d.range === 1 ? "maintenant" : esc(fmtT(t1))}</text>
+        <line class="fmz-tdc-cur" x1="0" x2="0" y1="${T}" y2="${H - B}" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3 3" visibility="hidden"/>
+        <circle class="fmz-tdc-dot" cx="0" cy="0" r="4" fill="#fff" stroke="${color}" stroke-width="2" visibility="hidden"/>
+      </svg>`;
+  }
+
+  // Tap sur la courbe : valeur du TDC total à cet instant (sans redessiner la carte)
+  function handleTdcChartTap(ev, svg) {
+    const c = tdcHistCache[allianceStatsPeriod];
+    const d = c && c.data;
+    if (!d || !d.series || !d.series.length) return;
+    const { W, L, R, T, H, B } = TDC_CHART;
+    const rect = svg.getBoundingClientRect();
+    const vx = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * W;
+    const frac = Math.min(1, Math.max(0, (vx - L) / (W - L - R)));
+    const t = d.from + frac * (d.now - d.from);
+    let v = d.series[0][1];
+    for (const p of d.series) {
+      if (p[0] <= t) v = p[1];
+      else break;
+    }
+    const lo = Number(svg.getAttribute("data-lo"));
+    const hi = Number(svg.getAttribute("data-hi"));
+    const cx = L + frac * (W - L - R);
+    const cy = T + (1 - (v - lo) / Math.max(1e-9, hi - lo)) * (H - T - B);
+    const line = svg.querySelector(".fmz-tdc-cur");
+    const dot = svg.querySelector(".fmz-tdc-dot");
+    if (line) { line.setAttribute("x1", cx.toFixed(1)); line.setAttribute("x2", cx.toFixed(1)); line.setAttribute("visibility", "visible"); }
+    if (dot) { dot.setAttribute("cx", cx.toFixed(1)); dot.setAttribute("cy", cy.toFixed(1)); dot.setAttribute("visibility", "visible"); }
+    const tip = document.getElementById("fmz-tdc-tip");
+    if (tip) tip.textContent = `${fmtStatsDateTime(t)} · ${formatNumber(v)} cm²`;
+  }
+
+  function buildTdcStatsPageHtml(tab, now) {
+    const range = allianceStatsPeriod;
+    fetchTdcHist(range);
+    const c = tdcHistCache[range];
+    const d = c && c.data;
+    const head = allianceStatsHeadHtml(tab.key) + allianceStatsPeriodHtml();
+    if (!d) {
+      const msg = c && c.error && !c.loading
+        ? `⚠️ ${esc(c.error)} Réessaie dans un instant.`
+        : "Chargement de l'historique…";
+      return `${head}<div class="fmz-gb-empty">${msg}</div>`;
+    }
+
+    const delta = d.total - d.baseTotal;
+    const pct = d.baseTotal > 0 ? (delta / d.baseTotal) * 100 : 0;
+    const colorOf = (n) => (n > 0 ? "#34d399" : n < 0 ? "#f87171" : "#94a3b8");
+    const rows = Array.isArray(d.gains) ? d.gains : [];
+    const effChanged = d.joined > 0 || d.left > 0 || d.baseCount !== d.count;
+    const avg = d.count ? Math.round(d.total / d.count) : 0;
+
+    const summary = `
+      <div class="fmz-gb-summary">
+        <b>${tab.title}</b> · ${allianceStatsPeriodLabel()}<br>
+        Total : <b>${formatNumber(d.total)} cm²</b> · ${d.count} membre(s) · moy. ${formatNumber(avg)}<br>
+        Variation : <b style="color:${colorOf(delta)}">${fmtSignedNum(delta)} cm² (${fmtSignedPct(pct)})</b><br>
+        ${effChanged && rows.length
+          ? `À effectif constant : <b style="color:${colorOf(d.constGain)}">${fmtSignedNum(d.constGain)} cm² (${fmtSignedPct(d.constPct)})</b> · effectif ${d.baseCount} → ${d.count}<br>`
+          : ""}
+        <span style="color:#94a3b8">${d.partial
+          ? `Historique disponible depuis le ${fmtStatsDateTime(d.baseAt)} (collecte en cours)`
+          : `Depuis le ${fmtStatsDateTime(d.baseAt)}`}</span>
+      </div>`;
+
+    const chart = `
+      <div class="fmz-tdc-chart">${buildTdcChartSvg(d, tab.color)}</div>
+      <div id="fmz-tdc-tip" class="fmz-tdc-tip">Touche la courbe pour lire une valeur</div>`;
+
+    const maxAbs = rows.reduce((m, r) => Math.max(m, Math.abs(r.gain)), 0) || 1;
+    const gainsFrom = new Date(d.gainsFrom).toLocaleDateString("fr-FR", { day: "2-digit", month: "2-digit" });
+    const rowsHtml = rows.length
+      ? rows.map((r, idx) => {
+          const w = Math.max(3, Math.round((Math.abs(r.gain) / maxAbs) * 100));
+          const col = r.gain >= 0 ? "#34d399" : "#f87171";
+          return `
+            <div class="fmz-ap-row">
+              <div class="fmz-ap-label"><span>${idx + 1}. ${pnHtml(r.name)}</span><b style="color:${col}">${fmtSignedNum(r.gain)} cm² <span style="color:#94a3b8;font-weight:400">(${fmtSignedPct(r.pct)})</span></b></div>
+              <div class="fmz-ap-track"><div class="fmz-ap-bar" style="width:${w}%;background:${col}"></div></div>
+            </div>`;
+        }).join("")
+      : `<div class="fmz-gb-empty">Pas encore de point de départ par joueur : ils apparaissent dès la première journée d'historique complète.</div>`;
+
+    return `
+      ${head}
+      ${summary}
+      ${chart}
+      <div class="fmz-gb-summary"><b>Gains par joueur</b> · depuis le ${gainsFrom}${d.joined ? ` · ${d.joined} sans point de départ` : ""}</div>
+      ${rowsHtml}`;
+  }
+
   function buildAllianceStatsPageHtml(devUser, now) {
     const tab = ALLIANCE_STATS_TABS.find((t) => t.key === allianceStatsTab) || ALLIANCE_STATS_TABS[0];
-    const data = computeAllianceStats(tab.key, now);
+    if (tab.chart) return buildTdcStatsPageHtml(tab, now);
+    const data = computeAllianceStats(tab.key, now, allianceStatsPeriod);
     const max = data.rows.reduce((m, r) => Math.max(m, r.value), 0) || 1;
     const total = data.rows.reduce((sum, r) => sum + r.value, 0);
     const sinceTxt = new Date(data.since).toLocaleDateString("fr-FR", { day: "2-digit", month: "2-digit" });
@@ -1692,10 +1917,6 @@
       }
     }
 
-    const tabsHtml = ALLIANCE_STATS_TABS.map((t) =>
-      `<button class="fmz-gb-tab ${t.key === tab.key ? "active" : ""}" data-ap-tab="${t.key}" type="button">${t.label}</button>`
-    ).join("");
-
     const chartHtml = !data.rows.length
       ? `<div class="fmz-gb-empty">${esc(emptyMsg)}</div>`
       : data.rows.map((r, idx) => {
@@ -1708,16 +1929,10 @@
         }).join("");
 
     return `
-      <div class="fmz-gb-head">
-        <b>📈 Stats alliance ${OWN_ALLIANCE_TAG}</b>
-        <div class="fmz-gb-head-actions">
-          <button id="fmz-gb-ap-back" class="fmz-gb-btn" type="button" title="Retour au tableau de bord">← Retour</button>
-          <button id="fmz-gb-ap-close" class="fmz-gb-btn" type="button" title="Réduire">Réduire ▾</button>
-        </div>
-      </div>
-      <div class="fmz-gb-tabs fmz-ap-tabs">${tabsHtml}</div>
+      ${allianceStatsHeadHtml(tab.key)}
+      ${tab.profile ? "" : allianceStatsPeriodHtml()}
       <div class="fmz-gb-summary">
-        <b>${tab.title}</b>${tab.profile ? "" : ` · ${HISTORY_DAYS} derniers jours`}<br>
+        <b>${tab.title}</b>${tab.profile ? "" : ` · ${allianceStatsPeriodLabel()}`}<br>
         ${tab.profile ? profileTotalHtml : `Total : <b>${formatNumber(total)}${tab.unit}</b>`}${
           tab.key === "cv_sent" || tab.key === "cv_recv"
             ? ` <span style="color:#cbd5e1">(🪵 ${formatNumber(data.wood || 0)} · 🍎 ${formatNumber(data.apples || 0)})</span>`
@@ -7113,6 +7328,15 @@
       .fmz-ap-label{display:flex;justify-content:space-between;gap:8px;font-size:12px;color:#e2e8f0;margin-bottom:3px}
       .fmz-ap-track{height:10px;border-radius:5px;background:rgba(148,163,184,.18);overflow:hidden}
       .fmz-ap-bar{height:100%;border-radius:5px}
+      .fmz-ap-period{display:flex;gap:6px;margin:0 0 8px}
+      .fmz-ap-per{
+        flex:1;background:rgba(9,15,28,.9) !important;color:#94a3b8 !important;
+        border:1px solid rgba(56,189,248,.2);border-radius:8px;padding:6px 8px;
+        cursor:pointer;font-size:11px;font-weight:700;text-align:center;
+      }
+      .fmz-ap-per.active{background:rgba(8,145,178,.32) !important;color:#ecfeff !important;border-color:#22d3ee}
+      .fmz-tdc-chart{margin:6px 0 2px;border:1px solid rgba(56,189,248,.24);border-radius:10px;background:rgba(9,15,28,.9);padding:4px 2px 0}
+      .fmz-tdc-tip{font-size:11px;color:#cbd5e1;text-align:center;min-height:16px;margin:3px 0 8px}
       .fmz-ap-open{display:block;width:100%;margin:8px 0;padding:8px 10px;border:1px solid rgba(56,189,248,.45);border-radius:10px;background:rgba(14,116,144,.35);color:#e0f2fe;font-size:13px;font-weight:700;cursor:pointer}
       .fmz-gb-summary{
         background:rgba(9,15,28,.9);border:1px solid rgba(56,189,248,.24);border-radius:10px;
@@ -8065,6 +8289,8 @@
       selectedPlayerTab,
       allianceStatsPageOpen ? "1" : "0",
       allianceStatsTab,
+      allianceStatsPeriod,
+      tdcHistRev,
       historyRev,
       allAllianceAttacks.length,
       getAllActiveHunts(now).length,
@@ -8341,6 +8567,21 @@
       allianceStatsPageOpen = true;
       recordAllianceHistory(true);
       renderGlobalBubble(true);
+      return;
+    }
+
+    const apPeriodBtn = target.closest("[data-ap-period]");
+    if (apPeriodBtn && apPeriodBtn.closest("#fmz-gb-card")) {
+      allianceStatsPeriod = [1, 7, 30].includes(Number(apPeriodBtn.getAttribute("data-ap-period")))
+        ? Number(apPeriodBtn.getAttribute("data-ap-period"))
+        : 7;
+      renderGlobalBubble(true);
+      return;
+    }
+
+    const tdcChartEl = target.closest("[data-tdc-chart]");
+    if (tdcChartEl && tdcChartEl.closest("#fmz-gb-card")) {
+      handleTdcChartTap(e, tdcChartEl);
       return;
     }
 
