@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.4.1
+// @version      1.5.0
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.4.1";
+    return "1.3.2";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -254,17 +254,29 @@
   const COORD_TRY_KEY = "fmz_coord_try_v1";
   const COORD_TRY_EVERY_MS = 6 * 60 * 60 * 1000;
   let allianceCfg = { colonies: null, coords: {}, shares: null };
-  // Pourcentages de partage modifiables par DEADKAT : S, XS, M, X, XL, XXL, R (recrue sans lettre), P, C, G (vide = automatique)
-  const PROD_SHARE_KEYS = ["S", "XS", "M", "X", "XL", "XXL", "R", "P", "C", "G"];
+  // Pourcentages de partage modifiables par DEADKAT :
+  //   R = part d'une recrue (% de la moyenne),
+  //   players = part fixée joueur par joueur { pseudo: fraction } (absent = calcul automatique).
+  // Les anciens paliers S / XS / M / X / XL / XXL et les parts P / C / G par rang ne sont plus utilisés.
   function sanitizeShares(raw) {
     if (!raw || typeof raw !== "object") return null;
     const out = {};
-    PROD_SHARE_KEYS.forEach((k) => {
-      const v = raw[k];
-      if (v === null || v === undefined || v === "") return;
+    const num = (v) => {
+      if (v === null || v === undefined || v === "") return null;
       const n = Number(v);
-      if (Number.isFinite(n) && n >= 0 && n <= 3) out[k] = n;
-    });
+      return Number.isFinite(n) && n >= 0 && n <= 3 ? n : null;
+    };
+    const r = num(raw.R);
+    if (r !== null) out.R = r;
+    if (raw.players && typeof raw.players === "object") {
+      const pl = {};
+      Object.keys(raw.players).slice(0, 200).forEach((k) => {
+        const key = normalizePseudo(k);
+        const v = num(raw.players[k]);
+        if (key && v !== null) pl[key] = v;
+      });
+      if (Object.keys(pl).length) out.players = pl;
+    }
     return Object.keys(out).length ? out : null;
   }
   let coordImportBusy = false;
@@ -9364,17 +9376,12 @@
   // Part due : une recrue a droit a 30 % de la moyenne, les autres se partagent le reste a egalite.
   const PROD_MULT_24H = 48;
   const PROD_SHARE_RECRUE = 0.3;
-  // Paliers par défaut (% de la moyenne) : S = 3 %, XS = 10 %, M = 20 %, X = 30 %, XL = 50 %, XXL = 75 %.
-  // DEADKAT peut les modifier (allianceCfg.shares) : voir getProdShares().
-  const PROD_TIER_DEFAULTS = { S: 0.03, XS: 0.1, M: 0.2, X: 0.3, XL: 0.5, XXL: 0.75 };
-  const PROD_TIER_ORDER = ["S", "XS", "M", "X", "XL", "XXL"];
-  // Parts effectives : paliers + recrue sans lettre ; P / C / G = null tant que DEADKAT n'a rien fixé (calcul automatique).
+  // Parts effectives : part d'une recrue + parts fixées joueur par joueur par DEADKAT (allianceCfg.shares).
   function getProdShares() {
     const o = allianceCfg.shares || {};
-    const pick = (k, def) => (o[k] !== undefined && o[k] !== null && Number.isFinite(Number(o[k])) ? Number(o[k]) : def);
-    const out = { R: pick("R", PROD_SHARE_RECRUE), P: pick("P", null), C: pick("C", null), G: pick("G", null) };
-    PROD_TIER_ORDER.forEach((k) => { out[k] = pick(k, PROD_TIER_DEFAULTS[k]); });
-    return out;
+    const R = o.R !== undefined && o.R !== null && Number.isFinite(Number(o.R)) ? Number(o.R) : PROD_SHARE_RECRUE;
+    const players = o.players && typeof o.players === "object" ? o.players : {};
+    return { R, players };
   }
   // Hors recrues : un chasseur a droit a 25 % de plus qu'un passeur (poids 1,25), un grenier a 10 % de plus (poids 1,10).
   // Ce qui reste apres les recrues est reparti au prorata de ces poids, le total de l'alliance reste equilibre.
@@ -9394,9 +9401,7 @@
   const PROD_BOX_ID = "fmz-prod-box";
   let prodLastSig = "";
 
-  function prodRoleLabel(t, lv) {
-    if (t === "R" && lv) return "Recrue " + lv;
-    if (t === "P" && lv) return "Passeur " + lv;
+  function prodRoleLabel(t) {
     return ({ G: "Grenier", C: "Chasseur", P: "Passeur", R: "Recrue" })[t] || "Rôle ?";
   }
 
@@ -9507,7 +9512,7 @@
         const rk = ranks[e.key];
         const workers = knownWorkersOf(e.name);
         const av = prodTdcAverage(entry && entry.hist, tdc, at, now, workers);
-        rows.push({ key: e.key, name: e.name, tdc, workers, capped: workers != null && tdc > workers, at, isLive, role: (rk && rk.t) || "", lv: (rk && (rk.t === "R" || rk.t === "P") && rk.lv) || "", avgTdc: av.avg, coverMs: av.coverMs });
+        rows.push({ key: e.key, name: e.name, tdc, workers, capped: workers != null && tdc > workers, at, isLive, role: (rk && rk.t) || "", avgTdc: av.avg, coverMs: av.coverMs });
       } else {
         unknown.push(e.name);
       }
@@ -9538,25 +9543,21 @@
     const totalAvgTdc = rows.reduce((t, r) => t + r.avgTdc, 0);
     const partialHist = rows.filter((r) => r.coverMs < 23.5 * 3600 * 1000).length;
     const avg24 = N ? total24 / N : 0;
-    // Part d'une recrue = 35 % de la moyenne ; les autres se partagent le reste a egalite
-    // Chaque recrue a sa part (palier S / M / X, sinon part par defaut) ; les autres se partagent le reste.
-    // Un passeur avec une lettre S/M/X devant son grade : la lettre prévaut, il prend la part du palier (comme une recrue).
-    // Un rang est "fixe" (part en % de la moyenne) s'il est recrue, s'il porte un palier S/XS/M/X/XL/XXL,
-    // ou si DEADKAT a fixé un pourcentage pour son rang (P, C, G). Les autres se partagent le reste au prorata de leur poids.
+    // Part due (en fraction de la moyenne) :
+    //  - un joueur dont DEADKAT a fixé le pourcentage garde ce pourcentage ;
+    //  - sinon une recrue a la part recrue (30 % par défaut) ;
+    //  - le reste est réparti automatiquement entre les passeurs / chasseurs / greniers non fixés,
+    //    au prorata de leur poids (passeur 1, chasseur 1,25, grenier 1,10).
+    // Modifier un joueur change donc la part de tous les joueurs en automatique : le total reste à 100 %.
     const SH = getProdShares();
-    const tierOf = (r) => (r.role === "R" || r.role === "P") && SH[r.lv] !== undefined && PROD_TIER_ORDER.includes(r.lv) ? SH[r.lv] : null;
-    const isFixed = (r) => r.role === "R" || tierOf(r) !== null || ((r.role === "P" || r.role === "C" || r.role === "G") && SH[r.role] !== null);
-    const recCoef = (r) => {
-      if (r.role === "R") return O > 0 ? (tierOf(r) !== null ? tierOf(r) : SH.R) : 1;
-      if (tierOf(r) !== null) return tierOf(r);
-      return SH[r.role];
-    };
+    const manualOf = (r) => (SH.players[r.key] !== undefined ? Number(SH.players[r.key]) : null);
+    const isFixed = (r) => manualOf(r) !== null || r.role === "R";
+    const fixedCoef = (r) => (manualOf(r) !== null ? manualOf(r) : (O > 0 ? SH.R : 1));
     const recrueShare = O > 0 ? SH.R : 1;
-    const recSum = rows.filter(isFixed).reduce((t, r) => t + recCoef(r), 0);
-    // Le reste (apres les rangs fixes) est reparti entre les autres au prorata de leur poids de role (passeur 1, chasseur 1,25, grenier 1,10).
+    const fixedSum = rows.filter(isFixed).reduce((t, r) => t + fixedCoef(r), 0);
     const weightSum = rows.filter((r) => !isFixed(r)).reduce((t, r) => t + prodRoleWeight(r.role), 0);
-    const unit = O > 0 && weightSum > 0 ? (N - recSum) / weightSum : 1; // part d'un passeur
-    const roleCoef = { C: SH.C !== null ? SH.C : unit * PROD_ROLE_WEIGHT.C, G: SH.G !== null ? SH.G : unit * PROD_ROLE_WEIGHT.G, P: SH.P !== null ? SH.P : unit };
+    const unit = weightSum > 0 ? Math.max(0, N - fixedSum) / weightSum : 1; // part d'un passeur en automatique
+    const roleCoef = { C: unit * PROD_ROLE_WEIGHT.C, G: unit * PROD_ROLE_WEIGHT.G, P: unit };
     const otherShare = roleCoef.P;
 
     // Ordres en retard (lot > 24 h non solde) : le reste du est reporte, il s'ajoute au nouveau lot
@@ -9567,7 +9568,8 @@
       r.net = r.p24 - r.tributeOut + r.tributeIn; // production reellement disponible apres colonies (24 h)
       r.dev = r.net - avg24;
       r.devPct = avg24 ? (r.dev / avg24) * 100 : 0;
-      r.shareCoef = isFixed(r) ? recCoef(r) : (O > 0 ? (roleCoef[r.role] !== undefined ? roleCoef[r.role] : roleCoef.P) : 1);
+      r.manual = manualOf(r) !== null;
+      r.shareCoef = isFixed(r) ? fixedCoef(r) : unit * prodRoleWeight(r.role);
       r.due = avg24 * r.shareCoef;
       r.flow = r.net - r.due; // > 0 : doit donner, < 0 : doit recevoir
       r.state = r.net > avg24 ? "up" : r.net < avg24 ? "down" : "eq";
@@ -9575,7 +9577,7 @@
       r.lateRecv = lateOrders.filter((o) => normalizePseudo(o.to) === r.key).reduce((t, o) => t + orderRemaining(o), 0);
     });
     rows.sort((a, b) => b.tdc - a.tdc);
-    // Si DEADKAT fixe tous les rangs, la somme des parts peut ne pas faire 100 % : on le signale
+    // Si DEADKAT fixe trop de joueurs, la somme des parts peut ne pas faire 100 % : on le signale
     const shareGap = rows.reduce((t, r) => t + r.shareCoef, 0) - N;
 
     const ats = rows.filter((r) => !r.isLive && r.at > 0).map((r) => r.at);
@@ -9877,7 +9879,7 @@
 
   // Réservé à DEADKAT : modifier les pourcentages, ajouter / retirer une colonie, saisir une coordonnée manquante.
   // Le Worker refuse de toute façon toute modification qui ne vient pas d'un administrateur.
-  function buildProdAdminHtml() {
+  function buildProdAdminHtml(d) {
     if (!isConvoyAdmin()) return "";
     const names = prodAdmMemberNames();
     const opts = names.map((n) => `<option value="${esc(normalizePseudo(n))}">${esc(n)}</option>`).join("");
@@ -9896,20 +9898,22 @@
       <select class="fmz-adm-col"><option value="">Colonie…</option>${opts}</select> → <select class="fmz-adm-par"><option value="">Parent…</option>${opts}</select>
       <input type="number" class="fmz-adm-pct" min="0" max="90" step="0.5" value="29"> %
       <button type="button" data-prod-cfg="col-add">Ajouter</button></div>`;
-    // Pourcentages de partage (part due, en % de la moyenne) pour chaque rang
+    // Pourcentages de partage joueur par joueur (part due, en % de la moyenne)
     const SH = getProdShares();
-    const shLabel = { S: "S", XS: "XS", M: "M", X: "X", XL: "XL", XXL: "XXL", R: "Recrue (sans lettre)", P: "Passeurs", C: "Chasseurs", G: "Greniers" };
-    h += `<div class="fmz-prod-adm-sub">⚖️ Pourcentages de partage (% de la moyenne)</div>`;
-    h += `<div class="fmz-prod-adm-empty">Passeurs / Chasseurs / Greniers : laisse vide pour le calcul automatique (le reste est réparti entre eux).</div><div class="fmz-prod-adm-shares">`;
-    PROD_SHARE_KEYS.forEach((k) => {
-      const isAuto = k === "P" || k === "C" || k === "G";
-      const v = SH[k];
-      const valTxt = v === null || v === undefined ? "" : String(Math.round(v * 1000) / 10);
-      const def = isAuto ? "auto" : String(Math.round((k === "R" ? PROD_SHARE_RECRUE : PROD_TIER_DEFAULTS[k]) * 1000) / 10);
-      h += `<div class="fmz-prod-adm-row"><span class="fmz-prod-adm-t"><b>${esc(shLabel[k])}</b></span>
-        <input type="number" class="fmz-adm-share" data-share="${k}" min="0" max="300" step="0.5" value="${valTxt}" placeholder="${isAuto ? "auto" : ""}"> % <span style="opacity:.7">(défaut : ${def}${isAuto ? "" : " %"})</span></div>`;
+    const pctTxt = (v) => String(Math.round(v * 1000) / 10).replace(".", ",");
+    h += `<div class="fmz-prod-adm-sub">⚖️ Part due par joueur (% de la moyenne)</div>`;
+    h += `<div class="fmz-prod-adm-empty">Vide = calcul automatique (passeur / chasseur / grenier). Un pourcentage saisi fixe la part de ce joueur ; le reste est réparti automatiquement entre les autres.</div><div class="fmz-prod-adm-shares">`;
+    h += `<div class="fmz-prod-adm-row"><span class="fmz-prod-adm-t"><b>Part d'une recrue</b></span>
+      <input type="number" class="fmz-adm-rec" min="0" max="300" step="0.5" value="${allianceCfg.shares && allianceCfg.shares.R !== undefined ? pctTxt(SH.R).replace(",", ".") : ""}" placeholder="${pctTxt(PROD_SHARE_RECRUE)}"> % <span style="opacity:.7">(défaut : ${pctTxt(PROD_SHARE_RECRUE)} %)</span></div>`;
+    ((d && d.rows) || []).slice().sort((a, b) => a.name.localeCompare(b.name, "fr")).forEach((r) => {
+      const man = SH.players[r.key];
+      const val = man !== undefined ? String(Math.round(Number(man) * 1000) / 10) : "";
+      const autoTxt = r.manual ? "fixé" : "auto : " + pctTxt(r.shareCoef) + " %";
+      h += `<div class="fmz-prod-adm-row"><span class="fmz-prod-adm-t"><b>${esc(r.name)}</b> <span style="opacity:.7">${esc(prodRoleLabel(r.role))}</span></span>
+        <input type="number" class="fmz-adm-pshare" data-key="${esc(r.key)}" min="0" max="300" step="0.5" value="${val}" placeholder="auto"> %
+        <span style="opacity:.7">(${esc(autoTxt)})</span></div>`;
     });
-    h += `</div><div class="fmz-prod-adm-row"><button type="button" data-prod-cfg="sh-save">Enregistrer les pourcentages</button> <button type="button" data-prod-cfg="sh-reset">Valeurs par défaut</button></div>`;
+    h += `</div><div class="fmz-prod-adm-row"><button type="button" data-prod-cfg="sh-save">Enregistrer les pourcentages</button> <button type="button" data-prod-cfg="sh-reset">Tout en automatique</button></div>`;
     const missing = names.filter((n) => !getPlayerCoordinates(n));
     if (missing.length) {
       h += `<div class="fmz-prod-adm-sub">📍 Coordonnées manquantes (l'import automatique n'a pas pu les lire)</div>`;
@@ -9952,15 +9956,25 @@
       let shares = null;
       if (act === "sh-save") {
         const box = el.closest ? el.closest(".fmz-prod-adm") : null;
-        const raw = {};
+        const raw = { players: {} };
         let bad = "";
-        box && box.querySelectorAll(".fmz-adm-share").forEach((inp) => {
-          const k = inp.getAttribute("data-share");
+        const readPct = (inp) => {
           const txt = String(inp.value || "").trim().replace(",", ".");
-          if (txt === "") return; // vide = défaut (P / C / G : automatique)
+          if (txt === "") return null; // vide = automatique / défaut
           const v = Number(txt);
-          if (!Number.isFinite(v) || v < 0 || v > 300) bad = k;
-          else raw[k] = v / 100;
+          return Number.isFinite(v) && v >= 0 && v <= 300 ? v / 100 : NaN;
+        };
+        const rec = box && box.querySelector(".fmz-adm-rec");
+        if (rec) {
+          const v = readPct(rec);
+          if (Number.isNaN(v)) bad = "la part recrue";
+          else if (v !== null) raw.R = v;
+        }
+        box && box.querySelectorAll(".fmz-adm-pshare").forEach((inp) => {
+          const v = readPct(inp);
+          const k = inp.getAttribute("data-key");
+          if (Number.isNaN(v)) bad = k;
+          else if (v !== null && k) raw.players[k] = v;
         });
         if (bad) return warn("Pourcentage invalide pour " + bad + " (entre 0 et 300).");
         shares = sanitizeShares(raw);
@@ -9968,7 +9982,7 @@
       // Appliqué tout de suite sur ce navigateur, puis envoyé au Worker pour les autres joueurs
       allianceCfg = { colonies: allianceCfg.colonies, coords: allianceCfg.coords, shares };
       try { localStorage.setItem(ALLIANCE_CFG_KEY, JSON.stringify(allianceCfg)); } catch (e) {}
-      prodCfgSend({ op: "setShares", shares }, act === "sh-reset" ? "✅ Pourcentages remis par défaut." : "✅ Pourcentages enregistrés (visibles par tous à la prochaine synchro).", "shares");
+      prodCfgSend({ op: "setShares", shares }, act === "sh-reset" ? "✅ Tous les joueurs repassent en calcul automatique." : "✅ Pourcentages enregistrés (visibles par tous à la prochaine synchro).", "shares");
       return;
     }
     if (act === "col-save") {
@@ -10047,7 +10061,7 @@
         colonyTxt = `<span class="fmz-prod-recv">+${formatNumber(Math.round(r.tributeIn))}</span><span class="fmz-prod-sub">de ${r.colonyNames.map(esc).join(", ")}</span>`;
       }
       html += `<tr class="${cls}">
-        <td><span class="fmz-prod-name">${i + 1}. ${esc(r.name)}${liveTag}</span><span class="fmz-prod-role">${esc(prodRoleLabel(r.role, r.lv))} · ${prodFmtPct(r.shareCoef * 100, false)} de la moyenne</span></td>
+        <td><span class="fmz-prod-name">${i + 1}. ${esc(r.name)}${liveTag}</span><span class="fmz-prod-role">${esc(prodRoleLabel(r.role))} · ${prodFmtPct(r.shareCoef * 100, false)} de la moyenne${r.manual ? " ✏️" : ""}</span></td>
         <td>${formatNumber(r.tdc)}</td>
         <td>${formatNumber(Math.round(r.avgTdc))}${coverTxt}${r.capped ? `<span class="fmz-prod-sub">👷 plafonné : ${formatNumber(r.workers)} ouvrières</span>` : ""}</td>
         <td class="fmz-prod-v">${formatNumber(Math.round(r.p24))}</td>
@@ -10064,11 +10078,11 @@
     html += `</tbody></table></div>`;
 
     html += `<div class="fmz-prod-note">Tout est calculé sur 24 h : production = TDC moyen des 24 dernières heures (pondéré par la durée de chaque valeur) × 48, plafonné au nombre d'ouvrières quand il est connu (👷) · Moyenne = total ÷ nombre de joueurs.${d.partialHist ? `<br>Historique du TDC incomplet pour ${d.partialHist} joueur(s) : avant le premier relevé, leur TDC connu est supposé constant. Il se complète tout seul au fil des relevés.` : ""}<br>
-      Part due : une recrue a droit à ${pctRec} % de la moyenne ; avec un palier dans son grade : ${PROD_TIER_ORDER.map((k) => k + " = " + prodFmtPct(getProdShares()[k] * 100, false)).join(", ")}. Un passeur avec un palier devant son grade prend le même pourcentage (le palier prévaut). Hors paliers : un passeur a droit à ${pctOther} % de la moyenne, un chasseur à ${(d.roleCoef.C * 100).toFixed(1).replace(".", ",")} %, un grenier à ${(d.roleCoef.G * 100).toFixed(1).replace(".", ",")} %.${Math.abs(d.shareGap) > 0.005 ? `<br><b style="color:#fbbf24">⚠️ Les parts fixées ne totalisent pas 100 % de la moyenne (écart ${d.shareGap > 0 ? "+" : "−"}${Math.abs(d.shareGap).toFixed(2).replace(".", ",")} part) : le total des partages n'est pas nul. Laisse au moins un rang P / C / G en automatique.</b>` : ""}<br>
+      Part due : une recrue a droit à ${pctRec} % de la moyenne. ✏️ = pourcentage fixé à la main par DEADKAT. Les autres se partagent automatiquement le reste : un passeur a droit à ${pctOther} % de la moyenne, un chasseur à ${(d.roleCoef.C * 100).toFixed(1).replace(".", ",")} %, un grenier à ${(d.roleCoef.G * 100).toFixed(1).replace(".", ",")} %.${Math.abs(d.shareGap) > 0.005 ? `<br><b style="color:#fbbf24">⚠️ Les parts fixées ne totalisent pas 100 % de la moyenne (écart ${d.shareGap > 0 ? "+" : "−"}${Math.abs(d.shareGap).toFixed(2).replace(".", ",")} part) : le total des partages n'est pas nul. Baisse des pourcentages fixés ou laisse plus de joueurs en automatique.</b>` : ""}<br>
       Colonies : une colonie reverse ${d.colonyLinks.length ? "" : "(aucune détectée) "}une part de sa production à son parent${d.colonyLinks.length ? " (" + d.colonyLinks.map((c) => esc(c.colony) + " → " + esc(c.parent) + " " + prodFmtPct(c.pct * 100, false)).join(", ") + ")" : ""} ; le total de l'alliance ne change pas, seule la production nette de chacun change.<br>
       Partage = production nette 24 h − part due : positif, le joueur donne ; négatif, il reçoit.${d.oldestAt ? `<br>Lecture la plus ancienne : ${esc(prodFmtAge(d.now - d.oldestAt))}. ✅ = TDC lu en direct sur cette page.` : ""}</div>`;
 
-    html += buildProdAdminHtml();
+    html += buildProdAdminHtml(d);
     html += buildProdOrdersHtml(d);
 
     if (d.unknown.length) {
