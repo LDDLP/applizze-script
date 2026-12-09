@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.2.11";
+    return "1.3.0";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
