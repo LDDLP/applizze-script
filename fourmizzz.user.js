@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.4.0
+// @version      1.4.1
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.4.0";
+    return "1.3.2";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -7229,6 +7229,9 @@
         max-height:calc(100vh - 150px);
         max-height:calc(100dvh - 150px);
       }
+      #fmz-gb-left-dock #fmz-gb-card.fmz-cv-wide{width:min(460px, calc(100vw - 24px))}
+      .fmz-gb-actions.wrap{flex-wrap:wrap}
+      .fmz-gb-actions.wrap button{flex:1 1 62px}
       #fmz-gb-card.fmz-hud-enter{
         animation:fmzHudEnter .16s ease-out;
       }
@@ -7962,8 +7965,10 @@
           <label class="fmz-gb-lbl">🪵 Bois</label>
           <input class="fmz-gb-inp" data-od-f="wood" data-od-id="${esc(o.id)}" type="number" min="0" max="${rem}" value="${esc(wVal)}">
         </div>
-        <div class="fmz-gb-actions">
+        <div class="fmz-gb-actions wrap">
           <button class="fmz-gb-btn" data-od-act="allwood" data-od-id="${esc(o.id)}" type="button">Tout 🪵</button>
+          <button class="fmz-gb-btn accent" data-od-act="pct15" data-od-id="${esc(o.id)}" type="button">15 %</button>
+          <button class="fmz-gb-btn accent" data-od-act="pct30" data-od-id="${esc(o.id)}" type="button">30 %</button>
           <button class="fmz-gb-btn accent" data-od-act="pct49" data-od-id="${esc(o.id)}" type="button">49 %</button>
           <button class="fmz-gb-btn primary" data-od-act="send" data-od-id="${esc(o.id)}" type="button">🚚 Livrer</button>
         </div>`;
@@ -8771,7 +8776,7 @@
       } else if (allianceOpen) {
         cardHtml = `<div id="fmz-gb-card" class="fmz-gb-card fmz-hud-enter">${buildAllianceBubbleHtml(devUser, now, collapsedMap)}</div>`;
       } else if (convoyOpen) {
-        cardHtml = `<div id="fmz-gb-card" class="fmz-gb-card fmz-hud-enter">${buildConvoyBubbleHtml(devUser, now, collapsedMap)}</div>`;
+        cardHtml = `<div id="fmz-gb-card" class="fmz-gb-card fmz-cv-wide fmz-hud-enter">${buildConvoyBubbleHtml(devUser, now, collapsedMap)}</div>`;
       }
     }
 
@@ -9145,10 +9150,11 @@
       const card = target.closest("[data-od-card]");
       const woodInp = card ? card.querySelector('[data-od-f="wood"]') : null;
 
-      if (act === "allwood" || act === "pct49") {
+      const OD_PCT = { pct15: 0.15, pct30: 0.3, pct49: 0.49 };
+      if (act === "allwood" || OD_PCT[act]) {
         delete convoyBlocked[id];
         // 49 % (et non 50 %) : évite deux convois strictement identiques, pris pour des doublons
-        const nextWood = act === "allwood" ? rem : Math.max(1, Math.floor(rem * 0.49));
+        const nextWood = act === "allwood" ? rem : Math.max(1, Math.floor(rem * OD_PCT[act]));
         convoyDrafts[id] = { wood: Math.min(nextWood, rem) };
         if (woodInp) woodInp.value = String(Math.min(nextWood, rem));
         return;
