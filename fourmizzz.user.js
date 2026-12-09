@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.3.0
+// @version      1.3.1
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.3.0";
+    return "1.3.1";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -6012,29 +6012,100 @@
     };
   }
 
+  // Pose le pseudo directement (sans évènement « change », que l'autocomplétion du site peut interpréter comme une saisie invalide)
+  function forceSetCommerceRecipient(el, name) {
+    if (!el || !el.isConnected) return;
+    try {
+      const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+      if (desc && desc.set) desc.set.call(el, String(name));
+      else el.value = String(name);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    } catch (e) {}
+  }
+
+  // Menu d'autocomplétion ouvert sous le champ : clique la suggestion qui correspond au pseudo, comme le ferait le joueur
+  function pickRecipientSuggestion(inputEl, name) {
+    if (!inputEl || !name) return false;
+    const want = foldName(name);
+    const ir = inputEl.getBoundingClientRect();
+    let best = null;
+    document.querySelectorAll("li, div, span, td, p, a").forEach((el) => {
+      if (el === inputEl || el.contains(inputEl)) return;
+      if (el.closest("#fmz-gb-root, #fmz-gb-left-dock, #fmz-gb-guide")) return;
+      if (el.children.length > 3 || foldName(el.textContent) !== want) return;
+      const r = el.getBoundingClientRect();
+      if (!(r.width > 0 && r.height > 0)) return;
+      if (r.top < ir.bottom - 4 || r.top > ir.bottom + 450) return;
+      if (r.right < ir.left || r.left > ir.right) return;
+      // Un menu déroulant est positionné en absolu/fixe ; le texte normal de la page (ex. « Convois en cours ») ne l'est pas
+      let floating = false;
+      for (let n = el; n && n !== document.body; n = n.parentElement) {
+        const pos = getComputedStyle(n).position;
+        if (pos === "absolute" || pos === "fixed") { floating = true; break; }
+      }
+      if (!floating) return;
+      const link = el.closest("a[href]");
+      if (link && !/^(#|javascript:)/i.test(link.getAttribute("href") || "")) return;
+      const area = r.width * r.height;
+      if (!best || area < best.area) best = { el, area };
+    });
+    if (!best) return false;
+    const opts = { bubbles: true, cancelable: true, view: window };
+    ["pointerdown", "mousedown", "pointerup", "mouseup", "click"].forEach((t) => {
+      try {
+        best.el.dispatchEvent(t.startsWith("pointer") ? new PointerEvent(t, opts) : new MouseEvent(t, opts));
+      } catch (e) {}
+    });
+    return true;
+  }
+
+  // Vérifie quelques instants après la saisie : le site peut avoir vidé le champ
+  function ensureCommerceRecipient(el, name) {
+    if (!el || !el.isConnected || !name) return;
+    const want = foldName(name);
+    if (foldName(el.value) === want) return;
+    if (pickRecipientSuggestion(el, name)) {
+      setTimeout(() => {
+        if (!String(el.value || "").trim()) forceSetCommerceRecipient(el, name);
+      }, 300);
+      return;
+    }
+    if (!String(el.value || "").trim()) forceSetCommerceRecipient(el, name);
+  }
+
   // Remplit, puis revérifie plusieurs fois (le site peut vider le champ après coup) ; à défaut, indique le pseudo à saisir
   function fillCommerceWithRetries(data) {
     const delays = [0, 250, 800, 1600, 3000, 5000];
+    let lastRes = null;
     delays.forEach((ms, i) => {
       setTimeout(() => {
         const res = fillCommerceFormFields(data);
+        if (res) lastRes = res;
+        if (data.recipient && res && res.recipientEl) {
+          const el = res.recipientEl;
+          setTimeout(() => ensureCommerceRecipient(el, data.recipient), 450);
+        }
         if (i === 0 && res && res.filledCount > 0) {
           lastCommerceMessage = `✓ Champs pré-remplis pour ${data.recipient || "destinataire"} (🪵 ${formatNumber(data.wood)} · 🍎 ${formatNumber(data.apples)}).`;
           showImportedToast(`Formulaire pré-rempli (${data.recipient || "destinataire"})`);
           renderGlobalBubble();
         }
-        if (i === delays.length - 1 && data.recipient && !(res && res.recipientOk)) {
-          const rel = res && res.recipientEl;
-          const diag = rel
-            ? `champ détecté : name="${rel.name || ""}" id="${rel.id || ""}" type="${rel.type || rel.tagName}"`
-            : `aucun champ destinataire trouvé (${(res && res.totalVisibleFields) || 0} champs visibles)`;
-          lastCommerceMessage = `⚠️ Destinataire non rempli (${diag}). Saisis « ${data.recipient} » (copié dans le presse-papiers).`;
-          showImportedToast(`Saisis le destinataire : ${data.recipient}`);
-          try { navigator.clipboard.writeText(String(data.recipient)); } catch (e) {}
-          renderGlobalBubble();
-        }
       }, ms);
     });
+
+    // Contrôle final, après le dernier essai et sa vérification
+    setTimeout(() => {
+      if (!data.recipient) return;
+      const rel = lastRes && lastRes.recipientEl;
+      if (rel && String(rel.value || "").trim()) return;
+      const diag = rel
+        ? `champ détecté : name="${rel.name || ""}" id="${rel.id || ""}" type="${rel.type || rel.tagName}"`
+        : `aucun champ destinataire trouvé (${(lastRes && lastRes.totalVisibleFields) || 0} champs visibles)`;
+      lastCommerceMessage = `⚠️ Destinataire non rempli (${diag}). Saisis « ${data.recipient} » (copié dans le presse-papiers).`;
+      showImportedToast(`Saisis le destinataire : ${data.recipient}`);
+      try { navigator.clipboard.writeText(String(data.recipient)); } catch (e) {}
+      renderGlobalBubble();
+    }, delays[delays.length - 1] + 1000);
   }
 
   function consumePendingCommerceFillIfNeeded() {
@@ -6884,6 +6955,8 @@
 
     if (IS_COMMERCE) {
       fillCommerceWithRetries({ recipient: destName, apples: aVal, wood: wVal });
+      // Le panneau reste sinon ouvert par-dessus le formulaire qu'on vient de remplir
+      setConvoyBubbleOpen(false);
       showImportedToast(`Champs remplis pour ${destName}`);
       return {
         ok: true,
@@ -6893,6 +6966,8 @@
 
     if (redirectToCommerce) {
       queuePendingCommerceFill({ recipient: destName, apples: aVal, wood: wVal });
+      // L'état « ouvert » est mémorisé dans le localStorage : sans cela, le panneau se rouvre sur la page Commerce
+      setConvoyBubbleOpen(false);
       window.location.href = "/commerce.php";
       return { ok: true, redirected: true, message: "🚚 Redirection vers Commerce…" };
     }
