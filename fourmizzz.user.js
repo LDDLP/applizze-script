@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.5.0
+// @version      1.5.1
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.5.0";
+    return "1.3.2";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -8582,7 +8582,7 @@
     const range = insightRange === "d7" ? "d7" : "d1";
     const bs = (d.buckets && d.buckets[range]) || [];
     const ser = (d.series && d.series[range]) || {};
-    const labels = bs.map((b) => (range === "d1" ? `${insightHourFmt.format(new Date(b[0]))} h` : insightDayFmt.format(new Date(b[0]))));
+    const labels = bs.map((b) => (range === "d1" ? insightHourFmt.format(new Date(b[0])).replace(/\s*h$/i, "") + " h" : insightDayFmt.format(new Date(b[0]))));
     const sum = (arr) => (arr || []).reduce((n, v) => n + (Number(v) || 0), 0);
     const per = range === "d1" ? "24 h" : "7 j";
 
