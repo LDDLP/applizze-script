@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.5.1
+// @version      1.6.0
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.5.1";
+    return "1.3.2";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -81,6 +81,7 @@
     allianceBubbleOpen: "fmz_alliance_bubble_open_v1",
     statsBubbleOpen: "fmz_stats_bubble_open_v1",
     playersBubbleOpen: "fmz_players_bubble_open_v1",
+    enemiesBubbleOpen: "fmz_enemies_bubble_open_v1",
     bubbleSections: "fmz_global_bubble_sections_v1",
     remoteVersionCache: "fmz_remote_version_cache_v1"
   };
@@ -253,7 +254,21 @@
   const ALLIANCE_CFG_KEY = "fmz_alliance_cfg_v1";
   const COORD_TRY_KEY = "fmz_coord_try_v1";
   const COORD_TRY_EVERY_MS = 6 * 60 * 60 * 1000;
-  let allianceCfg = { colonies: null, coords: {}, shares: null };
+  let allianceCfg = { colonies: null, coords: {}, shares: null, enemies: [] };
+  // Ennemis ajoutés à la main par DEADKAT : [{ name, x, y, addedAt, addedBy }]
+  function sanitizeEnemies(raw) {
+    const out = [];
+    const seen = new Set();
+    (Array.isArray(raw) ? raw : []).slice(0, 60).forEach((e) => {
+      const name = String((e && e.name) || "").replace(/\([^)]*\)/g, " ").replace(/[<>"]/g, "").replace(/\s+/g, " ").trim().slice(0, 40);
+      const key = normalizePseudo(name);
+      const x = Number(e && e.x), y = Number(e && e.y);
+      if (!key || seen.has(key) || !Number.isFinite(x) || !Number.isFinite(y)) return;
+      seen.add(key);
+      out.push({ name, x: Math.round(x), y: Math.round(y), addedAt: Number(e.addedAt) || 0, addedBy: String(e.addedBy || "") });
+    });
+    return out;
+  }
   // Pourcentages de partage modifiables par DEADKAT :
   //   R = part d'une recrue (% de la moyenne),
   //   players = part fixée joueur par joueur { pseudo: fraction } (absent = calcul automatique).
@@ -287,19 +302,21 @@
       allianceCfg = {
         colonies: Array.isArray(rawCfg.colonies) ? rawCfg.colonies : null,
         coords: rawCfg.coords && typeof rawCfg.coords === "object" ? rawCfg.coords : {},
-        shares: sanitizeShares(rawCfg.shares)
+        shares: sanitizeShares(rawCfg.shares),
+        enemies: sanitizeEnemies(rawCfg.enemies)
       };
     }
   } catch (e) {}
 
   function applyRemoteAllianceCfg(data) {
     if (!data || typeof data !== "object") return false;
-    if (!("colonies" in data) && !("coords" in data) && !("shares" in data)) return false;
-    const colonies = Array.isArray(data.colonies) ? data.colonies : null;
-    const coords = data.coords && typeof data.coords === "object" ? data.coords : {};
+    if (!("colonies" in data) && !("coords" in data) && !("shares" in data) && !("enemies" in data)) return false;
+    const colonies = "colonies" in data ? (Array.isArray(data.colonies) ? data.colonies : null) : allianceCfg.colonies;
+    const coords = "coords" in data ? (data.coords && typeof data.coords === "object" ? data.coords : {}) : allianceCfg.coords;
     const shares = "shares" in data ? sanitizeShares(data.shares) : allianceCfg.shares;
-    if (JSON.stringify([colonies, coords, shares]) === JSON.stringify([allianceCfg.colonies, allianceCfg.coords, allianceCfg.shares])) return false;
-    allianceCfg = { colonies, coords, shares };
+    const enemies = "enemies" in data ? sanitizeEnemies(data.enemies) : (allianceCfg.enemies || []);
+    if (JSON.stringify([colonies, coords, shares, enemies]) === JSON.stringify([allianceCfg.colonies, allianceCfg.coords, allianceCfg.shares, allianceCfg.enemies])) return false;
+    allianceCfg = { colonies, coords, shares, enemies };
     try { localStorage.setItem(ALLIANCE_CFG_KEY, JSON.stringify(allianceCfg)); } catch (e) {}
     return true;
   }
@@ -309,7 +326,11 @@
     const token = baseUrl ? getStoredToken() : "";
     if (!token) return { ok: false, error: "Non connecté au Worker." };
     const res = await httpJsonRequest("POST", `${baseUrl}/api/config`, body, token);
-    if (res && res.ok && res.data) applyRemoteAllianceCfg(Object.assign({ colonies: res.data.colonies, coords: res.data.coords }, "shares" in res.data ? { shares: res.data.shares } : {}));
+    if (res && res.ok && res.data) applyRemoteAllianceCfg(Object.assign(
+      { colonies: res.data.colonies, coords: res.data.coords },
+      "shares" in res.data ? { shares: res.data.shares } : {},
+      "enemies" in res.data ? { enemies: res.data.enemies } : {}
+    ));
     return res;
   }
 
@@ -2335,8 +2356,59 @@
       const rp = rosterState.players.find((p) => normalizePseudo(p.pseudo) === norm);
       if (rp) player = { x: rp.x, y: rp.y };
     }
-    if (!player || player.x == null || player.y == null || !Number.isFinite(Number(player.x)) || !Number.isFinite(Number(player.y))) return null;
+    if (!player || player.x == null || player.y == null || !Number.isFinite(Number(player.x)) || !Number.isFinite(Number(player.y))) {
+      const en = getEnemyByName(pseudo);
+      return en ? { x: en.x, y: en.y } : null;
+    }
     return { x: Number(player.x), y: Number(player.y) };
+  }
+
+  // ---------- Ennemis (ajoutés par DEADKAT) ----------
+  function getEnemies() {
+    return Array.isArray(allianceCfg.enemies) ? allianceCfg.enemies : [];
+  }
+
+  function getEnemyByName(pseudo) {
+    const k = normalizePseudo(pseudo);
+    return k ? getEnemies().find((e) => normalizePseudo(e.name) === k) || null : null;
+  }
+
+  function isEnemyAdmin() {
+    return samePseudo(getDevUser(), DEFAULT_DEV_USER);
+  }
+
+  function getAttacksOnEnemy(enemy, now = Date.now()) {
+    const k = normalizePseudo(enemy && enemy.name);
+    if (!k) return [];
+    return getAllAllianceAttacks(now).filter((a) => normalizePseudo(a.targetPseudo || a.target) === k || normalizePseudo(a.target) === k);
+  }
+
+  // Membres de l'alliance (avec coordonnées connues ou non), triés par nom
+  function getAllianceMemberNamesForTravel() {
+    const known = getKnownAllianceKeys();
+    const byKey = new Map();
+    const add = (n) => {
+      const name = playerDisplayName(n);
+      const k = normalizePseudo(name);
+      if (!k || byKey.has(k) || !known.has(k)) return;
+      byKey.set(k, name);
+    };
+    ((readMembersAuth() || { names: [] }).names || []).forEach(add);
+    (rosterState.players || []).forEach((p) => add(p && p.pseudo));
+    DEFAULT_PLAYERS.forEach((p) => add(p.name));
+    return Array.from(byKey.values());
+  }
+
+  // Temps de trajet d'attaque de chaque membre vers l'ennemi (vitesse d'attaque du membre)
+  function getEnemyTravelRows(enemy) {
+    return getAllianceMemberNamesForTravel().map((name) => {
+      const va = getPlayerAttackSpeed(name);
+      const est = estimateAttackTravelSeconds(name, enemy.name, va != null ? va : 0);
+      return { name, va, seconds: est ? est.seconds : null, distance: est ? est.distance : null };
+    }).sort((a, b) => {
+      const x = a.seconds == null ? Infinity : a.seconds, y = b.seconds == null ? Infinity : b.seconds;
+      return x !== y ? (x < y ? -1 : 1) : a.name.localeCompare(b.name, "fr");
+    });
   }
 
   function estimateAttackTravelSeconds(attackerPseudo, targetPseudo, attackerVa) {
@@ -2952,6 +3024,20 @@
   function setAllianceBubbleOpen(open) {
     try {
       localStorage.setItem(STORAGE_KEYS.allianceBubbleOpen, open ? "1" : "0");
+    } catch (e) {}
+  }
+
+  function isEnemiesBubbleOpen() {
+    try {
+      return localStorage.getItem(STORAGE_KEYS.enemiesBubbleOpen) === "1";
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function setEnemiesBubbleOpen(open) {
+    try {
+      localStorage.setItem(STORAGE_KEYS.enemiesBubbleOpen, open ? "1" : "0");
     } catch (e) {}
   }
 
@@ -3810,6 +3896,7 @@
       if ("colonies" in data) cfgData.colonies = data.colonies;
       if ("coords" in data) cfgData.coords = data.coords;
       if ("shares" in data) cfgData.shares = data.shares;
+      if ("enemies" in data) cfgData.enemies = data.enemies;
       applyRemoteAllianceCfg(cfgData);
     } catch (e) {}
 
@@ -7163,6 +7250,23 @@
         background:rgba(14,116,144,.85);
         border-color:#22d3ee;color:#ecfeff;
       }
+      .fmz-gb-fab.enemies{border-color:rgba(248,113,113,.45)}
+      .fmz-gb-fab.enemies.active{background:rgba(127,29,29,.9);border-color:#f87171;color:#fff}
+      .fmz-gb-fab.enemies.hot .fmz-gb-pill{background:rgba(69,10,10,.9);border-color:rgba(252,165,165,.6);color:#fecaca}
+      .fmz-en-add{border:1px solid rgba(248,113,113,.3);border-radius:10px;padding:7px;margin:6px 0;background:rgba(127,29,29,.12)}
+      .fmz-en-add-row{display:flex;gap:5px;align-items:center;margin-top:5px}
+      .fmz-en-add-row #fmz-en-name{flex:1 1 auto;min-width:0}
+      .fmz-en-add-row .fmz-en-c{flex:0 0 58px;width:58px}
+      .fmz-en-msg{color:#fde68a}
+      .fmz-en-h{margin:7px 0 3px;font-weight:700;color:#fca5a5}
+      .fmz-en-travel{display:flex;flex-direction:column;gap:2px}
+      .fmz-en-tr{display:flex;align-items:center;gap:6px;padding:3px 5px;border-radius:7px;background:rgba(30,41,59,.55)}
+      .fmz-en-tr.me{background:rgba(202,138,4,.22);outline:1px solid rgba(250,204,21,.5)}
+      .fmz-en-tr-n{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .fmz-en-tr-va{flex:0 0 auto;font-size:11px;color:#67e8f9}
+      .fmz-en-tr-t{flex:0 0 auto;text-align:right;white-space:nowrap}
+      .fmz-en-eta{font-size:11px;color:#94a3b8}
+      .fmz-en-del-row{margin-top:7px;text-align:right}
       .fmz-gb-fab.update{
         background:rgba(6,95,70,.92);
         border-color:rgba(52,211,153,.55);color:#d1fae5;
@@ -7888,6 +7992,135 @@
         ${detailNote}
       </div>
     `;
+  }
+
+  // ---------- Menu « Ennemis » ----------
+  let enemyUiMsg = "";
+  let enemyUiBusy = false;
+  let enemyDraft = { name: "", x: "", y: "" };
+
+  function enemiesSig(now) {
+    return getEnemies().map((e) => {
+      const atk = getAttacksOnEnemy(e, now).map((a) => String(a.sig || a.id) + "@" + a.arrivalAt).join(",");
+      return `${normalizePseudo(e.name)}:${e.x}:${e.y}:${atk}`;
+    }).join(";") + "|" + Object.keys(allianceCfg.coords || {}).length + "|" + enemyUiMsg + "|" + (enemyUiBusy ? 1 : 0);
+  }
+
+  function countAttacksOnEnemies(now) {
+    return getEnemies().reduce((t, e) => t + getAttacksOnEnemy(e, now).length, 0);
+  }
+
+  function renderEnemyAttackCardHtml(a, now) {
+    const leftSec = Math.max(0, Math.ceil((Number(a.arrivalAt || 0) - now) / 1000));
+    const urgency = leftSec <= 15 * 60 ? "critical" : leftSec <= 30 * 60 ? "warn" : "";
+    const arrivalTxt = a.arrivalLabel
+      ? esc(a.arrivalLabel)
+      : new Date(Number(a.arrivalAt || now)).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+    const ants = getAttackSentAnts(a);
+    return `
+      <div class="fmz-gb-row ${leftSec <= 30 * 60 ? "soon" : ""}">
+        <div class="fmz-gb-row-top">
+          <span>⚔️ <b>${pnHtml(playerDisplayName(a.attacker || "Inconnu"))}</b> → <b style="color:#fca5a5">${esc(playerDisplayName(a.target || "?"))}</b></span>
+          <span class="fmz-gb-cd ${urgency}" data-cd="${a.arrivalAt}">${formatDuration(leftSec)}</span>
+        </div>
+        <div class="fmz-gb-sub">🕒 ${arrivalTxt} · ${ants > 0 ? "🐜 " + formatNumber(ants) : "🐜 effectif ?"}${a.targetKind ? ` · ${esc(a.targetKind)}` : ""}</div>
+      </div>`;
+  }
+
+  function renderEnemyTravelHtml(enemy, now) {
+    const rows = getEnemyTravelRows(enemy);
+    if (!rows.length) return `<div class="fmz-gb-empty">Aucun membre connu (ouvre la page Membres).</div>`;
+    const me = normalizePseudo(getDevUser());
+    return `<div class="fmz-en-travel">` + rows.map((r) => {
+      const isMe = normalizePseudo(r.name) === me;
+      const vaTxt = r.va != null ? `VA ${r.va}` : `<span title="Vitesse d'attaque inconnue : temps calculé avec VA 0 (maximum)">VA ?</span>`;
+      const timeTxt = r.seconds != null
+        ? `<b>${formatDuration(r.seconds)}</b> <span class="fmz-en-eta">→ ${new Date(now + r.seconds * 1000).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}</span>`
+        : `<span class="fmz-en-eta">coordonnées inconnues</span>`;
+      return `<div class="fmz-en-tr ${isMe ? "me" : ""}"><span class="fmz-en-tr-n">${pnHtml(r.name)}</span><span class="fmz-en-tr-va">${vaTxt}</span><span class="fmz-en-tr-t">${timeTxt}</span></div>`;
+    }).join("") + `</div><div class="fmz-gb-sub">Temps d'attaque si lancée maintenant (→ heure d'arrivée), calculé avec la vitesse d'attaque de chaque membre.</div>`;
+  }
+
+  function buildEnemiesBubbleHtml(devUser, now, collapsedMap) {
+    const enemies = getEnemies().slice().sort((a, b) => getAttacksOnEnemy(b, now).length - getAttacksOnEnemy(a, now).length || a.name.localeCompare(b.name, "fr"));
+    const admin = isEnemyAdmin();
+    let h = `
+      <div class="fmz-gb-head">
+        <b>🎯 Ennemis</b>
+        <div class="fmz-gb-head-actions">
+          <button id="fmz-gb-en-close" class="fmz-gb-btn" type="button" title="Réduire">Réduire ▾</button>
+        </div>
+      </div>`;
+    if (admin) {
+      h += `
+        <div class="fmz-en-add">
+          <div class="fmz-gb-sub" style="margin-top:0">➕ Ajouter un ennemi <span style="opacity:.7">(réservé à ${esc(DEFAULT_DEV_USER)})</span></div>
+          <div class="fmz-en-add-row">
+            <input id="fmz-en-name" class="fmz-gb-account-input" type="text" maxlength="40" placeholder="Pseudo" autocomplete="off" value="${esc(enemyDraft.name)}">
+            <input id="fmz-en-x" class="fmz-gb-account-input fmz-en-c" type="number" min="0" max="1000" step="1" placeholder="x" value="${esc(enemyDraft.x)}">
+            <input id="fmz-en-y" class="fmz-gb-account-input fmz-en-c" type="number" min="0" max="1000" step="1" placeholder="y" value="${esc(enemyDraft.y)}">
+            <button id="fmz-en-add-btn" class="fmz-gb-btn primary" type="button" ${enemyUiBusy ? "disabled" : ""}>Ajouter</button>
+          </div>
+        </div>`;
+    }
+    if (enemyUiMsg) h += `<div class="fmz-gb-sub fmz-en-msg">${esc(enemyUiMsg)}</div>`;
+    if (!enemies.length) {
+      h += `<div class="fmz-gb-empty">Aucun ennemi enregistré${admin ? "" : ` (seul ${esc(DEFAULT_DEV_USER)} peut en ajouter)`}.</div>`;
+      return h;
+    }
+    enemies.forEach((en) => {
+      const k = normalizePseudo(en.name);
+      const atks = getAttacksOnEnemy(en, now);
+      const atkHtml = atks.length
+        ? atks.map((a) => renderEnemyAttackCardHtml(a, now)).join("")
+        : `<div class="fmz-gb-empty">Aucune attaque en cours sur ${esc(en.name)}.</div>`;
+      const body = `
+        <div class="fmz-gb-sub" style="margin-top:0">📍 Coordonnées : <b>${en.x} : ${en.y}</b>${en.addedBy ? ` · ajouté par ${esc(en.addedBy)}` : ""}</div>
+        <div class="fmz-en-h">⚔️ Attaques en cours (${atks.length})</div>
+        ${atkHtml}
+        ${renderSectionBlock("en_tr_" + k, "⏱️ Temps de trajet de l'alliance", "", renderEnemyTravelHtml(en, now), "in", !!collapsedMap["en_tr_" + k])}
+        ${admin ? `<div class="fmz-en-del-row"><button class="fmz-gb-btn" type="button" data-en-del="${esc(en.name)}">🗑️ Retirer ${esc(en.name)}</button></div>` : ""}`;
+      h += renderSectionBlock("en_" + k, `🎯 ${esc(en.name)} <span style="opacity:.7;font-weight:400">(${en.x}:${en.y})</span>`, atks.length ? `⚔️ ${atks.length}` : "0", body, atks.length ? "danger" : "", !!collapsedMap["en_" + k]);
+    });
+    h += `<div class="fmz-gb-sub">Les ennemis apparaissent aussi sur la carte de l'alliance (forum), avec les attaques en temps réel.</div>`;
+    return h;
+  }
+
+  async function sendEnemyOp(body, okMsg) {
+    if (!isEnemyAdmin() || enemyUiBusy) return;
+    enemyUiBusy = true;
+    enemyUiMsg = "Enregistrement…";
+    renderGlobalBubble(true);
+    try {
+      const res = await postAllianceConfig(body);
+      if (res && res.ok && res.data && "enemies" in res.data) {
+        enemyUiMsg = okMsg;
+        if (body.op === "addEnemy") enemyDraft = { name: "", x: "", y: "" };
+      }
+      else if (res && res.ok) enemyUiMsg = "⚠️ Le Worker n'est pas à jour : déploie le nouveau worker.js.";
+      else enemyUiMsg = "⚠️ " + ((res && (res.error || (res.data && res.data.error))) || "Échec de l'enregistrement.");
+    } catch (e) {
+      enemyUiMsg = "⚠️ Échec de l'enregistrement.";
+    }
+    enemyUiBusy = false;
+    renderGlobalBubble(true);
+  }
+
+  function handleEnemyAdd() {
+    if (!isEnemyAdmin()) return;
+    const nameEl = document.getElementById("fmz-en-name");
+    const xEl = document.getElementById("fmz-en-x");
+    const yEl = document.getElementById("fmz-en-y");
+    const name = playerDisplayName(nameEl ? nameEl.value : "").replace(/[<>"]/g, "").slice(0, 40);
+    const x = xEl && xEl.value !== "" ? Number(xEl.value) : NaN;
+    const y = yEl && yEl.value !== "" ? Number(yEl.value) : NaN;
+    enemyDraft = { name: nameEl ? nameEl.value : "", x: xEl ? xEl.value : "", y: yEl ? yEl.value : "" };
+    const fail = (m) => { enemyUiMsg = "⚠️ " + m; renderGlobalBubble(true); };
+    if (!name || name.length < 2) return fail("Indique le pseudo de l'ennemi.");
+    if (getKnownAllianceKeys().has(normalizePseudo(name))) return fail("Ce joueur fait partie de l'alliance.");
+    if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x > 1000 || y > 1000) return fail("Coordonnées invalides (nombres entiers x et y).");
+    const existed = !!getEnemyByName(name);
+    sendEnemyOp({ op: "addEnemy", name, x, y }, existed ? `✅ Coordonnées de ${name} mises à jour.` : `✅ ${name} ajouté aux ennemis.`);
   }
 
   function buildAllianceBubbleHtml(devUser, now, collapsedMap) {
@@ -8652,6 +8885,8 @@
     const allianceOpen = isAllianceBubbleOpen();
     const statsOpen = isStatsBubbleOpen();
     const playersOpen = isPlayersBubbleOpen();
+    const enemiesOpen = isEnemiesBubbleOpen();
+    const enemyAttackCount = countAttacksOnEnemies(now);
 
     const leftDockSig = [
       devUser,
@@ -8789,6 +9024,8 @@
         cardHtml = `<div id="fmz-gb-card" class="fmz-gb-card fmz-hud-enter">${buildAllianceBubbleHtml(devUser, now, collapsedMap)}</div>`;
       } else if (convoyOpen) {
         cardHtml = `<div id="fmz-gb-card" class="fmz-gb-card fmz-cv-wide fmz-hud-enter">${buildConvoyBubbleHtml(devUser, now, collapsedMap)}</div>`;
+      } else if (enemiesOpen) {
+        cardHtml = `<div id="fmz-gb-card" class="fmz-gb-card fmz-hud-enter">${buildEnemiesBubbleHtml(devUser, now, collapsedMap)}</div>`;
       }
     }
 
@@ -8804,6 +9041,8 @@
       convoyOpen ? "1" : "0",
       allianceOpen ? "1" : "0",
       playersOpen ? "1" : "0",
+      enemiesOpen ? "1" : "0",
+      enemiesOpen ? enemiesSig(now) : getEnemies().length + ":" + enemyAttackCount,
       accountDrawerOpen ? "1" : "0",
       allianceAttackFilter,
       allianceAttackSort,
@@ -8824,6 +9063,12 @@
       lastRootSig = rootSig;
       root.innerHTML = `
         ${cardHtml}
+        <div class="fmz-gb-dock">
+          <button id="fmz-gb-en-fab" class="fmz-gb-fab enemies ${enemiesOpen ? "active" : ""} ${enemyAttackCount ? "hot" : ""}" type="button" title="Ennemis">
+            <span>🎯 Ennemis</span>
+            <span class="fmz-gb-pill">${enemyAttackCount}</span>
+          </button>
+        </div>
         <div class="fmz-gb-dock">
           <button id="fmz-gb-al-fab" class="fmz-gb-fab alliance ${allianceOpen ? "active" : ""} ${hasUrgentIncoming ? "alert" : ""}" type="button" title="Attaques alliance">
             <span>🛡️ Attaques</span>
@@ -8983,6 +9228,53 @@
       allianceStatsPageOpen = false;
       setStatsBubbleOpen(false);
       renderGlobalBubble(true);
+      return;
+    }
+
+    // Un autre menu s'ouvre : le menu Ennemis se referme
+    if (target.closest("#fmz-gb-st-fab, #fmz-gb-pl-fab, #fmz-gb-fab, #fmz-gb-al-fab, #fmz-gb-cv-fab")) {
+      setEnemiesBubbleOpen(false);
+    }
+
+    if (target.closest("#fmz-gb-en-fab")) {
+      const next = !isEnemiesBubbleOpen();
+      setEnemiesBubbleOpen(next);
+      if (next) {
+        enemyUiMsg = "";
+        setPlayersBubbleOpen(false);
+        setStatsBubbleOpen(false);
+        setGlobalBubbleOpen(false);
+        setConvoyBubbleOpen(false);
+        setAllianceBubbleOpen(false);
+      }
+      renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.closest("#fmz-gb-en-close")) {
+      setEnemiesBubbleOpen(false);
+      renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.closest("#fmz-en-add-btn")) {
+      e.preventDefault();
+      handleEnemyAdd();
+      return;
+    }
+
+    const enDelBtn = target.closest("[data-en-del]");
+    if (enDelBtn && enDelBtn.closest("#fmz-gb-card")) {
+      e.preventDefault();
+      const name = enDelBtn.getAttribute("data-en-del") || "";
+      if (!isEnemyAdmin() || !name) return;
+      if (enDelBtn.getAttribute("data-confirm") !== "1") {
+        // Confirmation sur le bouton lui-même (deuxième appui)
+        enDelBtn.setAttribute("data-confirm", "1");
+        enDelBtn.textContent = `⚠️ Confirmer le retrait de ${name}`;
+        return;
+      }
+      sendEnemyOp({ op: "removeEnemy", name }, `✅ ${name} retiré des ennemis.`);
       return;
     }
 
@@ -9270,6 +9562,7 @@
     { sel: "#fmz-gb-pl-fab", title: "👤 Joueur", text: "Ta fiche, ou celle d'un membre : combats et livraisons." },
     { sel: "#fmz-gb-al-fab", title: "🛡️ Attaques", text: "Toutes les attaques de l'alliance, avec filtres, tri et compte à rebours." },
     { sel: "#fmz-gb-cv-fab", title: "🚚 Convois", text: "Les ordres de convois (partage des ressources) : tes livraisons à effectuer et ce que tu dois recevoir." },
+    { sel: "#fmz-gb-en-fab", title: "🎯 Ennemis", text: "Les ennemis désignés par DEADKAT : attaques en cours sur chacun et temps de trajet de tous les membres. Ils apparaissent aussi sur la carte du forum." },
     { sel: "#fmz-gb-fab", title: "🏛️ Dôme", text: "Tes chasses, tes attaques et tes convois en cours. Le ▴ au-dessus d'un bouton indique qu'il ouvre un panneau ; « Réduire ▾ » le referme. Le bouton ❓ rouvre ce guide." }
   ];
   let guideStep = -1;
@@ -10308,7 +10601,7 @@
 
   // ---------- Carte du forum : colonies + mouvements en temps réel ----------
   const FORUM_MAP_OPEN_KEY = "fmz_forum_map_open_v1";
-  const FORUM_MAP_ICONS = { colony: "⛰️", attack: "🐜", convoy: "🪵" };
+  const FORUM_MAP_ICONS = { colony: "⛰️", enemy: "🏴", attack: "🐜", convoy: "🪵" };
   let forumMapTimer = null;
   let forumMapData = { at: 0, players: [], moves: [], unlocated: 0 };
 
@@ -10325,6 +10618,12 @@
     DEFAULT_PLAYERS.forEach((p) => addPlayer(p.name));
     (rosterState.players || []).forEach((p) => addPlayer(p.pseudo));
     ((readMembersAuth() || { names: [] }).names || []).forEach((n) => addPlayer(n));
+    // Ennemis ajoutés par DEADKAT : affichés sur la carte pour suivre les attaques en temps réel
+    getEnemies().forEach((en) => {
+      const k = normalizePseudo(en.name);
+      if (!k || byKey.has(k) || known.has(k)) return;
+      byKey.set(k, { name: en.name, x: en.x, y: en.y, enemy: true });
+    });
 
     const coordOf = (obj, name) => {
       const k = normalizePseudo(name);
@@ -11140,7 +11439,8 @@
       pts.forEach((p) => {
         const X = px(p.x), Y = py(p.y);
         const gl = ctx.createRadialGradient(X, Y, 2, X, Y, 34);
-        gl.addColorStop(0, `rgba(255,200,100,${(0.5 * night).toFixed(3)})`); gl.addColorStop(1, "rgba(255,200,100,0)");
+        const gc = p.enemy ? "255,80,60" : "255,200,100";
+        gl.addColorStop(0, `rgba(${gc},${(0.5 * night).toFixed(3)})`); gl.addColorStop(1, `rgba(${gc},0)`);
         ctx.fillStyle = gl; ctx.fillRect(X - 34, Y - 34, 68, 68);
       });
       ctx.restore();
@@ -11316,6 +11616,30 @@
         ctx.fillStyle = "rgba(250,204,21,.45)"; ctx.strokeStyle = "#ca8a04"; ctx.lineWidth = 2.5;
         ctx.beginPath(); ctx.arc(X, Y, 14, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
       }
+      if (p.enemy) {
+        // ennemi : cercle rouge pulsant + drapeau, plus fort quand une attaque est en route vers lui
+        const k = normalizePseudo(p.name);
+        const targeted = forumMapData.moves.some((m) => m.kind === "attack" && normalizePseudo(m.to.name) === k);
+        const pu = (now % (targeted ? 1100 : 2400)) / (targeted ? 1100 : 2400);
+        ctx.fillStyle = "rgba(220,38,38,.28)"; ctx.strokeStyle = "#991b1b"; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(X, Y, 14, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        ctx.strokeStyle = `rgba(220,38,38,${((targeted ? 0.85 : 0.45) * (1 - pu)).toFixed(3)})`; ctx.lineWidth = targeted ? 2.6 : 1.6;
+        ctx.beginPath(); ctx.arc(X, Y, 14 + pu * (targeted ? 16 : 10), 0, Math.PI * 2); ctx.stroke();
+        ctx.font = "18px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.fillStyle = "#000";
+        ctx.fillText(FORUM_MAP_ICONS.enemy, X, Y);
+        forumMapHit.colonies.push({ name: p.name, k, x: X, y: Y });
+        if (selNames.has(k)) {
+          ctx.strokeStyle = "#fde047"; ctx.lineWidth = 2.6;
+          ctx.beginPath(); ctx.arc(X, Y, 18 + Math.sin(now / 300) * 1.5, 0, Math.PI * 2); ctx.stroke();
+        }
+        ctx.font = "bold 11px sans-serif";
+        const lx = Math.max(34, Math.min(W - 34, X)), ly = Y + 20;
+        ctx.lineJoin = "round"; ctx.lineWidth = 3; ctx.strokeStyle = "rgba(255,255,255,.9)";
+        ctx.strokeText("🎯 " + p.name, lx, ly);
+        ctx.fillStyle = "#991b1b"; ctx.fillText("🎯 " + p.name, lx, ly);
+        return;
+      }
       ctx.font = "20px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
       ctx.fillStyle = "#000";
       ctx.fillText(FORUM_MAP_ICONS.colony, X, Y);
@@ -11427,15 +11751,17 @@
       const nA = mv.filter((m) => m.kind === "attack").length, nC = mv.filter((m) => m.kind === "convoy").length;
       const me = normalizePseudo(getDevUser());
       const hasMe = pl.some((p) => normalizePseudo(p.name) === me);
-      const nOn = pl.filter((p) => { const pr = presenceInfo(p.name); return pr && pr.online; }).length;
-      const sig = [pl.length, nA, nC, forumMapData.unlocated, hasMe ? 1 : 0, nOn, forumMapFilter.attack ? 1 : 0, forumMapFilter.convoy ? 1 : 0, forumMapSel ? forumMapSel.kind + forumMapSel.k : ""].join("|");
+      const nOn = pl.filter((p) => !p.enemy && (() => { const pr = presenceInfo(p.name); return pr && pr.online; })()).length;
+      const nEn = pl.filter((p) => p.enemy).length;
+      const sig = [pl.length, nEn, nA, nC, forumMapData.unlocated, hasMe ? 1 : 0, nOn, forumMapFilter.attack ? 1 : 0, forumMapFilter.convoy ? 1 : 0, forumMapSel ? forumMapSel.kind + forumMapSel.k : ""].join("|");
       if (sig === legendSig) return;
       legendSig = sig;
       const chip = (kind, icon, label, n) => {
         const on = forumMapFilter[kind];
         return `<span data-kind="${kind}" title="Afficher / masquer" style="cursor:pointer;user-select:none;padding:2px 9px;border-radius:11px;border:1px solid #7a5230;background:${on ? "#fdf3d0" : "transparent"};opacity:${on ? 1 : 0.45};${on ? "" : "text-decoration:line-through"}">${icon} ${label} (${n})</span>`;
       };
-      legend.innerHTML = `<span>⛰️ colonies (${pl.length})</span>`
+      legend.innerHTML = `<span>⛰️ colonies (${pl.length - nEn})</span>`
+        + (nEn ? `<span style="color:#991b1b;font-weight:700">🏴 ennemis (${nEn})</span>` : "")
         + (nOn ? `<span>🟢 en ligne (${nOn})</span>` : "")
         + chip("attack", "🐜", "attaques", nA) + chip("convoy", "🪵", "convois", nC)
         + (hasMe ? "<span>🟡 moi</span>" : "")
