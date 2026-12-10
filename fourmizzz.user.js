@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.6.0
+// @version      1.8.0
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.6.0";
+    return "1.3.2";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -265,7 +265,9 @@
       const x = Number(e && e.x), y = Number(e && e.y);
       if (!key || seen.has(key) || !Number.isFinite(x) || !Number.isFinite(y)) return;
       seen.add(key);
-      out.push({ name, x: Math.round(x), y: Math.round(y), addedAt: Number(e.addedAt) || 0, addedBy: String(e.addedBy || "") });
+      const tdc = Math.floor(Number(e.tdc) || 0);
+      out.push({ name, x: Math.round(x), y: Math.round(y), addedAt: Number(e.addedAt) || 0, addedBy: String(e.addedBy || ""),
+        ...(tdc > 0 ? { tdc, tdcAt: Number(e.tdcAt) || 0 } : {}) });
     });
     return out;
   }
@@ -468,7 +470,7 @@
         ? allianceCfg.colonies.filter((c) => c && keys.has(normalizePseudo(c.colony)) && keys.has(normalizePseudo(c.parent)))
         : null;
       if (Object.keys(keepCoords).length !== Object.keys(coords).length || (colonies && colonies.length !== allianceCfg.colonies.length)) {
-        allianceCfg = { colonies, coords: keepCoords, shares: allianceCfg.shares };
+        allianceCfg = { colonies, coords: keepCoords, shares: allianceCfg.shares, enemies: allianceCfg.enemies };
         try { localStorage.setItem(ALLIANCE_CFG_KEY, JSON.stringify(allianceCfg)); } catch (e) {}
       }
 
@@ -1227,6 +1229,8 @@
     if (entry && typeof entry.tdc === "number" && entry.tdc > 0) {
       return Math.floor(entry.tdc);
     }
+    const enemy = getEnemyByName(pseudo);
+    if (enemy && enemy.tdc > 0) return enemy.tdc;
     const stats = readAllianceStats();
     const top = stats && (stats.topPlayers || stats.ranking || stats.items);
     if (Array.isArray(top)) {
@@ -2375,6 +2379,62 @@
 
   function isEnemyAdmin() {
     return samePseudo(getDevUser(), DEFAULT_DEV_USER);
+  }
+
+  // ---------- Import du TDC d'un ennemi quand un joueur consulte sa page profil ----------
+  const ENEMY_TDC_REFRESH_MS = 10 * 60 * 1000;
+  let enemyTdcSent = "";
+
+  function parseProfileTdc(doc) {
+    const zone = doc.getElementById("centre");
+    const m = zone && (zone.textContent || "").match(/Terrain de chasse\s*:?\s*(\d[\d\s\u00a0\u202f]*)cm/i);
+    return m ? parseInt(m[1].replace(/\D/g, ""), 10) : 0;
+  }
+
+  async function addEnemyFromProfile(name) {
+    enemyUiBusy = true;
+    enemyUiMsg = "Lecture de la page profil…";
+    renderGlobalBubble(true);
+    let coords = null;
+    let tdc = 0;
+    try {
+      const r = await fetch(`${window.location.origin}/Membre.php?Pseudo=${encodeURIComponent(name)}`, { credentials: "same-origin" });
+      if (r.ok) {
+        const html = await r.text();
+        coords = parseCoordsFromProfileHtml(html);
+        tdc = parseProfileTdc(new DOMParser().parseFromString(html, "text/html"));
+      }
+    } catch (e) {}
+    enemyUiBusy = false;
+    if (!coords) {
+      enemyUiMsg = "⚠️ Coordonnées introuvables : vérifie le pseudo ou saisis x et y.";
+      renderGlobalBubble(true);
+      return;
+    }
+    await sendEnemyOp({ op: "addEnemy", name, x: coords.x, y: coords.y }, `✅ ${name} ajouté (${coords.x}:${coords.y}).`);
+    if (tdc > 0 && getEnemyByName(name)) {
+      await postAllianceConfig({ op: "enemyTdc", name, tdc }).catch(() => {});
+      renderGlobalBubble(true);
+    }
+  }
+
+  function importEnemyTdcFromProfile() {
+    if (!window.location.pathname.toLowerCase().endsWith("membre.php")) return;
+    let pseudo = "";
+    new URLSearchParams(window.location.search).forEach((v, k) => {
+      if (k.toLowerCase() === "pseudo") pseudo = v;
+    });
+    const enemy = pseudo ? getEnemyByName(pseudo) : null;
+    if (!enemy) return;
+    // Uniquement le contenu central : le cadran du haut affiche TON terrain de chasse, pas celui de l'ennemi
+    const tdc = parseProfileTdc(document);
+    if (!(tdc > 0)) return;
+    const sig = normalizePseudo(enemy.name) + ":" + tdc;
+    if (sig === enemyTdcSent) return;
+    if (enemy.tdc === tdc && Date.now() - Number(enemy.tdcAt || 0) < ENEMY_TDC_REFRESH_MS) return;
+    if (!getStoredToken()) return;
+    enemyTdcSent = sig;
+    postAllianceConfig({ op: "enemyTdc", name: enemy.name, tdc }).catch(() => {});
   }
 
   function getAttacksOnEnemy(enemy, now = Date.now()) {
@@ -8002,7 +8062,8 @@
   function enemiesSig(now) {
     return getEnemies().map((e) => {
       const atk = getAttacksOnEnemy(e, now).map((a) => String(a.sig || a.id) + "@" + a.arrivalAt).join(",");
-      return `${normalizePseudo(e.name)}:${e.x}:${e.y}:${atk}`;
+      const ev = evaluateTargetAttackability(e.name, getDevUser(), now);
+      return `${normalizePseudo(e.name)}:${e.x}:${e.y}:${e.tdc || 0}:${e.tdcAt || 0}:${ev.safeToAttack}:${ev.arrivalRatioPct}:${atk}:${now - Number(e.tdcAt || 0) > ENEMY_TDC_STALE_MS}:${getEnemyAttackerRows(e, now).map((r) => normalizePseudo(r.name) + r.ok + r.pct).join(",")}`;
     }).join(";") + "|" + Object.keys(allianceCfg.coords || {}).length + "|" + enemyUiMsg + "|" + (enemyUiBusy ? 1 : 0);
   }
 
@@ -8027,8 +8088,25 @@
       </div>`;
   }
 
+  const ENEMY_TDC_STALE_MS = 3 * 60 * 60 * 1000;
+  const enemyRowsCache = new Map();
+
+  // Membres avec leur statut 50–300 % : ceux qui peuvent attaquer en premier, puis par temps de trajet
+  function getEnemyAttackerRows(enemy, now) {
+    const key = [enemy.name, enemy.x, enemy.y, enemy.tdc || 0].join("|");
+    const hit = enemyRowsCache.get(key);
+    if (hit && now - hit.at < 15000) return hit.rows;
+    const rank = (v) => (v === true ? 0 : v === false ? 2 : 1);
+    const rows = getEnemyTravelRows(enemy).map((r) => {
+      const ev = evaluateTargetAttackability(enemy.name, r.name, now);
+      return { ...r, ok: ev.safeToAttack, pct: ev.arrivalRatioPct, why: ev.safeReason };
+    }).sort((a, b) => rank(a.ok) - rank(b.ok));
+    enemyRowsCache.set(key, { at: now, rows });
+    return rows;
+  }
+
   function renderEnemyTravelHtml(enemy, now) {
-    const rows = getEnemyTravelRows(enemy);
+    const rows = getEnemyAttackerRows(enemy, now);
     if (!rows.length) return `<div class="fmz-gb-empty">Aucun membre connu (ouvre la page Membres).</div>`;
     const me = normalizePseudo(getDevUser());
     return `<div class="fmz-en-travel">` + rows.map((r) => {
@@ -8037,7 +8115,7 @@
       const timeTxt = r.seconds != null
         ? `<b>${formatDuration(r.seconds)}</b> <span class="fmz-en-eta">→ ${new Date(now + r.seconds * 1000).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}</span>`
         : `<span class="fmz-en-eta">coordonnées inconnues</span>`;
-      return `<div class="fmz-en-tr ${isMe ? "me" : ""}"><span class="fmz-en-tr-n">${pnHtml(r.name)}</span><span class="fmz-en-tr-va">${vaTxt}</span><span class="fmz-en-tr-t">${timeTxt}</span></div>`;
+      return `<div class="fmz-en-tr ${isMe ? "me" : ""}"><span class="fmz-gb-safe-dot ${r.ok === true ? "ok" : r.ok === false ? "no" : "na"}" style="flex:none" title="${esc(r.why || "")}"></span><span class="fmz-en-tr-n">${pnHtml(r.name)}${r.pct != null ? ` <span class="fmz-en-eta">${r.pct}%</span>` : ""}</span><span class="fmz-en-tr-va">${vaTxt}</span><span class="fmz-en-tr-t">${timeTxt}</span></div>`;
     }).join("") + `</div><div class="fmz-gb-sub">Temps d'attaque si lancée maintenant (→ heure d'arrivée), calculé avec la vitesse d'attaque de chaque membre.</div>`;
   }
 
@@ -8057,8 +8135,8 @@
           <div class="fmz-gb-sub" style="margin-top:0">➕ Ajouter un ennemi <span style="opacity:.7">(réservé à ${esc(DEFAULT_DEV_USER)})</span></div>
           <div class="fmz-en-add-row">
             <input id="fmz-en-name" class="fmz-gb-account-input" type="text" maxlength="40" placeholder="Pseudo" autocomplete="off" value="${esc(enemyDraft.name)}">
-            <input id="fmz-en-x" class="fmz-gb-account-input fmz-en-c" type="number" min="0" max="1000" step="1" placeholder="x" value="${esc(enemyDraft.x)}">
-            <input id="fmz-en-y" class="fmz-gb-account-input fmz-en-c" type="number" min="0" max="1000" step="1" placeholder="y" value="${esc(enemyDraft.y)}">
+            <input id="fmz-en-x" class="fmz-gb-account-input fmz-en-c" type="number" min="0" max="1000" step="1" placeholder="x (auto)" value="${esc(enemyDraft.x)}">
+            <input id="fmz-en-y" class="fmz-gb-account-input fmz-en-c" type="number" min="0" max="1000" step="1" placeholder="y (auto)" value="${esc(enemyDraft.y)}">
             <button id="fmz-en-add-btn" class="fmz-gb-btn primary" type="button" ${enemyUiBusy ? "disabled" : ""}>Ajouter</button>
           </div>
         </div>`;
@@ -8074,13 +8152,33 @@
       const atkHtml = atks.length
         ? atks.map((a) => renderEnemyAttackCardHtml(a, now)).join("")
         : `<div class="fmz-gb-empty">Aucune attaque en cours sur ${esc(en.name)}.</div>`;
+      const ev = evaluateTargetAttackability(en.name, devUser, now);
+      const dotClass = ev.safeToAttack === true ? "ok" : (ev.safeToAttack === false ? "no" : "na");
+      const dotTitle = !en.tdc ? "TDC inconnu : consulte sa page profil" : (ev.safeReason || "Vérification impossible");
+      const dotHtml = `<span class="fmz-gb-safe-dot ${dotClass}" style="display:inline-block;vertical-align:middle;margin-right:5px" aria-label="${esc(dotTitle)}" title="${esc(dotTitle)}"></span>`;
+      const tdcHtml = en.tdc
+        ? `<b>${formatNumber(en.tdc)}</b> cm²${en.tdcAt ? ` <span style="opacity:.7">(relevé ${esc(stockAgoLabel(en.tdcAt, now))})</span>` : ""}`
+        : `<span style="opacity:.7">inconnu (consulte sa page profil)</span>`;
+      const stale = !!en.tdc && now - Number(en.tdcAt || 0) > ENEMY_TDC_STALE_MS;
+      const profileLink = `<a class="fmz-gb-link" href="/Membre.php?Pseudo=${encodeURIComponent(en.name)}">Actualiser sur son profil ›</a>`;
+      const staleHtml = stale
+        ? `<div class="fmz-gb-sub" style="color:#fb923c">⚠️ TDC relevé il y a plus de 3 h, bulles peu fiables. ${profileLink}</div>`
+        : (!en.tdc ? `<div class="fmz-gb-sub">${profileLink}</div>` : "");
+      const rangeHtml = ev.arrivalAttackable === true && ev.safeToAttack === true
+        ? `<b style="color:#6ee7b7">✓ Attaquable</b> (${ev.arrivalRatioPct}% à l'arrivée)`
+        : ev.safeToAttack === false
+          ? `<b style="color:#fca5a5">✕ Non attaquable</b> (${ev.ratioPct}% maintenant, ${ev.arrivalRatioPct != null ? ev.arrivalRatioPct + "%" : "?"} à l'arrivée)`
+          : `<span style="opacity:.7">${esc(!en.tdc ? "TDC inconnu" : ev.arrivalReason)}</span>`;
       const body = `
-        <div class="fmz-gb-sub" style="margin-top:0">📍 Coordonnées : <b>${en.x} : ${en.y}</b>${en.addedBy ? ` · ajouté par ${esc(en.addedBy)}` : ""}</div>
+        <div class="fmz-gb-sub" style="margin-top:0">🌿 TDC : ${tdcHtml}</div>
+        <div class="fmz-gb-sub">${dotHtml}${rangeHtml}</div>
+        ${staleHtml}
+        <div class="fmz-gb-sub">📍 Coordonnées : <b>${en.x} : ${en.y}</b>${en.addedBy ? ` · ajouté par ${esc(en.addedBy)}` : ""}</div>
         <div class="fmz-en-h">⚔️ Attaques en cours (${atks.length})</div>
         ${atkHtml}
-        ${renderSectionBlock("en_tr_" + k, "⏱️ Temps de trajet de l'alliance", "", renderEnemyTravelHtml(en, now), "in", !!collapsedMap["en_tr_" + k])}
+        ${renderSectionBlock("en_tr_" + k, "⚔️ Qui peut attaquer", `${getEnemyAttackerRows(en, now).filter((r) => r.ok === true).length} 🟢`, renderEnemyTravelHtml(en, now), "in", !!collapsedMap["en_tr_" + k])}
         ${admin ? `<div class="fmz-en-del-row"><button class="fmz-gb-btn" type="button" data-en-del="${esc(en.name)}">🗑️ Retirer ${esc(en.name)}</button></div>` : ""}`;
-      h += renderSectionBlock("en_" + k, `🎯 ${esc(en.name)} <span style="opacity:.7;font-weight:400">(${en.x}:${en.y})</span>`, atks.length ? `⚔️ ${atks.length}` : "0", body, atks.length ? "danger" : "", !!collapsedMap["en_" + k]);
+      h += renderSectionBlock("en_" + k, `${dotHtml}${stale ? "⚠️ " : ""}${esc(en.name)} <span style="opacity:.7;font-weight:400">(${en.x}:${en.y})</span>`, atks.length ? `⚔️ ${atks.length}` : "0", body, atks.length ? "danger" : "", !!collapsedMap["en_" + k]);
     });
     h += `<div class="fmz-gb-sub">Les ennemis apparaissent aussi sur la carte de l'alliance (forum), avec les attaques en temps réel.</div>`;
     return h;
@@ -8118,6 +8216,8 @@
     const fail = (m) => { enemyUiMsg = "⚠️ " + m; renderGlobalBubble(true); };
     if (!name || name.length < 2) return fail("Indique le pseudo de l'ennemi.");
     if (getKnownAllianceKeys().has(normalizePseudo(name))) return fail("Ce joueur fait partie de l'alliance.");
+    if (enemyUiBusy) return;
+    if (xEl && yEl && xEl.value === "" && yEl.value === "") { addEnemyFromProfile(name); return; }
     if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x > 1000 || y > 1000) return fail("Coordonnées invalides (nombres entiers x et y).");
     const existed = !!getEnemyByName(name);
     sendEnemyOp({ op: "addEnemy", name, x, y }, existed ? `✅ Coordonnées de ${name} mises à jour.` : `✅ ${name} ajouté aux ennemis.`);
@@ -11832,6 +11932,7 @@
       try { setupForumMap(); } catch (e) {}
     }
     scrapeAllianceMembersTdc();
+    try { importEnemyTdcFromProfile(); } catch (e) {}
     applyMemberRanks();
     try { setupMembersOrdersBox(); } catch (e) {}
     try { recordAllianceHistory(); } catch (e) {}
