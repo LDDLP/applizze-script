@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.8.3
+// @version      1.8.4
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.8.3";
+    return "1.8.4";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -2002,7 +2002,7 @@
     let total = 0;
     let rowsFound = 0;
     document.querySelectorAll("tr").forEach((tr) => {
-      if (tr.closest("#fmz-gb-root, #fmz-gb-left-dock")) return;
+      if (tr.closest(".fmz-inline, #fmz-gb-root, #fmz-gb-left-dock")) return;
       const first = tr.querySelector("td, th");
       if (!first || !ATTACK_UNIT_LABELS.includes(foldName(first.textContent))) return;
       rowsFound += 1;
@@ -2017,7 +2017,7 @@
       .find((el) => /attaquer/i.test(String(el.value || el.textContent || "")));
     const scope = (attackButton && (attackButton.closest("form") || (attackButton.parentElement && attackButton.parentElement.parentElement))) || document;
     return Array.from(scope.querySelectorAll("input[type='text'], input[type='number'], input:not([type])"))
-      .filter((el) => !el.disabled && el.offsetParent !== null && !el.closest("#fmz-gb-root"))
+      .filter((el) => !el.disabled && el.offsetParent !== null && !el.closest(".fmz-inline, #fmz-gb-root"))
       .reduce((sum, el) => sum + (parseFrInt(el.value) || 0), 0);
   }
 
@@ -2071,7 +2071,7 @@
 
     // ---- Remplissage automatique de l'armée avec le max récupérable + bouton 50 % ----
     const unitRows = () => Array.from(document.querySelectorAll("tr")).filter((tr) => {
-      if (tr.closest("#fmz-gb-root, #fmz-gb-left-dock")) return false;
+      if (tr.closest(".fmz-inline, #fmz-gb-root, #fmz-gb-left-dock")) return false;
       const first = tr.querySelector("td, th");
       return first && ATTACK_UNIT_LABELS.includes(foldName(first.textContent)) && tr.querySelector("input");
     });
@@ -4201,7 +4201,7 @@
     const doc = rootDoc || document;
     if (!rootDoc && (!document.body || !isMembersPageView())) return;
     const tables = Array.from(doc.querySelectorAll("table")).filter(
-      (tbl) => !(tbl.closest && (tbl.closest("#fmz-gb-root") || tbl.closest("#fmz-gb-left-dock"))) && memberTableCols(tbl)
+      (tbl) => !(tbl.closest && (tbl.closest(".fmz-inline, #fmz-gb-root") || tbl.closest("#fmz-gb-left-dock"))) && memberTableCols(tbl)
     );
     if (!tables.length) return;
     const sig = tables.map((t) => t.textContent || "").join("||");
@@ -4264,7 +4264,7 @@
     };
     // Seuls les tableaux de membres comptent (les autres tableaux de la page peuvent changer en continu)
     const tables = Array.from(doc.querySelectorAll("table")).filter(
-      (tbl) => !(tbl.closest && (tbl.closest("#fmz-gb-root") || tbl.closest("#fmz-gb-left-dock"))) && isMembersTable(tbl)
+      (tbl) => !(tbl.closest && (tbl.closest(".fmz-inline, #fmz-gb-root") || tbl.closest("#fmz-gb-left-dock"))) && isMembersTable(tbl)
     );
     if (!tables.length) return 0;
     const currentSig = tables.map((t) => (t.innerText || "").trim()).join("||");
@@ -5199,7 +5199,7 @@
 
   function findHuntAreaInput() {
     const inputs = Array.from(document.querySelectorAll("input[type='text'], input[type='number'], input:not([type])"))
-      .filter((el) => !(el.closest && (el.closest("#fmz-gb-root") || el.closest("#fmz-gb-left-dock"))));
+      .filter((el) => !(el.closest && (el.closest(".fmz-inline, #fmz-gb-root") || el.closest("#fmz-gb-left-dock"))));
     for (const inp of inputs) {
       const ctx = ((inp.parentElement && inp.parentElement.innerText) || "") + " " + (inp.name || "") + " " + (inp.id || "");
       if (/cm(?:²|2)|terrain|superficie/i.test(ctx)) return inp;
@@ -5318,7 +5318,7 @@
       (e) => {
         const btn = e.target && e.target.closest ? e.target.closest("input[type='submit'], button") : null;
         if (!btn) return;
-        if (btn.closest && (btn.closest("#fmz-gb-root") || btn.closest("#fmz-gb-left-dock"))) return;
+        if (btn.closest && (btn.closest(".fmz-inline, #fmz-gb-root") || btn.closest("#fmz-gb-left-dock"))) return;
         const label = ((btn.value || btn.innerText || "")).trim();
         if (/lancer\s+la\s+chasse/i.test(label)) {
           handleLaunchAttempt(e);
@@ -5527,7 +5527,7 @@
     // Lieu visé
     let targetKind = "";
     const sel = Array.from(document.querySelectorAll("select")).find((el) => {
-      if (el.closest && (el.closest("#fmz-gb-root") || el.closest("#fmz-gb-left-dock"))) return false;
+      if (el.closest && (el.closest(".fmz-inline, #fmz-gb-root") || el.closest("#fmz-gb-left-dock"))) return false;
       return Array.from(el.options).some((o) => /terrain|fourmili|d[oô]me/i.test(o.textContent || ""));
     });
     if (sel && sel.selectedIndex >= 0) {
@@ -5540,7 +5540,7 @@
     // Armée envoyée (champs de la colonne « Armée »)
     const troops = [];
     document.querySelectorAll("tr").forEach((tr) => {
-      if (tr.closest && (tr.closest("#fmz-gb-root") || tr.closest("#fmz-gb-left-dock"))) return;
+      if (tr.closest && (tr.closest(".fmz-inline, #fmz-gb-root") || tr.closest("#fmz-gb-left-dock"))) return;
       const input = tr.querySelector("input[type=text], input[type=number], input:not([type])");
       const first = tr.cells && tr.cells[0];
       if (!input || !first) return;
@@ -5914,7 +5914,7 @@
     const swaps = [];
     try {
       document.body.querySelectorAll("img").forEach((img) => {
-        if (!img.parentNode || (img.closest && img.closest("#fmz-gb-root, #fmz-gb-left-dock"))) return;
+        if (!img.parentNode || (img.closest && img.closest(".fmz-inline, #fmz-gb-root, #fmz-gb-left-dock"))) return;
         const tok = resourceTokenFromImg(img);
         if (!tok) return;
         const t = document.createTextNode(` ${tok} `);
@@ -6066,7 +6066,7 @@
     if (!IS_COMMERCE) return { filledCount: 0, totalVisibleFields: 0 };
 
     const isVisibleField = (el) => {
-      if (!el || (el.closest && (el.closest("#fmz-gb-root") || el.closest("#fmz-gb-left-dock")))) return false;
+      if (!el || (el.closest && (el.closest(".fmz-inline, #fmz-gb-root") || el.closest("#fmz-gb-left-dock")))) return false;
       const type = String(el.type || "").toLowerCase();
       if (["hidden", "submit", "button", "checkbox", "radio", "reset", "file", "image"].includes(type)) {
         return false;
@@ -6248,7 +6248,7 @@
     let best = null;
     document.querySelectorAll("li, div, span, td, p, a").forEach((el) => {
       if (el === inputEl || el.contains(inputEl)) return;
-      if (el.closest("#fmz-gb-root, #fmz-gb-left-dock, #fmz-gb-guide")) return;
+      if (el.closest(".fmz-inline, #fmz-gb-root, #fmz-gb-left-dock, #fmz-gb-guide")) return;
       if (el.children.length > 3 || foldName(el.textContent) !== want) return;
       const r = el.getBoundingClientRect();
       if (!(r.width > 0 && r.height > 0)) return;
@@ -9676,10 +9676,10 @@
       isStatsBubbleOpen() || isPlayersBubbleOpen();
     if (!anyOpen) return;
     const path = typeof e.composedPath === "function" ? e.composedPath() : [];
-    const isOwnUi = (el) => el && el.id && (el.id === "fmz-gb-root" || el.id === "fmz-gb-left-dock" || el.id === "fmz-gb-auth" || el.id === "fmz-gb-guide");
+    const isOwnUi = (el) => el && el.id && (el.id === "fmz-gb-root" || el.id === "fmz-gb-left-dock" || el.id === "fmz-gb-auth" || el.id === "fmz-gb-guide" || String(el.id).startsWith("fmz-inline"));
     let inside = path.some(isOwnUi);
     if (!inside && !path.length && e.target && e.target.closest) {
-      inside = !!e.target.closest("#fmz-gb-root, #fmz-gb-left-dock, #fmz-gb-guide");
+      inside = !!e.target.closest(".fmz-inline, #fmz-gb-root, #fmz-gb-left-dock, #fmz-gb-guide");
     }
     if (inside) return;
     setGlobalBubbleOpen(false);
@@ -10266,7 +10266,7 @@
   // Ou placer le bouton : juste au-dessus du premier cadre de la page Ressources (celui des recoltes)
   function findProdAnchor() {
     const body = document.body;
-    const skip = (el) => !el || !el.closest || el.closest("#fmz-gb-root, #fmz-gb-left-dock, #" + PROD_BOX_ID);
+    const skip = (el) => !el || !el.closest || el.closest(".fmz-inline, #fmz-gb-root, #fmz-gb-left-dock, #" + PROD_BOX_ID);
     const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
     let aEl = null;
     let bEl = null;
@@ -10729,79 +10729,73 @@
       + section("✅ Livraison terminée", done.length, "<th>Donneur</th><th>Receveur</th><th>Montant</th><th>Arrivée</th>", doneRows, "Aucune livraison terminée récemment.");
   }
 
-  // ---------- Page Convois : tes ordres à livrer, avec préremplissage du formulaire ----------
-  const cvBoxBlocked = {};
+  // ---------- Cadrans intégrés dans les pages du jeu (même habillage que les menus du script) ----------
+  function inlineCard(id, anchor, html, extraClass) {
+    let wrap = document.getElementById(id);
+    if (!wrap) {
+      wrap = document.createElement("div");
+      wrap.id = id;
+      wrap.className = "fmz-inline";
+      wrap.style.cssText = "clear:both;margin:12px auto;max-width:560px;text-align:left;font-family:system-ui,-apple-system,Roboto,Arial,sans-serif;font-size:12px;line-height:1.35;color:#e2e8f0";
+      wrap.innerHTML = `<style>.fmz-inline *{box-sizing:border-box}.fmz-inline [id$="-close"]{display:none!important}</style><div id="fmz-gb-card" class="fmz-gb-card ${extraClass}" style="position:static!important;width:100%!important;max-width:none!important;max-height:none!important;overflow:visible!important"></div>`;
+      anchor.parentNode.insertBefore(wrap, anchor.nextSibling);
+    }
+    const card = wrap.lastElementChild;
+    const typing = card.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
+    if (!typing && wrap.fmzHtml !== html) {
+      wrap.fmzHtml = html;
+      card.innerHTML = html;
+    }
+  }
+
   function setupCommerceOrdersBox() {
     if (!IS_COMMERCE || !document.body) return;
     const launch = Array.from(document.querySelectorAll('input[type="submit"], input[type="button"], button'))
       .find((el) => /lancer le convoi/i.test(el.value || el.textContent || ""));
     const anchor = launch && (launch.closest("form") || launch.closest("table"));
     if (!anchor) return;
-    let el = document.getElementById("fmz-cv-orders");
-    if (!el) {
-      el = document.createElement("div");
-      el.id = "fmz-cv-orders";
-      el.style.cssText = "margin:12px auto;max-width:520px;padding:10px;border:1px solid #7a5230;border-radius:6px;text-align:left;color:#000";
-      anchor.parentNode.insertBefore(el, anchor.nextSibling);
-      el.addEventListener("click", (e) => {
-        const btn = e.target.closest("[data-cvbox]");
-        if (!btn) return;
-        e.preventDefault();
-        const id = btn.getAttribute("data-cvbox");
-        const input = el.querySelector(`[data-cvqty="${CSS.escape(id)}"]`);
-        const res = prepareOrderDelivery({ orderId: id, rawWood: input.value, rawApples: 0, force: btn.hasAttribute("data-force") });
-        if (res.ok) delete cvBoxBlocked[id];
-        else cvBoxBlocked[id] = { message: res.message, wood: input.value, blocked: res.blocked };
-        el.dataset.sig = "";
-        setupCommerceOrdersBox();
-      });
-    }
     const now = Date.now();
-    const orders = sortOrdersByTravel(getOrdersToDeliver(getDevUser()));
-    const sig = JSON.stringify([convoyOrdersSig(now), Math.floor(now / 60000), getDevUser(), cvBoxBlocked]);
-    // Ne pas écraser une quantité en cours de saisie
-    if (el.dataset.sig === sig || (el.dataset.sig && el.contains(document.activeElement) && document.activeElement.tagName === "INPUT")) return;
-    el.dataset.sig = sig;
-    el.innerHTML = `<b style="color:#b91c1c">🚚 Tes ordres de convoi</b>` + (orders.length ? orders.map((o) => {
-      const rem = orderRemaining(o);
-      const blk = cvBoxBlocked[o.id];
-      const state = getOrderState(o, now);
-      const late = state.state === "late" ? ` · ⚠️ retard de ${formatDuration(Math.floor(state.lateMs / 1000))}` : "";
-      const btn = (label, extra) => `<button type="button" data-cvbox="${esc(o.id)}" ${extra} style="padding:6px 10px">${label}</button>`;
-      return `<div style="border-top:1px solid #7a5230;margin-top:8px;padding-top:8px">
-        ${isOrderGiver(o, getDevUser()) ? "" : `${esc(playerDisplayName(o.from))} `}→ <b>${esc(playerDisplayName(o.to))}</b> · reste <b>${formatNumber(rem)}</b> bois${late}<br>
-        <input type="number" min="0" max="${rem}" data-cvqty="${esc(o.id)}" value="${esc(blk ? blk.wood : rem)}" style="width:110px"> ${btn("Préparer le convoi", "")}
-        ${blk ? `<div style="color:#b91c1c">${esc(blk.message)}</div>${blk.blocked ? btn("⚠️ Remplir quand même", "data-force") : ""}` : ""}
-      </div>`;
-    }).join("") : `<div>Aucun ordre à livrer.</div>`);
+    const me = getDevUser();
+    const orders = sortOrdersByTravel(getOrdersToDeliver(me));
+    const list = orders.length ? orders.map((o) => renderOrderCardHtml(o, me, now)).join("") : `<div class="fmz-gb-empty">Aucune livraison à effectuer.</div>`;
+    injectGlobalBubbleStyles();
+    inlineCard("fmz-inline-convoys", anchor, renderSectionBlock("cv_give", "📤 Mes livraisons à effectuer", orders.length, list, "out", !!getCollapsedSections().cv_give), "");
   }
 
-  // ---------- Profil d'un joueur de l'alliance : ouvre sa page « Joueur » par-dessus ----------
-  let profilePanelDone = false;
-  function openAllyProfilePanel() {
-    if (profilePanelDone || !window.location.pathname.toLowerCase().endsWith("membre.php")) return;
+  let profileKeyShown = "";
+  function setupAllyProfileCard() {
+    if (!window.location.pathname.toLowerCase().endsWith("membre.php")) return;
     let pseudo = "";
     new URLSearchParams(window.location.search).forEach((v, k) => {
       if (k.toLowerCase() === "pseudo") pseudo = v;
     });
     const key = normalizePseudo(pseudo);
     if (!key || !getKnownAllianceKeys().has(key)) return;
-    profilePanelDone = true;
-    const wasOpen = isPlayersBubbleOpen();
-    selectedPlayerKey = key;
-    setPlayersBubbleOpen(true);
-    // En quittant la page, le panneau ne reste pas ouvert sur les autres pages
-    if (!wasOpen) window.addEventListener("pagehide", () => setPlayersBubbleOpen(false));
-    renderGlobalBubble(true);
+    // Ancre : le cadre « Action » du profil (le plus grand parent qui ne contient pas « Informations »)
+    let anchor = Array.from(document.querySelectorAll("a")).find((el) => !el.closest(".fmz-inline, #fmz-gb-root, #fmz-gb-left-dock") && /envoyer un (message|convoi)/i.test(el.textContent || ""));
+    while (anchor && anchor.parentElement && anchor.parentElement !== document.body && !/Informations/.test(anchor.parentElement.textContent)) anchor = anchor.parentElement;
+    if (!anchor) return;
+    if (profileKeyShown !== key) {
+      profileKeyShown = key;
+      selectedPlayerKey = key;
+    }
+    injectGlobalBubbleStyles();
+    inlineCard("fmz-inline-player", anchor, renderPlayersPageHtml(getDevUser(), Date.now()), "");
   }
-  setInterval(() => {
-    try { setupCommerceOrdersBox(); openAllyProfilePanel(); } catch (e) {}
-  }, 1500);
+
+  function refreshInlineCards() {
+    try { setupCommerceOrdersBox(); } catch (e) { console.warn("[fmz] cadran convois", e); }
+    try { setupAllyProfileCard(); } catch (e) { console.warn("[fmz] cadran joueur", e); }
+  }
+  setInterval(refreshInlineCards, 1500);
+  document.addEventListener("click", (e) => {
+    if (e.target.closest && e.target.closest(".fmz-inline")) setTimeout(refreshInlineCards, 80);
+  });
 
   function setupMembersOrdersBox() {
     if (!document.body || !isMembersPageView() || !isOwnMembersUrl()) return;
     const tables = Array.from(document.querySelectorAll("table")).filter(
-      (tbl) => !(tbl.closest && tbl.closest("#fmz-gb-root, #fmz-gb-left-dock, #" + MO_BOX_ID)) && memberTableCols(tbl)
+      (tbl) => !(tbl.closest && tbl.closest(".fmz-inline, #fmz-gb-root, #fmz-gb-left-dock, #" + MO_BOX_ID)) && memberTableCols(tbl)
     );
     if (!tables.length) return;
     const anchor = tables[tables.length - 1];
