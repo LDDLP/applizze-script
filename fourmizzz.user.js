@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.8.2
+// @version      1.8.3
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.8.2";
+    return "1.8.3";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -10728,6 +10728,75 @@
       + section("🚚 Ordres en cours de livraison", proc.length, "<th>Donneur</th><th>Receveur</th><th>En route</th><th>Arrivée</th>", procRows, "Aucun ordre en cours de livraison.")
       + section("✅ Livraison terminée", done.length, "<th>Donneur</th><th>Receveur</th><th>Montant</th><th>Arrivée</th>", doneRows, "Aucune livraison terminée récemment.");
   }
+
+  // ---------- Page Convois : tes ordres à livrer, avec préremplissage du formulaire ----------
+  const cvBoxBlocked = {};
+  function setupCommerceOrdersBox() {
+    if (!IS_COMMERCE || !document.body) return;
+    const launch = Array.from(document.querySelectorAll('input[type="submit"], input[type="button"], button'))
+      .find((el) => /lancer le convoi/i.test(el.value || el.textContent || ""));
+    const anchor = launch && (launch.closest("form") || launch.closest("table"));
+    if (!anchor) return;
+    let el = document.getElementById("fmz-cv-orders");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "fmz-cv-orders";
+      el.style.cssText = "margin:12px auto;max-width:520px;padding:10px;border:1px solid #7a5230;border-radius:6px;text-align:left;color:#000";
+      anchor.parentNode.insertBefore(el, anchor.nextSibling);
+      el.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-cvbox]");
+        if (!btn) return;
+        e.preventDefault();
+        const id = btn.getAttribute("data-cvbox");
+        const input = el.querySelector(`[data-cvqty="${CSS.escape(id)}"]`);
+        const res = prepareOrderDelivery({ orderId: id, rawWood: input.value, rawApples: 0, force: btn.hasAttribute("data-force") });
+        if (res.ok) delete cvBoxBlocked[id];
+        else cvBoxBlocked[id] = { message: res.message, wood: input.value, blocked: res.blocked };
+        el.dataset.sig = "";
+        setupCommerceOrdersBox();
+      });
+    }
+    const now = Date.now();
+    const orders = sortOrdersByTravel(getOrdersToDeliver(getDevUser()));
+    const sig = JSON.stringify([convoyOrdersSig(now), Math.floor(now / 60000), getDevUser(), cvBoxBlocked]);
+    // Ne pas écraser une quantité en cours de saisie
+    if (el.dataset.sig === sig || (el.dataset.sig && el.contains(document.activeElement) && document.activeElement.tagName === "INPUT")) return;
+    el.dataset.sig = sig;
+    el.innerHTML = `<b style="color:#b91c1c">🚚 Tes ordres de convoi</b>` + (orders.length ? orders.map((o) => {
+      const rem = orderRemaining(o);
+      const blk = cvBoxBlocked[o.id];
+      const state = getOrderState(o, now);
+      const late = state.state === "late" ? ` · ⚠️ retard de ${formatDuration(Math.floor(state.lateMs / 1000))}` : "";
+      const btn = (label, extra) => `<button type="button" data-cvbox="${esc(o.id)}" ${extra} style="padding:6px 10px">${label}</button>`;
+      return `<div style="border-top:1px solid #7a5230;margin-top:8px;padding-top:8px">
+        ${isOrderGiver(o, getDevUser()) ? "" : `${esc(playerDisplayName(o.from))} `}→ <b>${esc(playerDisplayName(o.to))}</b> · reste <b>${formatNumber(rem)}</b> bois${late}<br>
+        <input type="number" min="0" max="${rem}" data-cvqty="${esc(o.id)}" value="${esc(blk ? blk.wood : rem)}" style="width:110px"> ${btn("Préparer le convoi", "")}
+        ${blk ? `<div style="color:#b91c1c">${esc(blk.message)}</div>${blk.blocked ? btn("⚠️ Remplir quand même", "data-force") : ""}` : ""}
+      </div>`;
+    }).join("") : `<div>Aucun ordre à livrer.</div>`);
+  }
+
+  // ---------- Profil d'un joueur de l'alliance : ouvre sa page « Joueur » par-dessus ----------
+  let profilePanelDone = false;
+  function openAllyProfilePanel() {
+    if (profilePanelDone || !window.location.pathname.toLowerCase().endsWith("membre.php")) return;
+    let pseudo = "";
+    new URLSearchParams(window.location.search).forEach((v, k) => {
+      if (k.toLowerCase() === "pseudo") pseudo = v;
+    });
+    const key = normalizePseudo(pseudo);
+    if (!key || !getKnownAllianceKeys().has(key)) return;
+    profilePanelDone = true;
+    const wasOpen = isPlayersBubbleOpen();
+    selectedPlayerKey = key;
+    setPlayersBubbleOpen(true);
+    // En quittant la page, le panneau ne reste pas ouvert sur les autres pages
+    if (!wasOpen) window.addEventListener("pagehide", () => setPlayersBubbleOpen(false));
+    renderGlobalBubble(true);
+  }
+  setInterval(() => {
+    try { setupCommerceOrdersBox(); openAllyProfilePanel(); } catch (e) {}
+  }, 1500);
 
   function setupMembersOrdersBox() {
     if (!document.body || !isMembersPageView() || !isOwnMembersUrl()) return;
