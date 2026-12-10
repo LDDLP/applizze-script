@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.8.0
+// @version      1.8.1
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.3.2";
+    return "1.8.1";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -2387,8 +2387,24 @@
 
   function parseProfileTdc(doc) {
     const zone = doc.getElementById("centre");
+    // 1) Ancien format : « Terrain de chasse : 12 345 cm² »
     const m = zone && (zone.textContent || "").match(/Terrain de chasse\s*:?\s*(\d[\d\s\u00a0\u202f]*)cm/i);
-    return m ? parseInt(m[1].replace(/\D/g, ""), 10) : 0;
+    if (m) {
+      const v = parseInt(m[1].replace(/\D/g, ""), 10);
+      if (v > 0) return v;
+    }
+    // 2) Page Membre.php actuelle : tableau des scores, ligne « Terrain | 109 028 | 982 » (score = TDC)
+    const rows = Array.from((zone || doc).querySelectorAll("tr"));
+    for (const tr of rows) {
+      if (tr.closest && tr.closest("[id^='fmz'],[class*='fmz']")) continue; // ignore l'UI du script
+      const cells = Array.from(tr.children).filter((c) => /^t[dh]$/i.test(c.tagName));
+      if (cells.length < 2) continue;
+      const label = (cells[0].textContent || "").replace(/[\u00a0\u202f\s]+/g, " ").trim();
+      if (!/^Terrain\s*:?$/i.test(label)) continue;
+      const v = parseInt((cells[1].textContent || "").replace(/\D/g, ""), 10);
+      if (v > 0) return v;
+    }
+    return 0;
   }
 
   async function addEnemyFromProfile(name) {
