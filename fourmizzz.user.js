@@ -1920,7 +1920,7 @@
           const col = r.gain >= 0 ? "#34d399" : "#f87171";
           return `
             <div class="fmz-ap-row">
-              <div class="fmz-ap-label"><span>${idx + 1}. ${pnHtml(r.name)}</span><b style="color:${col}">${fmtSignedNum(r.gain)} cm² <span style="color:#94a3b8;font-weight:400">(${fmtSignedPct(r.pct)})</span></b></div>
+              <div class="fmz-ap-label"><span>${idx + 1}. ${pnLinkHtml(r.name)}</span><b style="color:${col}">${fmtSignedNum(r.gain)} cm² <span style="color:#94a3b8;font-weight:400">(${fmtSignedPct(r.pct)})</span></b></div>
               <div class="fmz-ap-track"><div class="fmz-ap-bar" style="width:${w}%;background:${col}"></div></div>
             </div>`;
         }).join("")
@@ -1964,7 +1964,7 @@
           const pct = Math.max(3, Math.round((r.value / max) * 100));
           return `
             <div class="fmz-ap-row">
-              <div class="fmz-ap-label"><span>${idx + 1}. ${pnHtml(r.name)}</span><b>${formatNumber(r.value)}${tab.unit}</b></div>
+              <div class="fmz-ap-label"><span>${idx + 1}. ${pnLinkHtml(r.name)}</span><b>${formatNumber(r.value)}${tab.unit}</b></div>
               <div class="fmz-ap-track"><div class="fmz-ap-bar" style="width:${pct}%;background:${tab.color}"></div></div>
             </div>`;
         }).join("");
@@ -4141,6 +4141,20 @@
     return `<span class="fmz-rk fmz-rk-${r.t}" title="${esc(label)}">${esc(rankBadgeText(r))} ${esc(name)}</span>`;
   }
 
+  // Un joueur de l'alliance (ou un ennemi enregistré) peut ouvrir sa page joueur
+  function isLinkablePlayer(name) {
+    const k = normalizePseudo(name);
+    if (!k) return false;
+    return getKnownAllianceKeys().has(k) || !!getEnemyByName(name);
+  }
+
+  // Pseudo cliquable : un clic ouvre la page joueur (voir handleGlobalBubbleClick)
+  function pnLinkHtml(name) {
+    const inner = pnHtml(name);
+    if (!isLinkablePlayer(name)) return inner;
+    return `<span class="fmz-pl-link" data-open-player="${esc(playerDisplayName(name))}" title="Ouvrir la page joueur">${inner}</span>`;
+  }
+
   function memberTableCols(tbl) {
     const rows = Array.from(tbl.rows || []);
     if (rows.length < 2) return null;
@@ -4965,7 +4979,7 @@
 
   // Ligne « place chez le destinataire » d'une carte d'ordre
   function orderRoomHtml(o, wantWood, now) {
-    const to = pnHtml(playerDisplayName(o.to));
+    const to = pnLinkHtml(playerDisplayName(o.to));
     const r = roomForWood(o.to, now);
     if (!r.known) return `<div class="fmz-gb-sub">📦 Place chez ${to} : inconnue</div>`;
     const need = Math.max(0, Number(wantWood) || 0);
@@ -7178,18 +7192,18 @@
 
   function formatTdcChangeBadge(label, beforeVal, afterVal, deltaVal) {
     if (beforeVal == null || beforeVal <= 0) {
-      return `<span class="fmz-gb-tdc-delta fmz-gb-tdc-flat">${pnHtml(label)} : ?</span>`;
+      return `<span class="fmz-gb-tdc-delta fmz-gb-tdc-flat">${pnLinkHtml(label)} : ?</span>`;
     }
     const cleanAfter = afterVal != null ? afterVal : beforeVal;
     const rawDelta = deltaVal !== undefined && deltaVal !== null ? deltaVal : (cleanAfter - beforeVal);
     if (rawDelta === 0 || beforeVal === cleanAfter) {
-      return `<span class="fmz-gb-tdc-delta fmz-gb-tdc-flat">${pnHtml(label)} : ${formatNumber(beforeVal)} (0)</span>`;
+      return `<span class="fmz-gb-tdc-delta fmz-gb-tdc-flat">${pnLinkHtml(label)} : ${formatNumber(beforeVal)} (0)</span>`;
     }
     const isGain = rawDelta > 0;
     const cls = isGain ? "fmz-gb-tdc-up" : "fmz-gb-tdc-down";
     const sign = isGain ? "+" : "-";
     const diffAbs = Math.abs(rawDelta);
-    return `<span class="fmz-gb-tdc-delta ${cls}">${pnHtml(label)} : ${formatNumber(beforeVal)} → ${formatNumber(cleanAfter)} (${sign}${formatNumber(diffAbs)})</span>`;
+    return `<span class="fmz-gb-tdc-delta ${cls}">${pnLinkHtml(label)} : ${formatNumber(beforeVal)} → ${formatNumber(cleanAfter)} (${sign}${formatNumber(diffAbs)})</span>`;
   }
 
   function injectGlobalBubbleStyles() {
@@ -7634,6 +7648,8 @@
       .fmz-rk-P{color:#ffa726}
       .fmz-rk-C{color:#ff4d3a}
       .fmz-rk-R{color:#9ca3af;font-weight:400}
+      .fmz-pl-link{cursor:pointer;text-decoration:underline dotted rgba(148,163,184,.65);text-underline-offset:2px}
+      .fmz-pl-link:active{opacity:.7}
       .fmz-ap-tabs{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
       .fmz-ap-row{margin:8px 0}
       .fmz-ap-label{display:flex;justify-content:space-between;gap:8px;font-size:12px;color:#e2e8f0;margin-bottom:3px}
@@ -7997,7 +8013,7 @@
     return `
       <div class="fmz-gb-row${compact ? " hunt" : ""}">
         <div class="fmz-gb-row-top">
-          <span>🏹 <b>${pnHtml(player)}</b> · +${formatNumber(gain)} cm²</span>
+          <span>🏹 <b>${pnLinkHtml(player)}</b> · +${formatNumber(gain)} cm²</span>
           <span class="fmz-gb-cd" data-cd="${arrivalAt}">${formatDuration(leftSec)}</span>
         </div>
         <div class="fmz-gb-sub">🕒 ${arrivalTxt}</div>
@@ -8017,10 +8033,10 @@
 
     const atkClean = playerDisplayName(a.attacker || "Inconnu");
     const defClean = playerDisplayName(a.target || "?");
-    const atkLabel = pnHtml(atkClean);
+    const atkLabel = pnLinkHtml(atkClean);
     const defLabel = isMeTarget
-      ? `<span style="color:#fca5a5;font-weight:700">${esc(defClean)}</span>`
-      : `<b>${pnHtml(defClean)}</b>`;
+      ? `<span style="color:#fca5a5;font-weight:700">${pnLinkHtml(defClean)}</span>`
+      : `<b>${pnLinkHtml(defClean)}</b>`;
 
     const sentAnts = getAttackSentAnts(a);
     const atkTdc = getAttackerTdcSummary(a);
@@ -8097,7 +8113,7 @@
     return `
       <div class="fmz-gb-row ${leftSec <= 30 * 60 ? "soon" : ""}">
         <div class="fmz-gb-row-top">
-          <span>⚔️ <b>${pnHtml(playerDisplayName(a.attacker || "Inconnu"))}</b> → <b style="color:#fca5a5">${esc(playerDisplayName(a.target || "?"))}</b></span>
+          <span>⚔️ <b>${pnLinkHtml(playerDisplayName(a.attacker || "Inconnu"))}</b> → <b style="color:#fca5a5">${pnLinkHtml(playerDisplayName(a.target || "?"))}</b></span>
           <span class="fmz-gb-cd ${urgency}" data-cd="${a.arrivalAt}">${formatDuration(leftSec)}</span>
         </div>
         <div class="fmz-gb-sub">🕒 ${arrivalTxt} · ${ants > 0 ? "🐜 " + formatNumber(ants) : "🐜 effectif ?"}${a.targetKind ? ` · ${esc(a.targetKind)}` : ""}</div>
@@ -8131,7 +8147,7 @@
       const timeTxt = r.seconds != null
         ? `<b>${formatDuration(r.seconds)}</b> <span class="fmz-en-eta">→ ${new Date(now + r.seconds * 1000).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}</span>`
         : `<span class="fmz-en-eta">coordonnées inconnues</span>`;
-      return `<div class="fmz-en-tr ${isMe ? "me" : ""}"><span class="fmz-gb-safe-dot ${r.ok === true ? "ok" : r.ok === false ? "no" : "na"}" style="flex:none" title="${esc(r.why || "")}"></span><span class="fmz-en-tr-n">${pnHtml(r.name)}${r.pct != null ? ` <span class="fmz-en-eta">${r.pct}%</span>` : ""}</span><span class="fmz-en-tr-va">${vaTxt}</span><span class="fmz-en-tr-t">${timeTxt}</span></div>`;
+      return `<div class="fmz-en-tr ${isMe ? "me" : ""}"><span class="fmz-gb-safe-dot ${r.ok === true ? "ok" : r.ok === false ? "no" : "na"}" style="flex:none" title="${esc(r.why || "")}"></span><span class="fmz-en-tr-n">${pnLinkHtml(r.name)}${r.pct != null ? ` <span class="fmz-en-eta">${r.pct}%</span>` : ""}</span><span class="fmz-en-tr-va">${vaTxt}</span><span class="fmz-en-tr-t">${timeTxt}</span></div>`;
     }).join("") + `</div><div class="fmz-gb-sub">Temps d'attaque si lancée maintenant (→ heure d'arrivée), calculé avec la vitesse d'attaque de chaque membre.</div>`;
   }
 
@@ -8194,7 +8210,7 @@
         ${atkHtml}
         ${renderSectionBlock("en_tr_" + k, "⚔️ Qui peut attaquer", `${getEnemyAttackerRows(en, now).filter((r) => r.ok === true).length} 🟢`, renderEnemyTravelHtml(en, now), "in", !!collapsedMap["en_tr_" + k])}
         ${admin ? `<div class="fmz-en-del-row"><button class="fmz-gb-btn" type="button" data-en-del="${esc(en.name)}">🗑️ Retirer ${esc(en.name)}</button></div>` : ""}`;
-      h += renderSectionBlock("en_" + k, `${dotHtml}${stale ? "⚠️ " : ""}${esc(en.name)} <span style="opacity:.7;font-weight:400">(${en.x}:${en.y})</span>`, atks.length ? `⚔️ ${atks.length}` : "0", body, atks.length ? "danger" : "", !!collapsedMap["en_" + k]);
+      h += renderSectionBlock("en_" + k, `${dotHtml}${stale ? "⚠️ " : ""}${pnLinkHtml(en.name)} <span style="opacity:.7;font-weight:400">(${en.x}:${en.y})</span>`, atks.length ? `⚔️ ${atks.length}` : "0", body, atks.length ? "danger" : "", !!collapsedMap["en_" + k]);
     });
     h += `<div class="fmz-gb-sub">Les ennemis apparaissent aussi sur la carte de l'alliance (forum), avec les attaques en temps réel.</div>`;
     return h;
@@ -8334,9 +8350,9 @@
           <button class="fmz-gb-btn primary" data-od-act="send" data-od-id="${esc(o.id)}" type="button">🚚 Livrer</button>
         </div>`;
     } else if (receiver) {
-      actionBlock = `<div class="fmz-gb-sub">📥 Vous recevez cet envoi de ${pnHtml(playerDisplayName(o.from))}.</div>`;
+      actionBlock = `<div class="fmz-gb-sub">📥 Vous recevez cet envoi de ${pnLinkHtml(playerDisplayName(o.from))}.</div>`;
     } else {
-      actionBlock = `<div class="fmz-gb-sub">🔒 Seul ${pnHtml(playerDisplayName(o.from))} peut livrer cet ordre.</div>`;
+      actionBlock = `<div class="fmz-gb-sub">🔒 Seul ${pnLinkHtml(playerDisplayName(o.from))} peut livrer cet ordre.</div>`;
     }
 
     const adminBlock = isConvoyAdmin()
@@ -8351,7 +8367,7 @@
     return `
       <div class="fmz-gb-row${isLate ? " late" : ""}" data-od-card="${esc(o.id)}">
         <div class="fmz-gb-row-top">
-          <span><b>${pnHtml(playerDisplayName(o.from))}</b> → <b>${pnHtml(playerDisplayName(o.to))}</b></span>
+          <span><b>${pnLinkHtml(playerDisplayName(o.from))}</b> → <b>${pnLinkHtml(playerDisplayName(o.to))}</b></span>
           <span>${esc(travel)}</span>
         </div>
         <div class="fmz-gb-tdc">${esc(statusText)}</div>
@@ -8391,7 +8407,7 @@
         return `
           <div class="fmz-gb-row processing">
             <div class="fmz-gb-row-top">
-              <span><b>${pnHtml(playerDisplayName(o.from))}</b> → <b>${pnHtml(playerDisplayName(o.to))}</b> · ${formatNumber(o.amount)}</span>
+              <span><b>${pnLinkHtml(playerDisplayName(o.from))}</b> → <b>${pnLinkHtml(playerDisplayName(o.to))}</b> · ${formatNumber(o.amount)}</span>
               <span class="fmz-gb-cd" data-cd="${st.arrivalAt}">${formatDuration(leftSec)}</span>
             </div>
             <div class="fmz-gb-tdc">⏳ Livré, en route</div>
@@ -8408,7 +8424,7 @@
         return `
           <div class="fmz-gb-row treated">
             <div class="fmz-gb-row-top">
-              <span><b>${pnHtml(playerDisplayName(o.from))}</b> → <b>${pnHtml(playerDisplayName(o.to))}</b> · ${formatNumber(o.amount)}</span>
+              <span><b>${pnLinkHtml(playerDisplayName(o.from))}</b> → <b>${pnLinkHtml(playerDisplayName(o.to))}</b> · ${formatNumber(o.amount)}</span>
               <span>✅</span>
             </div>
             <div class="fmz-gb-tdc">Soldé · arrivée à ${hh}h${mm}</div>
@@ -8426,7 +8442,7 @@
         return `
           <div class="fmz-gb-row">
             <div class="fmz-gb-row-top">
-              <span><b>${pnHtml(fromN)}</b> → <b>${pnHtml(toN)}</b></span>
+              <span><b>${pnLinkHtml(fromN)}</b> → <b>${pnLinkHtml(toN)}</b></span>
               <span class="fmz-gb-cd" data-cd="${m.arrivalAt}">${formatDuration(leftSec)}</span>
             </div>
             <div class="fmz-gb-tdc">🪵 ${formatNumber(m.wood)} · 🍎 ${formatNumber(m.apples)}</div>
@@ -8578,7 +8594,7 @@
               return `
                 <div class="fmz-gb-row">
                   <div class="fmz-gb-row-top">
-                    <span>🚚 <b>${pnHtml(c.fromName)}</b> → <b>${pnHtml(c.toName)}</b></span>
+                    <span>🚚 <b>${pnLinkHtml(c.fromName)}</b> → <b>${pnLinkHtml(c.toName)}</b></span>
                     <span class="fmz-gb-cd" data-cd="${c.arrivalAt}">${formatDuration(leftSec)}</span>
                   </div>
                   <div class="fmz-gb-sub">🪵 ${formatNumber(c.wood)} · 🍎 ${formatNumber(c.apples)}</div>
@@ -9107,7 +9123,7 @@
                 return `
                   <div class="fmz-gb-row">
                     <div class="fmz-gb-row-top">
-                      <span>🚚 <b>${pnHtml(c.fromName)}</b> → <b>${pnHtml(c.toName)}</b></span>
+                      <span>🚚 <b>${pnLinkHtml(c.fromName)}</b> → <b>${pnLinkHtml(c.toName)}</b></span>
                       <span class="fmz-gb-cd" data-cd="${c.arrivalAt}">${formatDuration(leftSec)}</span>
                     </div>
                     <div class="fmz-gb-sub">🪵 ${formatNumber(c.wood)} · 🍎 ${formatNumber(c.apples)}</div>
@@ -9239,6 +9255,27 @@
     if (target.closest("#fmz-guide-next")) { advanceGuide(); return; }
     if (target.closest("#fmz-guide-skip")) { endGuide(); return; }
     if (target.closest("#fmz-gb-help-fab")) { startGuide(true); return; }
+
+    const openPlayerEl = target.closest("[data-open-player]");
+    if (openPlayerEl) {
+      e.preventDefault();
+      e.stopPropagation();
+      const rawName = openPlayerEl.getAttribute("data-open-player") || "";
+      const nKey = normalizePseudo(rawName);
+      if (nKey) {
+        selectedPlayerKey = getKnownAllianceKeys().has(nKey) ? nKey : rawName;
+        selectedPlayerTab = "combats";
+        allianceStatsPageOpen = false;
+        setStatsBubbleOpen(false);
+        setGlobalBubbleOpen(false);
+        setConvoyBubbleOpen(false);
+        setAllianceBubbleOpen(false);
+        setEnemiesBubbleOpen(false);
+        setPlayersBubbleOpen(true);
+        renderGlobalBubble(true);
+      }
+      return;
+    }
 
     const secHeader = target.closest("[data-toggle-sec]");
     if (secHeader && secHeader.closest("#fmz-gb-card")) {
@@ -10609,7 +10646,7 @@
       if (!by.includes(label)) by.push(label);
     }
     if (!by.length) return "";
-    return `<span class="fmz-mo-sub fmz-mo-proxy">🔁 Livré par ${by.map((b) => pnHtml(b)).join(", ")} à la place de ${pnHtml(playerDisplayName(o.from))}</span>`;
+    return `<span class="fmz-mo-sub fmz-mo-proxy">🔁 Livré par ${by.map((b) => pnLinkHtml(b)).join(", ")} à la place de ${pnLinkHtml(playerDisplayName(o.from))}</span>`;
   }
 
   function ensureMoStyles() {
@@ -10647,7 +10684,7 @@
       .sort((a, b) => a.fl.nextAt - b.fl.nextAt);
     const done = withState.filter((x) => x.st.state === "treated").sort((a, b) => b.st.treatedAt - a.st.treatedAt);
 
-    const names = (o) => `<td>${pnHtml(playerDisplayName(o.from))}</td><td>${pnHtml(playerDisplayName(o.to))}</td><td class="fmz-mo-num">${formatNumber(o.amount)}</td>`;
+    const names = (o) => `<td>${pnLinkHtml(playerDisplayName(o.from))}</td><td>${pnLinkHtml(playerDisplayName(o.to))}</td><td class="fmz-mo-num">${formatNumber(o.amount)}</td>`;
     const section = (title, count, head, rowsHtml, emptyTxt) => `
       <div class="fmz-mo-sec">
         <div class="fmz-mo-h"><span>${title}</span><span class="fmz-mo-count">${count}</span></div>
@@ -10677,7 +10714,7 @@
       const sub = fl.n > 1
         ? `${fl.n} convois · dernier à ${esc(moFmtClock(fl.lastAt, now))}`
         : esc(moFmtClock(fl.nextAt, now));
-      return `<tr class="${cls}"><td>${pnHtml(playerDisplayName(o.from))}</td><td>${pnHtml(playerDisplayName(o.to))}</td>`
+      return `<tr class="${cls}"><td>${pnLinkHtml(playerDisplayName(o.from))}</td><td>${pnLinkHtml(playerDisplayName(o.to))}</td>`
         + `<td class="fmz-mo-num">${formatNumber(fl.total)}<span class="fmz-mo-sub">sur ${formatNumber(o.amount)}</span></td>`
         + `<td>dans ${esc(moFmtDur((fl.nextAt - now) / 1000))}<span class="fmz-mo-sub">${sub}</span>${moProxyHtml(o, now, true)}</td></tr>`;
     }).join("");
