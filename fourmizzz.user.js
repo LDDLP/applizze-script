@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.8.4
+// @version      1.8.6
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.8.4";
+    return "1.8.6";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -204,6 +204,7 @@
   let selectedPlayerTab = "combats";
   // Page joueur : graphiques + alertes (données calculées par le Worker, mises en cache ici)
   let insightRange = "d1"; // "d1" = 24 h, "d7" = 7 jours
+  let tdcMovesShowAll = false; // graphique « Mouvements de TDC » : toute la liste ou seulement les plus récents
   let playerInsightRev = 0;
   const playerInsightCache = {}; // clé joueur -> { at, loading, data, error }
   let allianceStatsPageOpen = false;
@@ -7376,6 +7377,7 @@
       #fmz-gb-card, .fmz-gb-card{
         width:min(372px, calc(100vw - 24px));
         max-height:calc(100vh - 125px);
+        max-height:calc(100dvh - 125px);
         overflow-y:auto;
         background:rgba(13,20,36,.97) !important;
         color:#e2e8f0 !important;
@@ -7643,6 +7645,22 @@
       .fmz-ch svg{display:block;width:100%;height:auto;margin-top:4px}
       .fmz-ch-range{margin-bottom:8px !important}
       .fmz-ch-note{font-size:10.5px;color:#94a3b8;margin:4px 0 2px}
+      .fmz-mv-list{margin-top:6px;display:flex;flex-direction:column;gap:4px}
+      .fmz-mv{padding:5px 7px;border-radius:9px;background:rgba(15,23,42,.75);border-left:3px solid #94a3b8}
+      .fmz-mv.up{border-left-color:#34d399}
+      .fmz-mv.down{border-left-color:#f87171}
+      .fmz-mv-top{display:flex;align-items:center;gap:6px;font-size:12px}
+      .fmz-mv-n{flex:0 0 auto;min-width:18px;height:18px;border-radius:999px;text-align:center;line-height:18px;font-size:10px;font-weight:800;color:#06121f}
+      .fmz-mv.up .fmz-mv-n{background:#34d399}
+      .fmz-mv.down .fmz-mv-n{background:#f87171}
+      .fmz-mv-d{flex:1 1 auto;min-width:0}
+      .fmz-mv.up .fmz-mv-d{color:#6ee7b7}
+      .fmz-mv.down .fmz-mv-d{color:#fca5a5}
+      .fmz-mv-t{flex:0 0 auto;font-size:10.5px;color:#94a3b8;white-space:nowrap}
+      .fmz-mv-parts{margin-top:3px;display:flex;flex-direction:column;gap:1px;font-size:11.5px;color:#cbd5e1}
+      .fmz-mv-parts .pos{color:#6ee7b7;font-weight:700}
+      .fmz-mv-parts .neg{color:#fca5a5;font-weight:700}
+      .fmz-mv-tdc{margin-top:2px;font-size:10.5px;color:#94a3b8}
       .fmz-rk{font-weight:400}
       .fmz-rk-G{color:#1de98b}
       .fmz-rk-P{color:#ffa726}
@@ -7779,6 +7797,77 @@
 
     return true;
   }
+
+  // ---- Panneaux : ils ne doivent jamais dépasser de l'écran, ni passer sous l'en-tête fixe du jeu ----
+  // 100vh vaut la hauteur « barre d'adresse masquée » sur Android : trop grand, le haut du panneau sortait de l'écran.
+  // On mesure donc l'espace réellement libre : du bas du panneau (ancré au-dessus des boutons) jusqu'à l'en-tête du jeu.
+  function getTopObstructionPx() {
+    try {
+      const vv = window.visualViewport;
+      const vw = (vv && vv.width) || window.innerWidth;
+      const vh = (vv && vv.height) || window.innerHeight;
+      let bottom = 0;
+      const seen = new Set();
+      [0.15, 0.5, 0.85].forEach((fx) => {
+        const els = document.elementsFromPoint(Math.round(vw * fx), 3) || [];
+        els.forEach((el) => {
+          if (!el || seen.has(el) || !el.closest) return;
+          seen.add(el);
+          if (el.closest("#fmz-gb-root, #fmz-gb-left-dock, #fmz-gb-auth, #fmz-gb-guide, #fmz-armee-badge-wrap")) return;
+          for (let n = el; n && n !== document.body && n !== document.documentElement; n = n.parentElement) {
+            const pos = getComputedStyle(n).position;
+            if (pos === "fixed" || pos === "sticky") {
+              const r = n.getBoundingClientRect();
+              if (r.top <= 6 && r.bottom > 0 && r.width >= vw * 0.5 && r.bottom <= vh * 0.3) bottom = Math.max(bottom, r.bottom);
+              break;
+            }
+          }
+        });
+      });
+      return Math.ceil(bottom);
+    } catch (e) {
+      return 0;
+    }
+  }
+
+  function fitGlobalCards() {
+    try {
+      const vv = window.visualViewport;
+      const vh = (vv && vv.height) || window.innerHeight;
+      const topEdge = (vv ? vv.offsetTop : 0) + getTopObstructionPx() + 8;
+      document.querySelectorAll("#fmz-gb-root > #fmz-gb-card, #fmz-gb-left-dock > #fmz-gb-card").forEach((card) => {
+        let top = null;
+        let maxH;
+        if (card.classList.contains("fmz-player-page")) {
+          // Fiche joueur : ancrée en haut, on la descend sous l'en-tête et on garde son bas au même endroit
+          top = Math.max(64, topEdge);
+          maxH = Math.max(160, Math.floor(vh - top - 62));
+        } else {
+          // Autres panneaux : ancrés en bas (leur bas ne dépend pas de leur hauteur), on limite la hauteur jusqu'à l'en-tête
+          const r = card.getBoundingClientRect();
+          if (!r.height) return;
+          maxH = Math.max(140, Math.floor(r.bottom - topEdge));
+        }
+        if (top !== null && card.style.top !== top + "px") card.style.top = top + "px";
+        if (card.style.maxHeight !== maxH + "px") card.style.maxHeight = maxH + "px";
+      });
+    } catch (e) {}
+  }
+
+  let fitCardsTimer = 0;
+  function scheduleFitCards() {
+    fitGlobalCards();
+    if (fitCardsTimer) return;
+    fitCardsTimer = setTimeout(() => {
+      fitCardsTimer = 0;
+      fitGlobalCards();
+    }, 250);
+  }
+  try {
+    window.addEventListener("resize", scheduleFitCards, { passive: true });
+    window.addEventListener("orientationchange", scheduleFitCards);
+    if (window.visualViewport) window.visualViewport.addEventListener("resize", scheduleFitCards);
+  } catch (e) {}
 
   function buildUpdateLinkHtml() {
     const updateClass = updateAvailableInfo.available ? "fmz-gb-fab update needs-update" : "fmz-gb-fab update";
@@ -8933,6 +9022,114 @@
     return `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg"><line x1="${padX}" x2="${W - padX}" y1="${H - padB}" y2="${H - padB}" stroke="rgba(148,163,184,.35)" stroke-width="1"></line><path d="${path}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linejoin="round"></path>${dots}${ticks}</svg>`;
   }
 
+  // ---- Graphique « Mouvements de TDC » : courbe du TDC (48 h) + chaque gain / perte avec sa source ----
+  // Données du Worker (/api/player-insight → tdcMoves) : chaque variation du TDC du joueur, rapprochée des chasses,
+  // des attaques connues et des variations de TDC des autres membres pour dire d'où vient le TDC ou qui l'a pris.
+  function tdcMovePartHtml(p) {
+    const amt = Number(p.amount) || 0;
+    const val = `<span class="${amt >= 0 ? "pos" : "neg"}">${p.est ? "≈ " : ""}${fmtSignedNum(amt)}</span>`;
+    const times = Number(p.n) > 1 ? ` ×${Number(p.n)}` : "";
+    if (p.k === "hunt") return `<div>🏹 Chasse${times} · ${val}</div>`;
+    if (p.k === "taken") return `<div>🗡️ Pris à ${pnLinkHtml(p.who)}${times} · ${val}</div>`;
+    if (p.k === "lost") return `<div>⚔️ Pris par ${pnLinkHtml(p.who)}${times} · ${val}</div>`;
+    return `<div>❓ ${amt >= 0 ? "Gain" : "Perte"} de source inconnue · ${val}</div>`;
+  }
+
+  function renderTdcMovesHtml(d, now) {
+    const head = (sum) => `<div class="fmz-ch-head"><span>📐 Mouvements de TDC</span><span class="fmz-ch-sum">${sum}</span></div>`;
+    const tm = d && d.tdcMoves;
+    if (!tm || !Array.isArray(tm.series)) {
+      return `<div class="fmz-ch">${head("")}<div class="fmz-gb-empty">Détail indisponible : le Worker n'est pas à jour (déploie le nouveau worker.js).</div></div>`;
+    }
+    const series = tm.series.filter((h) => Array.isArray(h) && Number(h[1]) > 0).map((h) => [Number(h[0]), Number(h[1])]);
+    if (!series.length) {
+      return `<div class="fmz-ch">${head("")}<div class="fmz-gb-empty">Pas encore d'historique de TDC pour ce joueur (il se remplit au fil des relevés).</div></div>`;
+    }
+    // Période suivie par la bascule « 1 j / 7 j » du haut de l'onglet
+    const range = insightRange === "d7" ? "d7" : "d1";
+    const t1 = Number(d.now) || now;
+    const ws = t1 - (range === "d7" ? 7 * 86400000 : 86400000);
+    const moves = (Array.isArray(tm.moves) ? tm.moves : [])
+      .filter((m) => m && Number.isFinite(Number(m.delta)) && Array.isArray(m.parts) && Number(m.at) >= ws); // plus récent d'abord
+    const asc = moves.slice().reverse(); // plus ancien d'abord (pour la courbe)
+    const tStart = asc.length
+      ? Math.max(ws, Math.min(Number(asc[0].prevAt) || Number(asc[0].at), Number(asc[0].at)))
+      : Math.max(ws, series[0][0]);
+    const span = Math.max(3600000, t1 - tStart);
+    const first = asc.length ? Number(asc[0].before) : series[series.length - 1][1];
+    const last = series[series.length - 1][1];
+    const net = last - first;
+
+    const W = 300, H = 130, L = 6, R = 6, T = 14, B = 18;
+    const x = (t) => L + ((Math.min(Math.max(t, tStart), tStart + span) - tStart) / span) * (W - L - R);
+    const vals = asc.length ? asc.flatMap((m) => [Number(m.before), Number(m.after)]) : [last];
+    let lo = Math.min(...vals);
+    let hi = Math.max(...vals);
+    if (hi === lo) {
+      const pad = Math.max(1, hi * 0.01);
+      lo -= pad; hi += pad;
+    } else {
+      const pad = (hi - lo) * 0.14;
+      lo -= pad; hi += pad;
+    }
+    const y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
+    let path = `M${x(tStart).toFixed(1)} ${y(first).toFixed(1)}`;
+    asc.forEach((m) => {
+      path += ` H${x(Number(m.at)).toFixed(1)} V${y(Number(m.after)).toFixed(1)}`;
+    });
+    path += ` H${(W - R).toFixed(1)}`;
+    const dots = moves
+      .map((m, i) => {
+        const cx = x(Number(m.at)).toFixed(1);
+        const cy = y(Number(m.after)).toFixed(1);
+        const col = m.delta > 0 ? "#34d399" : "#f87171";
+        if (moves.length > 25) return `<circle cx="${cx}" cy="${cy}" r="2.8" fill="${col}"></circle>`;
+        return `<circle cx="${cx}" cy="${cy}" r="6" fill="${col}" stroke="#0b1220" stroke-width="1"></circle><text x="${cx}" y="${(Number(cy) + 2.7).toFixed(1)}" text-anchor="middle" font-size="7.5" font-weight="700" fill="#06121f">${i + 1}</text>`;
+      })
+      .join("");
+    const grid = [0.25, 0.5, 0.75]
+      .map((f) => {
+        const gy = (T + f * (H - T - B)).toFixed(1);
+        return `<line x1="${L}" x2="${W - R}" y1="${gy}" y2="${gy}" stroke="rgba(148,163,184,.14)" stroke-width="1"></line>`;
+      })
+      .join("");
+    const svg = `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="TDC du joueur et mouvements">
+      ${grid}
+      <path d="${path}" fill="none" stroke="#2dd4bf" stroke-width="1.8" stroke-linejoin="round"></path>
+      ${dots}
+      <text x="${L}" y="10" fill="#94a3b8" font-size="9">${esc(fmtCompactNum(Math.max(...vals)))}</text>
+      <text x="${L}" y="${H - B - 4}" fill="#94a3b8" font-size="9">${esc(fmtCompactNum(Math.min(...vals)))}</text>
+      <text x="${L}" y="${H - 5}" fill="#94a3b8" font-size="9">${esc(fmtStatsDateTime(tStart))}</text>
+      <text x="${W - R}" y="${H - 5}" fill="#94a3b8" font-size="9" text-anchor="end">maintenant</text>
+    </svg>`;
+
+    const fmtWhen = (m) => `${m.exact ? "" : "relevé "}${fmtStatsDateTime(Number(m.at))}`;
+    const LIST_MAX = 12;
+    const shown = tdcMovesShowAll ? moves : moves.slice(0, LIST_MAX);
+    const rows = shown
+      .map(
+        (m, i) => `
+        <div class="fmz-mv ${m.delta > 0 ? "up" : "down"}">
+          <div class="fmz-mv-top"><span class="fmz-mv-n">${i + 1}</span><b class="fmz-mv-d">${fmtSignedNum(m.delta)} cm²</b><span class="fmz-mv-t">${esc(fmtWhen(m))}</span></div>
+          <div class="fmz-mv-parts">${m.parts.map(tdcMovePartHtml).join("")}</div>
+          <div class="fmz-mv-tdc">${formatNumber(m.before)} → ${formatNumber(m.after)} cm²</div>
+        </div>`
+      )
+      .join("");
+
+    const moreBtn = moves.length > LIST_MAX
+      ? `<div style="text-align:center;margin-top:6px"><button class="fmz-gb-btn" type="button" data-tdc-more="1">${tdcMovesShowAll ? "Réduire la liste" : `Voir les ${moves.length - LIST_MAX} autres mouvements`}</button></div>`
+      : "";
+    const sumHtml = `${formatNumber(last)} cm² · <b style="color:${net > 0 ? "#34d399" : net < 0 ? "#f87171" : "#94a3b8"}">${fmtSignedNum(net)}</b> sur ${range === "d7" ? "7 j" : "24 h"}`;
+    return `
+      <div class="fmz-ch">
+        ${head(sumHtml)}
+        ${svg}
+        ${moves.length ? `<div class="fmz-mv-list">${rows}</div>${moreBtn}` : `<div class="fmz-gb-empty">Aucun mouvement de TDC relevé sur la période.</div>`}
+        <div class="fmz-ch-note">Historique du TDC conservé 7 jours (il se remplit au fil des relevés). Sources déduites des chasses et attaques connues (script ou forum) et des variations de TDC des autres membres ; « ≈ » = estimation, « inconnue » = ni chasse, ni attaque connue (ex. joueur hors alliance non relevé).</div>
+      </div>`;
+  }
+
   function renderPlayerChartsHtml(key) {
     const c = playerInsightCache[key];
     const d = c && c.data;
@@ -8987,6 +9184,7 @@
       ${countChart("convIn", "📥", "Convois reçus", "#a78bfa")}
       ${countChart("huntOut", "🏹", "Chasses envoyées", "#fbbf24")}
       ${wHtml}
+      ${renderTdcMovesHtml(d, Date.now())}
       <div class="fmz-ch-note">Historique conservé 7 jours, rempli à partir de la mise à jour du Worker. Attaques et convois : ceux vus par les membres équipés du script ou lus sur le forum.</div>
     `;
   }
@@ -9028,6 +9226,7 @@
       selectedPlayerTab,
       playerInsightRev,
       insightRange,
+      tdcMovesShowAll ? "1" : "0",
       allianceStatsPageOpen ? "1" : "0",
       allianceStatsTab,
       allianceStatsPeriod,
@@ -9246,6 +9445,8 @@
       const prefix = el.textContent && el.textContent.startsWith("⏳") ? "⏳ " : "";
       el.textContent = prefix + formatDuration(sec);
     });
+
+    scheduleFitCards();
   }
 
   function handleGlobalBubbleClick(e) {
@@ -9324,6 +9525,13 @@
     const insightRangeBtn = target.closest("[data-insight-range]");
     if (insightRangeBtn && insightRangeBtn.closest("#fmz-gb-card")) {
       insightRange = insightRangeBtn.getAttribute("data-insight-range") === "d7" ? "d7" : "d1";
+      renderGlobalBubble(true);
+      return;
+    }
+
+    const tdcMoreBtn = target.closest("[data-tdc-more]");
+    if (tdcMoreBtn && tdcMoreBtn.closest("#fmz-gb-card")) {
+      tdcMovesShowAll = !tdcMovesShowAll;
       renderGlobalBubble(true);
       return;
     }
