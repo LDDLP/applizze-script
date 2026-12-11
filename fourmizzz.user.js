@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.8.7
+// @version      1.8.8
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.8.7";
+    return "1.8.8";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -3915,22 +3915,7 @@
   function presenceHtml(name) {
     const p = presenceInfo(name);
     if (!p) return "";
-    const key = normalizePseudo(name);
-    const clearBtn = key && key !== normalizePseudo(getDevUser()) && isConvoyAdmin()
-      ? `<span class="fmz-gb-presence-x" data-presence-clear="${esc(key)}" data-presence-name="${esc(name)}" title="Retirer de la liste (admin)" role="button">✕</span>`
-      : "";
-    return `<span class="fmz-gb-presence${p.online ? " on" : ""}" title="Vu actif avec le script (précision ~5 min)">${p.online ? "● " : ""}${esc(p.text)}${clearBtn}</span>`;
-  }
-
-  async function clearPresenceManually(key, name) {
-    presenceClearedLocal[key] = Date.now();
-    presenceByKey[key] = 0;
-    try { renderGlobalBubble(true); } catch (e) {}
-    try {
-      const baseUrl = String(WORKER_CONFIG.endpoint || "").replace(/\/+$/, "");
-      const token = baseUrl ? getStoredToken() : "";
-      if (token) await httpJsonRequest("POST", `${baseUrl}/api/presence/clear`, { pseudo: name }, token);
-    } catch (e) {}
+    return `<span class="fmz-gb-presence${p.online ? " on" : ""}" title="Vu actif avec le script (précision ~5 min)">${p.online ? "● " : ""}${esc(p.text)}</span>`;
   }
 
   async function requestPresenceRefresh() {
@@ -7458,6 +7443,8 @@
       .fmz-en-tr{display:flex;align-items:center;gap:6px;padding:3px 5px;border-radius:7px;background:rgba(30,41,59,.55)}
       .fmz-en-tr.me{background:rgba(202,138,4,.22);outline:1px solid rgba(250,204,21,.5)}
       .fmz-en-tr-n{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .fmz-en-tr-btn{width:100%;border:0 !important;color:#f1f5f9 !important;font:inherit;font-size:12px;text-align:left;cursor:pointer;min-height:34px}
+      .fmz-en-tr-btn:hover .fmz-en-tr-n{color:#67e8f9}
       .fmz-en-tr-va{flex:0 0 auto;font-size:11px;color:#67e8f9}
       .fmz-en-tr-t{flex:0 0 auto;text-align:right;white-space:nowrap}
       .fmz-en-eta{font-size:11px;color:#94a3b8}
@@ -7733,7 +7720,6 @@
       .fmz-gb-safe-dot.na{background:#64748b;border-color:#cbd5e1}
       .fmz-gb-presence{flex:none;font-size:11px;font-weight:500;color:#94a3b8;white-space:nowrap}
       .fmz-gb-presence.on{color:#34d399}
-      .fmz-gb-presence-x{display:inline-block;margin-left:6px;padding:2px 6px;color:#f87171;font-weight:700;cursor:pointer}
       .fmz-al{margin:0 0 10px 0;padding:8px 10px;border-radius:12px;border:1px solid rgba(34,197,94,.45);background:rgba(34,197,94,.07)}
       .fmz-al.bad{border-color:rgba(239,68,68,.7);background:rgba(239,68,68,.11)}
       .fmz-al-title{display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:700;color:#e2e8f0;margin-bottom:3px}
@@ -8094,34 +8080,22 @@
       : "";
     const rankingHtml = !rankingList.length
       ? `<div class="fmz-gb-empty">Aucun classement ${OWN_ALLIANCE_TAG} disponible (ouvre la page Membres).</div>`
-      : rankingList
+      : `<div class="fmz-en-travel">` + rankingList
           .map((item, idx) => {
             const pKey = item.key || normalizePseudo(item.name);
             const isMe = pKey === meKey;
             const ev = evaluateTargetAttackability(item.name, devUser, now);
             const dotClass = isMe ? "na" : (ev.safeToAttack === true ? "ok" : (ev.safeToAttack === false ? "no" : "na"));
             const dotTitle = isMe ? "Ton compte" : (ev.safeReason || "Vérification impossible");
-            const counts = getPlayerActivityCounts(item.name, now);
+            const pres = presenceHtml(item.name);
             return `
-              <div class="fmz-gb-row">
-                <button class="fmz-gb-rank-btn" data-dashboard-player="${esc(pKey)}" type="button" title="Ouvrir la fiche de ${esc(item.name)}">
-                  <span class="fmz-gb-rank-left">
-                    <b class="fmz-gb-rank-name">${idx + 1}. ${pnHtml(item.name)}</b>${presenceHtml(item.name)}
-                    <span class="fmz-gb-rank-counters">
-                      <span class="fmz-gb-cnt-badge" title="Mouvements en cours (attaques + chasses)">⚔️ ${counts.movementsCount}</span>
-                      <span class="fmz-gb-cnt-badge" title="Événements de livraison en cours">🚚 ${counts.deliveriesCount}</span>
-                    </span>
-                  </span>
-                  <span class="fmz-gb-rank-right">
-                    <span class="fmz-gb-cd">${formatNumber(item.tdc)} cm²</span>
-                    <span class="fmz-gb-safe-dot ${dotClass}" aria-label="${esc(dotTitle)}" title="${esc(dotTitle)}"></span>
-                    <span class="fmz-gb-go" aria-hidden="true">›</span>
-                  </span>
-                </button>
-              </div>
-            `;
+              <button class="fmz-en-tr fmz-en-tr-btn${isMe ? " me" : ""}" data-dashboard-player="${esc(pKey)}" type="button" title="Ouvrir la fiche de ${esc(item.name)}">
+                <span class="fmz-gb-safe-dot ${dotClass}" style="flex:none" aria-label="${esc(dotTitle)}" title="${esc(dotTitle)}"></span>
+                <span class="fmz-en-tr-n"><b>${idx + 1}.</b> ${pnHtml(item.name)}${pres ? `<span style="display:block">${pres}</span>` : ""}</span>
+                <span class="fmz-en-tr-t"><b>${formatNumber(item.tdc)}</b> <span class="fmz-en-eta">cm²</span> <span class="fmz-en-eta">›</span></span>
+              </button>`;
           })
-          .join("");
+          .join("") + `</div>`;
 
     const legendRow = (cls, text) =>
       `<div class="fmz-gb-row" style="display:flex;gap:10px;align-items:center"><span class="fmz-gb-safe-dot ${cls}" style="flex:none"></span><span>${text}</span></div>`;
@@ -9599,16 +9573,6 @@
     if (filterBtn && filterBtn.closest("#fmz-gb-card")) {
       allianceAttackFilter = filterBtn.getAttribute("data-al-filter") || "all";
       renderGlobalBubble(true);
-      return;
-    }
-
-    const presenceClearBtn = target.closest("[data-presence-clear]");
-    if (presenceClearBtn && presenceClearBtn.closest("#fmz-gb-card")) {
-      e.preventDefault();
-      clearPresenceManually(
-        presenceClearBtn.getAttribute("data-presence-clear") || "",
-        presenceClearBtn.getAttribute("data-presence-name") || ""
-      );
       return;
     }
 
