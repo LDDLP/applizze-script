@@ -137,12 +137,25 @@
     } catch (e) {}
   }
 
-  function saveSentSigs() {
+  // Fusionne avec ce que d'autres onglets ont enregistré (la signature la plus récente gagne).
+  // overwrite=true : on écrit uniquement la mémoire de cet onglet (réinitialisation volontaire).
+  function saveSentSigs(overwrite = false) {
     try {
       const out = {};
       const now = Date.now();
+      if (!overwrite) {
+        try {
+          const raw = JSON.parse(localStorage.getItem(SENT_SIG_KEY) || "{}") || {};
+          Object.keys(raw).forEach((k) => {
+            const e = raw[k];
+            if (e && typeof e.s === "string" && now - Number(e.at) < SENT_SIG_TTL_MS) out[k] = e;
+          });
+        } catch (e) {}
+      }
       Object.keys(lastSentSig).forEach((k) => {
-        if (now - (lastSentAt[k] || 0) < SENT_SIG_TTL_MS) out[k] = { s: lastSentSig[k], at: lastSentAt[k] };
+        if (now - (lastSentAt[k] || 0) < SENT_SIG_TTL_MS && (!out[k] || (lastSentAt[k] || 0) >= Number(out[k].at || 0))) {
+          out[k] = { s: lastSentSig[k], at: lastSentAt[k] };
+        }
       });
       localStorage.setItem(SENT_SIG_KEY, JSON.stringify(out));
     } catch (e) {}
@@ -1055,10 +1068,38 @@
     }
   }
 
+  // Plusieurs onglets peuvent écrire en même temps : avant d'écrire, on relit le stockage et, pour chaque joueur
+  // déjà présent dans la table à écrire, on garde le relevé le plus récent (updatedAt). Les clés absentes de
+  // mapObj ne sont pas réintroduites (un ancien membre retiré reste retiré).
   function writeAllianceTdcMap(mapObj) {
     try {
-      localStorage.setItem(STORAGE_KEYS.allianceTdc, JSON.stringify(mapObj));
+      const out = mapObj;
+      let stored = null;
+      try { stored = JSON.parse(localStorage.getItem(STORAGE_KEYS.allianceTdc) || "null"); } catch (e) {}
+      if (stored && typeof stored === "object") {
+        for (const k of Object.keys(out)) {
+          const a = out[k];
+          const b = stored[k];
+          if (k.startsWith("_")) {
+            if (typeof b === "number" && typeof a === "number" && b > a) out[k] = b;
+          } else if (a && b && typeof a === "object" && typeof b === "object" && Number(b.updatedAt || 0) > Number(a.updatedAt || 0)) {
+            out[k] = b;
+          }
+        }
+      }
+      localStorage.setItem(STORAGE_KEYS.allianceTdc, JSON.stringify(out));
     } catch (e) {}
+  }
+
+  // Verrou inter-onglets : une seule tâche de fond à la fois (les autres onglets passent leur tour).
+  // Sans navigator.locks (vieux navigateurs), on garde l'ancien comportement.
+  async function withTabLock(name, fn) {
+    try {
+      if (navigator.locks && typeof navigator.locks.request === "function") {
+        return await navigator.locks.request(name, { ifAvailable: true }, (lock) => (lock ? fn() : undefined));
+      }
+    } catch (e) {}
+    return fn();
   }
 
   function readAllianceStats() {
@@ -1930,9 +1971,7 @@
     return `
       ${head}
       ${summary}
-      ${chart}
-      <div class="fmz-gb-summary"><b>Gains par joueur</b> · depuis le ${gainsFrom}${d.joined ? ` · ${d.joined} sans point de départ` : ""}</div>
-      ${rowsHtml}`;
+      ${chart}`;
   }
 
   function buildAllianceStatsPageHtml(devUser, now) {
@@ -3295,11 +3334,23 @@
     return parts.concat("arr:" + minuteBucket).join("#");
   }
 
+  // Mouvements / chasses : plusieurs onglets lisent puis réécrivent le tableau entier. Pour ne pas perdre ce qu'un autre
+  // onglet a ajouté entre-temps, on retient les identifiants vus à la dernière lecture ; à l'écriture, un élément
+  // du stockage que cet onglet n'avait jamais vu est conservé. Un élément vu puis absent de l'écriture reste supprimé.
+  const MERGE_ARRAY_KEYS = new Set([STORAGE_KEYS.movements, STORAGE_KEYS.hunts, STORAGE_KEYS.huntHistory]);
+  const seenArrayIds = {};
+  function arrayItemId(x) {
+    const v = x && typeof x === "object" ? (x.sig || x.id) : null;
+    return v === null || v === undefined || v === "" ? "" : String(v);
+  }
+
   function readJsonArray(key) {
     try {
       const raw = localStorage.getItem(key);
       const parsed = JSON.parse(raw || "[]");
-      return Array.isArray(parsed) ? parsed : [];
+      const arr = Array.isArray(parsed) ? parsed : [];
+      if (MERGE_ARRAY_KEYS.has(key)) seenArrayIds[key] = new Set(arr.map(arrayItemId).filter(Boolean));
+      return arr;
     } catch (e) {
       return [];
     }
@@ -3307,7 +3358,21 @@
 
   function writeJsonArray(key, arr) {
     try {
-      localStorage.setItem(key, JSON.stringify(arr));
+      let out = arr;
+      if (MERGE_ARRAY_KEYS.has(key) && Array.isArray(arr) && seenArrayIds[key]) {
+        let stored = [];
+        try { stored = JSON.parse(localStorage.getItem(key) || "[]"); } catch (e) {}
+        if (Array.isArray(stored)) {
+          const have = new Set(arr.map(arrayItemId).filter(Boolean));
+          const extra = stored.filter((x) => {
+            const id = arrayItemId(x);
+            return id && !seenArrayIds[key].has(id) && !have.has(id);
+          });
+          if (extra.length) out = arr.concat(extra);
+        }
+        seenArrayIds[key] = new Set(out.map(arrayItemId).filter(Boolean));
+      }
+      localStorage.setItem(key, JSON.stringify(out));
       return true;
     } catch (e) {
       return false;
@@ -3439,7 +3504,36 @@
     return "/api/state";
   }
 
+  // Les envois « players » et « stats » passent un par un entre onglets (verrou). Un onglet qui obtient le verrou
+  // après un autre vérifie d'abord que celui-ci n'a pas déjà envoyé exactement la même chose.
   async function syncWithWorker(payload, dedupKey = null) {
+    const kind = (payload && payload.kind) || "state";
+    if ((kind !== "players" && kind !== "stats") || !(navigator.locks && typeof navigator.locks.request === "function")) {
+      return syncWithWorkerInner(payload, dedupKey);
+    }
+    let started = false;
+    try {
+      return await navigator.locks.request(`fmz_send_${kind}`, async () => {
+        started = true;
+        try {
+          const cacheKey = dedupKey === false ? "" : (dedupKey || kind);
+          if (cacheKey) {
+            const stored = (JSON.parse(localStorage.getItem(SENT_SIG_KEY) || "{}") || {})[cacheKey];
+            if (stored && typeof stored.s === "string" && stored.s === payloadSig(payload) && Date.now() - Number(stored.at) < SENT_SIG_TTL_MS) {
+              lastSentSig[cacheKey] = stored.s;
+              lastSentAt[cacheKey] = Number(stored.at);
+            }
+          }
+        } catch (e) {}
+        return syncWithWorkerInner(payload, dedupKey);
+      });
+    } catch (e) {
+      if (started) throw e;
+      return syncWithWorkerInner(payload, dedupKey);
+    }
+  }
+
+  async function syncWithWorkerInner(payload, dedupKey = null) {
     if (!WORKER_CONFIG.enabled) {
       setSyncState("local", "Local seul");
       return { ok: true, mode: "local-only" };
@@ -3987,7 +4081,7 @@
       if (localCount > remoteCount) {
         delete lastSentSig.lddlp_players; delete lastSentAt.lddlp_players;
         delete lastSentSig.lddlp_stats; delete lastSentAt.lddlp_stats;
-        saveSentSigs();
+        saveSentSigs(true);
         pushLocalPlayersToWorker();
       }
     } catch (e) {}
@@ -4367,6 +4461,7 @@
             name: playerDisplayName(v.pseudo),
             pseudo: playerDisplayName(v.pseudo),
             tdc: Math.floor(v.tdc),
+            tdcAt: Number(v.updatedAt) || now,
             alliance: OWN_ALLIANCE_TAG,
             attackSpeed: prof.attackSpeed ?? null,
             workers: prof.workers ?? null,
@@ -4403,6 +4498,7 @@
           name: playerDisplayName(v.pseudo),
           pseudo: playerDisplayName(v.pseudo),
           tdc: Math.floor(v.tdc),
+          tdcAt: Number(v.updatedAt) || now,
           alliance: OWN_ALLIANCE_TAG,
           attackSpeed: prof.attackSpeed ?? null,
           workers: prof.workers ?? null,
@@ -4427,7 +4523,11 @@
   const MEMBERS_FETCH_EVERY_MS = 5 * 60 * 1000;
   let membersFetchBusy = false;
 
-  async function refreshMembersInBackground(force = false) {
+  function refreshMembersInBackground(force = false) {
+    return withTabLock("fmz_members_refresh", () => refreshMembersInBackgroundInner(force));
+  }
+
+  async function refreshMembersInBackgroundInner(force = false) {
     if (membersFetchBusy) return;
     let last = 0;
     try { last = Number(localStorage.getItem(MEMBERS_FETCH_KEY) || 0); } catch (e) {}
@@ -4464,7 +4564,11 @@
     return ((doc.body && doc.body.textContent) || "").replace(/[ \t\u00a0]+/g, " ").replace(/ *\n+ */g, "\n");
   }
 
-  async function refreshOwnProfilePagesInBackground(force = false) {
+  function refreshOwnProfilePagesInBackground(force = false) {
+    return withTabLock("fmz_ownpages_refresh", () => refreshOwnProfilePagesInBackgroundInner(force));
+  }
+
+  async function refreshOwnProfilePagesInBackgroundInner(force = false) {
     if (ownPagesFetchBusy) return;
     let last = 0;
     try { last = Number(localStorage.getItem(OWN_PAGES_FETCH_KEY) || 0); } catch (e) {}
@@ -12319,6 +12423,18 @@
             schedulePull(1500);
           }
         }, { passive: true, capture: true });
+      });
+
+      // Un autre onglet vient d'écrire des données partagées : on rafraîchit sans attendre le prochain tick
+      let storageTimer = null;
+      window.addEventListener("storage", (ev) => {
+        const watched = [STORAGE_KEYS.allianceTdc, STORAGE_KEYS.allianceStats, STORAGE_KEYS.movements, STORAGE_KEYS.hunts];
+        if (!ev || !watched.includes(ev.key) || storageTimer) return;
+        storageTimer = setTimeout(() => {
+          storageTimer = null;
+          try { renderGlobalBubble(); } catch (e) {}
+          try { runPageTick(); } catch (e) {}
+        }, 300);
       });
 
       setInterval(runPageTick, 1000);
