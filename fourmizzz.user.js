@@ -7554,6 +7554,7 @@
         padding:14px;
       }
       .fmz-gb-head{
+        position:sticky;top:-11px;z-index:5;background:rgba(13,20,36,.99);margin-top:-11px;padding-top:11px;
         display:flex;justify-content:space-between;align-items:center;
         gap:6px;padding-bottom:8px;margin-bottom:8px;
         border-bottom:1px solid rgba(56,189,248,.22);
@@ -7920,11 +7921,15 @@
     }
   }
 
+  let lastTopObstruction = 0;
   function fitGlobalCards() {
     try {
       const vv = window.visualViewport;
       const vh = (vv && vv.height) || window.innerHeight;
-      const topEdge = (vv ? vv.offsetTop : 0) + getTopObstructionPx() + 8;
+      // Barre du jeu : si la détection échoue ponctuellement (0), on garde la dernière valeur connue
+      const ob = getTopObstructionPx();
+      if (ob > 0) lastTopObstruction = ob;
+      const topEdge = (vv ? vv.offsetTop : 0) + Math.max(ob, lastTopObstruction) + 8;
       document.querySelectorAll("#fmz-gb-root > #fmz-gb-card, #fmz-gb-left-dock > #fmz-gb-card").forEach((card) => {
         let top = null;
         let maxH;
@@ -7940,6 +7945,11 @@
         }
         if (top !== null && card.style.top !== top + "px") card.style.top = top + "px";
         if (card.style.maxHeight !== maxH + "px") card.style.maxHeight = maxH + "px";
+        // Contrôle final : si le haut du panneau dépasse encore sous la barre (marges, badge…), on réduit d'autant
+        if (!card.classList.contains("fmz-player-page")) {
+          const over = Math.ceil(topEdge - card.getBoundingClientRect().top);
+          if (over > 0) card.style.maxHeight = Math.max(140, maxH - over) + "px";
+        }
       });
     } catch (e) {}
   }
@@ -7955,6 +7965,8 @@
   }
   try {
     window.addEventListener("resize", scheduleFitCards, { passive: true });
+    window.addEventListener("scroll", scheduleFitCards, { passive: true });
+    setInterval(() => { if (!document.hidden) fitGlobalCards(); }, 1500);
     window.addEventListener("orientationchange", scheduleFitCards);
     if (window.visualViewport) window.visualViewport.addEventListener("resize", scheduleFitCards);
   } catch (e) {}
