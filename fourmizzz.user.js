@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.8.81
+// @version      1.8.83
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.8.81";
+    return "1.8.83";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -324,6 +324,21 @@
     }
   } catch (e) {}
 
+  // Un autre onglet a mis à jour la config alliance (ennemis, coordonnées, parts) : on la relit
+  function reloadAllianceCfgFromStorage() {
+    try {
+      const rawCfg = JSON.parse(localStorage.getItem(ALLIANCE_CFG_KEY) || "null");
+      if (rawCfg && typeof rawCfg === "object") {
+        allianceCfg = {
+          colonies: Array.isArray(rawCfg.colonies) ? rawCfg.colonies : null,
+          coords: rawCfg.coords && typeof rawCfg.coords === "object" ? rawCfg.coords : {},
+          shares: sanitizeShares(rawCfg.shares),
+          enemies: sanitizeEnemies(rawCfg.enemies)
+        };
+      }
+    } catch (e) {}
+  }
+
   function applyRemoteAllianceCfg(data) {
     if (!data || typeof data !== "object") return false;
     if (!("colonies" in data) && !("coords" in data) && !("shares" in data) && !("enemies" in data)) return false;
@@ -537,7 +552,9 @@
       const curUntil = cur ? Number(cur.until) || Number(cur.at) + LEADER_TTL_MS : 0;
       if (!forceTakeover && cur && cur.id !== TAB_ID && now < curUntil) {
         // Un onglet visible reprend la main sur un onglet caché (qui synchronise beaucoup moins souvent)
-        if (!(visible && cur.hidden)) return false;
+        const activeHere = visible && now - lastUserActivityAt < 2 * 60 * 1000;
+        const staleLeader = now - Number(cur.at || 0) > LEADER_TTL_MS;
+        if (!(visible && cur.hidden) && !(activeHere && staleLeader)) return false;
       }
       let delay = 60000;
       try {
@@ -4031,14 +4048,13 @@
     setSyncState("ok", "Synchro OK");
     const data = res.data || {};
     lastPullAt = Date.now();
-    if (typeof data.updatedAt === "number") lastSyncUpdatedAt = data.updatedAt;
+    const remoteStamp = typeof data.updatedAt === "number" ? data.updatedAt : null;
+    // Rien de nouveau : on peut avancer tout de suite. Sinon la version n'est mémorisée qu'une fois les données
+    // appliquées (une erreur en cours de route ne doit pas faire croire que tout est à jour).
+    if (data.unchanged && remoteStamp !== null) lastSyncUpdatedAt = remoteStamp;
     savePullState();
     if (data.unchanged) unchangedStreak++;
     else unchangedStreak = 0;
-
-    if (typeof data.updatedAt === "number") {
-      lastSyncUpdatedAt = data.updatedAt;
-    }
 
     pullPresence(baseUrl, token).catch(() => {});
 
@@ -4104,6 +4120,10 @@
     // Livraisons pas encore confirmées par le Worker : nouvel essai à chaque synchro
     try { flushPendingOrderOps(); } catch (e) {}
 
+    if (remoteStamp !== null) {
+      lastSyncUpdatedAt = remoteStamp;
+      savePullState();
+    }
     return true;
   }
 
@@ -10714,7 +10734,7 @@
         shares = sanitizeShares(raw);
       }
       // Appliqué tout de suite sur ce navigateur, puis envoyé au Worker pour les autres joueurs
-      allianceCfg = { colonies: allianceCfg.colonies, coords: allianceCfg.coords, shares };
+      allianceCfg = { colonies: allianceCfg.colonies, coords: allianceCfg.coords, shares, enemies: allianceCfg.enemies || [] };
       try { localStorage.setItem(ALLIANCE_CFG_KEY, JSON.stringify(allianceCfg)); } catch (e) {}
       prodCfgSend({ op: "setShares", shares }, act === "sh-reset" ? "✅ Tous les joueurs repassent en calcul automatique." : "✅ Pourcentages enregistrés (visibles par tous à la prochaine synchro).", "shares");
       return;
@@ -12404,7 +12424,13 @@
       // Un autre onglet vient d'écrire des données partagées : on rafraîchit sans attendre le prochain tick
       let storageTimer = null;
       window.addEventListener("storage", (ev) => {
-        const watched = [STORAGE_KEYS.allianceTdc, STORAGE_KEYS.allianceStats, STORAGE_KEYS.movements, STORAGE_KEYS.hunts];
+        // Variables gardées en mémoire par chaque onglet : on les recharge quand un autre onglet les a modifiées
+        if (ev && ev.key === STORAGE_KEYS.convoyOrders) {
+          try { convoyOrders = readJsonArray(STORAGE_KEYS.convoyOrders); } catch (e) {}
+        }
+        if (ev && ev.key === ALLIANCE_CFG_KEY) reloadAllianceCfgFromStorage();
+        const watched = [STORAGE_KEYS.allianceTdc, STORAGE_KEYS.allianceStats, STORAGE_KEYS.movements, STORAGE_KEYS.hunts,
+          STORAGE_KEYS.attacks, STORAGE_KEYS.convoyOrders, ALLIANCE_CFG_KEY];
         if (!ev || !watched.includes(ev.key) || storageTimer) return;
         storageTimer = setTimeout(() => {
           storageTimer = null;
