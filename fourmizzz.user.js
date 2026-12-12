@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.8.91
+// @version      1.8.92
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.8.91";
+    return "1.8.92";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -1740,10 +1740,38 @@
     return removed;
   }
 
+  // Remise à zéro de l'historique des stats (chassé, floods, attaques, convois…). Une copie de sécurité de l'ancien
+  // historique est gardée dans le stockage local (clé HISTORY_BACKUP_KEY) au cas où.
+  function resetAllianceHistory() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.allianceHistory);
+      if (raw) localStorage.setItem(HISTORY_BACKUP_KEY, raw);
+    } catch (e) {}
+    try {
+      localStorage.setItem(STORAGE_KEYS.allianceHistory, JSON.stringify({ since: Date.now(), events: {} }));
+    } catch (e) {}
+    historyRev++;
+    lastHistoryRecordAt = 0;
+  }
+
+  // Remise à zéro automatique, une seule fois par navigateur : change la valeur de HISTORY_RESET_TOKEN dans une
+  // prochaine version pour forcer une nouvelle remise à zéro chez tous les joueurs (anciennes données faussées).
+  const HISTORY_RESET_TOKEN = "2026-12-12-a";
+  const HISTORY_RESET_TOKEN_KEY = "fmz_alliance_history_reset_token_v1";
+  let historyResetChecked = false;
+  function applyHistoryResetOnce() {
+    try {
+      if (localStorage.getItem(HISTORY_RESET_TOKEN_KEY) === HISTORY_RESET_TOKEN) return;
+      localStorage.setItem(HISTORY_RESET_TOKEN_KEY, HISTORY_RESET_TOKEN); // d'abord : un autre onglet ne le refera pas
+      if (localStorage.getItem(STORAGE_KEYS.allianceHistory)) resetAllianceHistory();
+    } catch (e) {}
+  }
+
   function recordAllianceHistory(force = false) {
     const now = Date.now();
     if (!force && now - lastHistoryRecordAt < 4000) return;
     lastHistoryRecordAt = now;
+    if (!historyResetChecked) { historyResetChecked = true; applyHistoryResetOnce(); }
     const hist = readAllianceHistory();
     const ev = hist.events;
     let changed = false;
@@ -1953,6 +1981,7 @@
       <div class="fmz-gb-head">
         <b>📈 Stats alliance ${OWN_ALLIANCE_TAG}</b>
         <div class="fmz-gb-head-actions">
+          <button id="fmz-gb-ap-reset" class="fmz-gb-btn" type="button" title="Remettre à zéro l'historique des stats (chassé, floods, attaques, convois)">🗑️</button>
           <button id="fmz-gb-ap-back" class="fmz-gb-btn" type="button" title="Retour au tableau de bord">← Retour</button>
           <button id="fmz-gb-ap-close" class="fmz-gb-btn" type="button" title="Réduire">Réduire ▾</button>
         </div>
@@ -9886,6 +9915,14 @@
     if (apTabBtn && apTabBtn.closest("#fmz-gb-card")) {
       allianceStatsTab = apTabBtn.getAttribute("data-ap-tab") || "hunts";
       renderGlobalBubble(true);
+      return;
+    }
+
+    if (target.closest("#fmz-gb-ap-reset")) {
+      if (window.confirm("Remettre à zéro l'historique des stats (chassé, floods, attaques, convois) sur ce navigateur ?\nLe graphique du TDC n'est pas concerné.")) {
+        resetAllianceHistory();
+        renderGlobalBubble(true);
+      }
       return;
     }
 
