@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.8.83
+// @version      1.8.84
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.8.83";
+    return "1.8.84";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -9101,35 +9101,66 @@
     return `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg"><line x1="${padX}" x2="${W - padX}" y1="${H - padB}" y2="${H - padB}" stroke="rgba(148,163,184,.35)" stroke-width="1"></line>${g}</svg>`;
   }
 
-  function insightLineSvg(values, labels, color) {
+  // Courbe simple. Avec refValue (ex. le TDC actuel), une barre jaune est tracée à cette valeur et la courbe est
+  // verte quand elle est au-dessus de la barre, rouge quand elle passe en dessous.
+  function insightLineSvg(values, labels, color, refValue) {
     const W = 300, H = 84, padT = 8, padB = 14, padX = 6;
     const n = values.length;
     const known = values.filter((v) => v != null);
     if (!known.length) return "";
-    const lo = Math.min(...known);
-    const hi = Math.max(...known);
+    const ref = Number(refValue) > 0 ? Number(refValue) : null;
+    const lo = Math.min(...known, ...(ref != null ? [ref] : []));
+    const hi = Math.max(...known, ...(ref != null ? [ref] : []));
     const span = hi - lo || 1;
     const innerH = H - padT - padB;
     const stepX = n > 1 ? (W - padX * 2) / (n - 1) : 0;
     const px = (i) => padX + i * stepX;
     const py = (v) => (hi === lo ? padT + innerH / 2 : padT + innerH - ((v - lo) / span) * innerH);
-    let path = "";
-    let pen = false;
-    values.forEach((v, i) => {
-      if (v == null) { pen = false; return; }
-      path += `${pen ? "L" : "M"}${px(i).toFixed(1)} ${py(v).toFixed(1)} `;
-      pen = true;
-    });
+    const UP = "#34d399", DOWN = "#f87171", REF = "#facc15";
+    const colorOf = (v) => (ref == null ? color : v >= ref ? UP : DOWN);
+    const f = (num) => num.toFixed(1);
+
+    let lines = "";
+    if (ref == null) {
+      let path = "";
+      let pen = false;
+      values.forEach((v, i) => {
+        if (v == null) { pen = false; return; }
+        path += `${pen ? "L" : "M"}${f(px(i))} ${f(py(v))} `;
+        pen = true;
+      });
+      lines = `<path d="${path}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linejoin="round"></path>`;
+    } else {
+      // Un segment par paire de points consécutifs ; coupé à la barre quand la courbe la traverse
+      const seg = (x1, y1, x2, y2, col) =>
+        `<line x1="${f(x1)}" y1="${f(y1)}" x2="${f(x2)}" y2="${f(y2)}" stroke="${col}" stroke-width="1.8" stroke-linecap="round"></line>`;
+      for (let i = 1; i < n; i++) {
+        const a = values[i - 1], b = values[i];
+        if (a == null || b == null) continue;
+        const x1 = px(i - 1), y1 = py(a), x2 = px(i), y2 = py(b);
+        if ((a - ref) * (b - ref) < 0) {
+          const t = (ref - a) / (b - a);
+          const xc = x1 + (x2 - x1) * t, yc = py(ref);
+          lines += seg(x1, y1, xc, yc, colorOf(a)) + seg(xc, yc, x2, y2, colorOf(b));
+        } else {
+          lines += seg(x1, y1, x2, y2, colorOf(a === ref ? b : a));
+        }
+      }
+    }
+
     let dots = "";
     values.forEach((v, i) => {
       if (v == null) return;
-      dots += `<circle cx="${px(i).toFixed(1)}" cy="${py(v).toFixed(1)}" r="${n <= 8 ? 2.6 : 1.8}" fill="${color}"><title>${esc(labels[i])} : ${esc(formatNumber(v))}</title></circle>`;
+      dots += `<circle cx="${f(px(i))}" cy="${f(py(v))}" r="${n <= 8 ? 2.6 : 1.8}" fill="${colorOf(v)}"><title>${esc(labels[i])} : ${esc(formatNumber(v))}</title></circle>`;
     });
     let ticks = "";
     values.forEach((v, i) => {
-      if (n <= 8 || i % 6 === 0 || i === n - 1) ticks += `<text x="${px(i).toFixed(1)}" y="${H - 3}" text-anchor="middle" font-size="8" fill="#94a3b8">${esc(labels[i])}</text>`;
+      if (n <= 8 || i % 6 === 0 || i === n - 1) ticks += `<text x="${f(px(i))}" y="${H - 3}" text-anchor="middle" font-size="8" fill="#94a3b8">${esc(labels[i])}</text>`;
     });
-    return `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg"><line x1="${padX}" x2="${W - padX}" y1="${H - padB}" y2="${H - padB}" stroke="rgba(148,163,184,.35)" stroke-width="1"></line><path d="${path}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linejoin="round"></path>${dots}${ticks}</svg>`;
+    const refBar = ref != null
+      ? `<line x1="${padX}" x2="${W - padX}" y1="${f(py(ref))}" y2="${f(py(ref))}" stroke="${REF}" stroke-width="1.6" stroke-opacity=".9"><title>TDC actuel : ${esc(formatNumber(ref))} cm²</title></line>`
+      : "";
+    return `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg"><line x1="${padX}" x2="${W - padX}" y1="${H - padB}" y2="${H - padB}" stroke="rgba(148,163,184,.35)" stroke-width="1"></line>${refBar}${lines}${dots}${ticks}</svg>`;
   }
 
   // ---- Graphique « Mouvements de TDC » : courbe du TDC (48 h) + chaque gain / perte avec sa source ----
@@ -9279,10 +9310,17 @@
     const wVals = (ser.workers || []).map((v) => (v == null ? null : Number(v)));
     const wKnown = wVals.filter((v) => v != null);
     const wDelta = wKnown.length > 1 ? wKnown[wKnown.length - 1] - wKnown[0] : 0;
+    // TDC actuel du joueur : relevé local, sinon dernier point de l'historique du Worker
+    let curTdc = Number(getPlayerTdc(key)) || 0;
+    if (!(curTdc > 0) && d.tdcMoves && Array.isArray(d.tdcMoves.series) && d.tdcMoves.series.length) {
+      const lastPt = d.tdcMoves.series[d.tdcMoves.series.length - 1];
+      curTdc = Number(lastPt && lastPt[1]) || 0;
+    }
     const wHtml = `
       <div class="fmz-ch">
         <div class="fmz-ch-head"><span>👷 Ouvrières</span><span class="fmz-ch-sum">${wKnown.length ? `${formatNumber(wKnown[wKnown.length - 1])}${wDelta ? ` (${wDelta > 0 ? "+" : "−"}${formatNumber(Math.abs(wDelta))} sur ${per})` : ""}` : "—"}</span></div>
-        ${wKnown.length ? insightLineSvg(wVals, labels, "#2dd4bf") : `<div class="fmz-gb-empty">Pas encore d'historique d'ouvrières (se remplit au fil des relevés).</div>`}
+        ${wKnown.length ? insightLineSvg(wVals, labels, "#2dd4bf", curTdc) : `<div class="fmz-gb-empty">Pas encore d'historique d'ouvrières (se remplit au fil des relevés).</div>`}
+        ${wKnown.length && curTdc > 0 ? `<div class="fmz-ch-note"><span style="color:#facc15">▬</span> TDC actuel : ${esc(formatNumber(curTdc))} cm² · <span style="color:#34d399">au-dessus</span> / <span style="color:#f87171">en dessous</span> de la barre</div>` : ""}
       </div>`;
 
     return `
