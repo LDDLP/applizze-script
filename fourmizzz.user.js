@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.8.88
+// @version      1.8.89
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.8.88";
+    return "1.8.87";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -1735,6 +1735,52 @@
     return { since: Date.now(), events: {} };
   }
 
+  // ---- Doublons d'attaques / chasses ----
+  // La signature d'un mouvement contient la minute d'arrivée : quand l'heure d'arrivée relue bouge d'une minute
+  // (compte à rebours arrondi), le même mouvement reçoit une nouvelle signature et serait compté plusieurs fois.
+  // Deux événements « identiques » (même type, même joueur, même cible et même nombre de fourmis pour une attaque ;
+  // même joueur et même surface pour une chasse) qui arrivent à moins de 3 min d'écart sont donc un seul mouvement.
+  const HISTORY_DUP_WINDOW_MS = 3 * 60 * 1000;
+  const HISTORY_BACKUP_KEY = "fmz_alliance_history_backup_v1";
+  let historyDedupedOnce = false;
+
+  function historyDupKey(e) {
+    if (!e) return "";
+    if (e.k === "a") return "a|" + normalizePseudo(e.p) + "|" + normalizePseudo(e.t) + "|" + (Number(e.n) || 0);
+    if (e.k === "h") return "h|" + normalizePseudo(e.p) + "|" + (Number(e.v) || 0);
+    return "";
+  }
+
+  // Retire des événements déjà enregistrés les doublons d'un même mouvement. Renvoie le nombre retiré.
+  function dedupeHistoryEvents(ev) {
+    const groups = new Map();
+    Object.keys(ev).forEach((id) => {
+      const key = historyDupKey(ev[id]);
+      if (!key) return;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(id);
+    });
+    let removed = 0;
+    groups.forEach((ids) => {
+      if (ids.length < 2) return;
+      ids.sort((x, y) => Number(ev[x].at) - Number(ev[y].at));
+      let keep = null;
+      ids.forEach((id) => {
+        if (keep && Number(ev[id].at) - Number(ev[keep].at) <= HISTORY_DUP_WINDOW_MS) {
+          const k = ev[keep];
+          const d = ev[id];
+          // on garde la copie dont le résultat est connu
+          if (k.k === "a" && k.u && !d.u) { k.f = d.f; k.u = d.u; k.v = d.v; }
+          delete ev[id];
+          removed++;
+        } else {
+          keep = id;
+        }
+      });
+    });
+    return removed;
+  }
+
   function recordAllianceHistory(force = false) {
     const now = Date.now();
     if (!force && now - lastHistoryRecordAt < 4000) return;
@@ -1743,8 +1789,38 @@
     const ev = hist.events;
     let changed = false;
 
+    // Nettoyage des doublons déjà enregistrés (une fois par chargement de page) ; copie de sécurité avant la première suppression
+    if (!historyDedupedOnce) {
+      historyDedupedOnce = true;
+      let raw = null;
+      try { raw = localStorage.getItem(STORAGE_KEYS.allianceHistory); } catch (e) {}
+      const removed = dedupeHistoryEvents(ev);
+      if (removed > 0) {
+        changed = true;
+        try { if (raw && !localStorage.getItem(HISTORY_BACKUP_KEY)) localStorage.setItem(HISTORY_BACKUP_KEY, raw); } catch (e) {}
+        try { console.info("[LDDLP] Historique : " + removed + " doublon(s) d'attaques / chasses retiré(s)."); } catch (e) {}
+      }
+    }
+
+    // Événements vus pendant ce passage (sert à retirer ceux qui ont disparu avant leur arrivée)
+    const live = new Set();
+    const findSame = (e) => {
+      const key = historyDupKey(e);
+      if (!key) return null;
+      for (const oid of Object.keys(ev)) {
+        const o = ev[oid];
+        if (historyDupKey(o) === key && Math.abs(Number(o.at) - Number(e.at)) <= HISTORY_DUP_WINDOW_MS) return oid;
+      }
+      return null;
+    };
+
     // Un événement encore à venir est mis à jour ; une fois arrivé, il est figé.
     const upsert = (id, e) => {
+      if (!ev[id]) {
+        const same = findSame(e);
+        if (same) id = same; // même mouvement sous une autre signature : on ne le compte pas deux fois
+      }
+      live.add(id);
       const old = ev[id];
       if (old && Number(old.at) <= now) return;
       if (old && JSON.stringify(old) === JSON.stringify(e)) return;
@@ -1759,7 +1835,9 @@
       if (!at || at > now || !(Number(h.area) > 0)) return;
       const id = "h:" + String(h.sig || h.id);
       if (ev[id]) return;
-      ev[id] = { k: "h", p: playerDisplayName(h.player), v: Math.floor(Number(h.area)), at };
+      const hev = { k: "h", p: playerDisplayName(h.player), v: Math.floor(Number(h.area)), at };
+      if (findSame(hev)) return; // déjà compté sous une autre signature
+      ev[id] = hev;
       changed = true;
     });
 
@@ -1807,6 +1885,11 @@
     // Les convois arrivés restent figés dans l'historique.
     Object.keys(ev).forEach((id) => {
       if (id.startsWith("c:") && Number(ev[id].at) > now && !liveConvoyIds.has(id)) { delete ev[id]; changed = true; }
+    });
+
+    // Attaques / chasses pas encore arrivées qui ne sont plus listées (signature changée, attaque annulée) : retirées
+    Object.keys(ev).forEach((id) => {
+      if ((id.startsWith("a:") || id.startsWith("h:")) && Number(ev[id].at) > now && !live.has(id)) { delete ev[id]; changed = true; }
     });
 
     const limit = now - (HISTORY_DAYS + 1) * 86400000;
