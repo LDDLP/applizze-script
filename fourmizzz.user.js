@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.8.84
+// @version      1.8.88
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.8.84";
+    return "1.8.87";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -759,6 +759,115 @@
     return clean;
   }
 
+  // ===== Ouvrières réellement disponibles (plafond de production) =====
+  // Le cadran n'affiche que les ouvrières restées à la fourmilière : celles parties en convoi sont absentes jusqu'à
+  // l'arrivée du convoi, puis reviennent, même si le joueur ne se reconnecte pas. Le Worker partage, pour chaque joueur,
+  // son dernier relevé (workers + workersAt) et ses convois récents « away » [id, départ, arrivée, ouvrières].
+  // Les ouvrières disponibles à l'instant t se déduisent donc de ces données, identiques pour tout le monde :
+  //   dispo(t) = relevé + (ouvrières parties au moment du relevé) − (ouvrières parties à l'instant t)
+  const WORKERS_AWAY_SHARED_KEY = "fmz_workers_away_shared_v1";
+  const WORKERS_SLACK_MS = 3 * 60 * 1000; // un convoi parti juste avant / après le relevé : on le considère déjà parti
+  const WORKERS_AT_REFRESH_MS = 30 * 60 * 1000;
+
+  function readSharedAway() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(WORKERS_AWAY_SHARED_KEY) || "{}");
+      return raw && typeof raw === "object" ? raw : {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  function setSharedAway(norm, list) {
+    if (!norm || !Array.isArray(list)) return;
+    const clean = list
+      .filter((e) => Array.isArray(e) && Number.isFinite(Number(e[1])) && Number.isFinite(Number(e[2])) && Number(e[3]) > 0)
+      .slice(0, 60)
+      .map((e) => [String(e[0]), Number(e[1]), Number(e[2]), Math.floor(Number(e[3]))]);
+    try {
+      const map = readSharedAway();
+      if (JSON.stringify(map[norm] || []) === JSON.stringify(clean)) return;
+      if (clean.length) map[norm] = clean; else delete map[norm];
+      localStorage.setItem(WORKERS_AWAY_SHARED_KEY, JSON.stringify(map));
+    } catch (e) {}
+  }
+
+  // Modèle { base, at, away:[{id,s,r,a}] } : dernier relevé des ouvrières + convois connus. null si aucun relevé.
+  // sharedOnly : ignore le cadran en direct et les convois locaux (ce que voient les autres joueurs).
+  function workersModel(pseudo, sharedOnly = false) {
+    const norm = normalizePseudo(pseudo);
+    if (!norm) return null;
+    let base = null;
+    let at = 0;
+    const prof = getPlayerProfile(pseudo);
+    if (prof && Number(prof.workers) > 0) {
+      base = Math.floor(Number(prof.workers));
+      at = Number(prof.workersAt) || 0;
+    }
+    const isMe = norm === normalizePseudo(getDevUser());
+    if (isMe && !sharedOnly) {
+      const live = readOwnResources();
+      if (live && Number(live.workers) > 0 && Number(live.at) > at) {
+        base = Math.floor(Number(live.workers));
+        at = Number(live.at);
+      }
+    }
+    if (base == null) return null;
+    const away = [];
+    const push = (id, s, r, a) => {
+      s = Number(s); r = Number(r); a = Math.floor(Number(a));
+      if (!(a > 0) || !Number.isFinite(s) || !Number.isFinite(r)) return;
+      if (away.some((x) => String(x.id) === String(id) || (Math.abs(x.s - s) < 180000 && Math.abs(x.r - r) < 180000))) return;
+      away.push({ id, s, r, a });
+    };
+    (readSharedAway()[norm] || []).forEach((e) => push(e[0], e[1], e[2], e[3]));
+    if (isMe && !sharedOnly) readConvoyAway().forEach((e) => push(e.id, e.startAt, e.returnAt, e.workers));
+    return { base, at, away };
+  }
+
+  // Ouvrières disponibles (à la fourmilière) à l'instant t
+  function workersFromModel(model, t) {
+    if (!model) return null;
+    if (!(model.at > 0) || !model.away.length) return model.base;
+    const awayAt = (x) => model.away.reduce((n, c) =>
+      n + ((c.s <= x || (c.s <= model.at + WORKERS_SLACK_MS && x >= model.at)) && c.r > x ? c.a : 0), 0);
+    return Math.max(0, model.base + awayAt(model.at) - awayAt(t));
+  }
+
+  // Instants où le nombre d'ouvrières disponibles change, entre from et to
+  function workersBreakpoints(model, from, to) {
+    const out = [];
+    if (!model || !(model.at > 0)) return out;
+    const add = (t) => { if (t > from && t < to) out.push(t); };
+    add(model.at);
+    model.away.forEach((c) => { add(c.s); add(c.r); });
+    return out;
+  }
+
+  // Ouvrières disponibles d'un joueur à l'instant t (maintenant par défaut), sinon null
+  function knownWorkersOf(pseudo, t) {
+    try {
+      const m = workersModel(pseudo);
+      return m ? workersFromModel(m, t == null ? Date.now() : t) : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // Intégrale de min(TDC, ouvrières disponibles) sur [from, to], en cm²·ms (le TDC est supposé constant)
+  function usefulTdcIntegral(tdc, model, from, to) {
+    if (!(to > from) || !(tdc > 0)) return 0;
+    if (!model) return tdc * (to - from);
+    const cuts = [from].concat(workersBreakpoints(model, from, to)).concat([to]).sort((a, b) => a - b);
+    let total = 0;
+    for (let i = 0; i < cuts.length - 1; i++) {
+      const a = cuts[i];
+      const b = cuts[i + 1];
+      if (b > a) total += Math.min(tdc, workersFromModel(model, a)) * (b - a);
+    }
+    return total;
+  }
+
   function readPlayerProfilesMap() {
     try {
       const raw = localStorage.getItem(STORAGE_KEYS.playerProfiles);
@@ -885,6 +994,7 @@
         pseudo: "",
         attackSpeed: null,
         workers: null,
+        workersAt: 0,
         food: null,
         wood: null,
         resAt: 0,
@@ -899,6 +1009,7 @@
       pseudo: cur.pseudo || playerDisplayName(pseudo),
       attackSpeed: cur.attackSpeed != null && Number.isFinite(Number(cur.attackSpeed)) ? Number(cur.attackSpeed) : null,
       workers: cur.workers != null && Number.isFinite(Number(cur.workers)) && Number(cur.workers) >= 0 ? Number(cur.workers) : null,
+      workersAt: Number(cur.workersAt || 0),
       food: cur.food != null && Number.isFinite(Number(cur.food)) && Number(cur.food) >= 0 ? Number(cur.food) : null,
       wood: cur.wood != null && Number.isFinite(Number(cur.wood)) && Number(cur.wood) >= 0 ? Number(cur.wood) : null,
       resAt: Number(cur.resAt || 0),
@@ -945,6 +1056,14 @@
       patch && patch.workers !== undefined
         ? (patch.workers != null && Number.isFinite(Number(patch.workers)) && Number(patch.workers) >= 0 ? Math.floor(Number(patch.workers)) : null)
         : (prev.workers ?? null);
+    // Date du relevé des ouvrières : celle fournie (relevé distant) ou maintenant. Ré-horodatée seulement si la valeur
+    // change ou après 30 min (le plafond de production se recalcule depuis cette date).
+    const prevWAt = Number(prev.workersAt || 0);
+    let nextWorkersAt = prevWAt;
+    if (patch && patch.workers !== undefined) {
+      const pAt = Number(patch.workersAt) > 0 ? Math.min(Number(patch.workersAt), Date.now()) : Date.now();
+      if ((prev.workers ?? null) !== (nextWorkers ?? null) || !prevWAt || pAt - prevWAt > WORKERS_AT_REFRESH_MS) nextWorkersAt = pAt;
+    }
     // Stocks exacts (pommes / bois) lus sur le cadran : partagés avec l'alliance via le Worker
     const hasRes = !!patch && patch.food !== undefined && patch.wood !== undefined;
     const patchFood = hasRes ? Number(patch.food) : NaN;
@@ -959,6 +1078,7 @@
       sameLevels(prev.lab, nextLab) &&
       (prev.attackSpeed ?? null) === (nextVa ?? null) &&
       (prev.workers ?? null) === (nextWorkers ?? null) &&
+      prevWAt === nextWorkersAt &&
       (prev.food ?? null) === (nextFood ?? null) &&
       (prev.wood ?? null) === (nextWood ?? null) &&
       Number(prev.resAt || 0) === Number(nextResAt || 0)
@@ -974,6 +1094,7 @@
           ? (patch.attackSpeed != null && Number.isFinite(Number(patch.attackSpeed)) ? Number(patch.attackSpeed) : null)
           : prev.attackSpeed,
       workers: nextWorkers,
+      workersAt: nextWorkersAt,
       food: nextFood,
       wood: nextWood,
       resAt: nextResAt,
@@ -997,7 +1118,8 @@
               pseudo: next.pseudo,
               ...(curTdc != null && curTdc > 0 ? { tdc: curTdc } : {}),
               attackSpeed: next.attackSpeed,
-              workers: next.workers,
+              ...(patch && patch.workers !== undefined && next.workers != null ? { workers: next.workers, workersAt: next.workersAt || Date.now() } : {}),
+              ...(norm === normalizePseudo(getDevUser()) && readCarryRatio() > 0 ? { carryRatio: readCarryRatio() } : {}),
               ...(next.food != null && next.wood != null ? { food: next.food, wood: next.wood, resAt: next.resAt } : {}),
               buildings: next.buildings,
               lab: next.lab,
@@ -1023,6 +1145,8 @@
       const norm = normalizePseudo(name);
       const map = readPlayerProfilesMap();
       const prev = map[norm] || {};
+      // Convois récents du joueur (ouvrières parties) : toujours pris tels que le Worker les renvoie
+      if (Array.isArray(p.away)) setSharedAway(norm, p.away);
       const remoteUpdated = Number(p.updatedAt || 0);
       const localUpdated = Number(prev.updatedAt || 0);
 
@@ -1062,7 +1186,12 @@
       }
       if (p.workers !== undefined && p.workers !== null && p.workers !== "") {
         const wNum = Number(p.workers);
-        if (Number.isFinite(wNum) && wNum >= 0) patch.workers = wNum;
+        const rWAt = Number(p.workersAt || 0);
+        // Un relevé distant plus ancien que celui déjà connu (ex. cadran en direct) ne l'écrase pas
+        if (Number.isFinite(wNum) && wNum >= 0 && !(rWAt > 0 && Number(prev.workersAt || 0) > rWAt)) {
+          patch.workers = wNum;
+          if (rWAt > 0) patch.workersAt = rWAt;
+        }
       }
 
       if (Object.keys(patch).length > 0) {
@@ -4469,7 +4598,6 @@
             tdcAt: Number(v.updatedAt) || now,
             alliance: OWN_ALLIANCE_TAG,
             attackSpeed: prof.attackSpeed ?? null,
-            workers: prof.workers ?? null,
             buildings: cleanLevelMap(prof.buildings, BUILDING_NAMES),
             lab: cleanLevelMap(prof.lab, LAB_NAMES),
             updatedAt: prof.updatedAt || now
@@ -4506,7 +4634,6 @@
           tdcAt: Number(v.updatedAt) || now,
           alliance: OWN_ALLIANCE_TAG,
           attackSpeed: prof.attackSpeed ?? null,
-          workers: prof.workers ?? null,
           buildings: cleanLevelMap(prof.buildings, BUILDING_NAMES),
           lab: cleanLevelMap(prof.lab, LAB_NAMES),
           updatedAt: prof.updatedAt || now
@@ -4740,6 +4867,92 @@
   // Lu directement dans la page, même fermé : textContent voit aussi les éléments masqués.
   const OWN_RES_KEY = "fmz_own_resources_v1";
   let lastResPanelSig = "";
+
+  // ===== Ouvrières parties en convoi =====
+  // Pendant un convoi, les ouvrières transportent et ne récoltent plus : le cadran n'affiche que celles restées à la
+  // fourmilière. Elles sont de nouveau disponibles à l'arrivée du convoi. Le Worker recalcule donc seul le nombre réel
+  // à n'importe quelle heure (relevé du joueur + convois partis / revenus depuis) : le joueur n'a pas à se reconnecter.
+  // Chaque convoi envoyé porte son nombre d'ouvrières (champ « ants »), calculé avec le ratio PROPRE au joueur.
+  const CONVOY_AWAY_KEY = "fmz_convoy_workers_away_v1";
+  const CARRY_KEY = "fmz_convoy_carry_v1";
+  const WORKERS_READ_SLACK_MS = 3 * 60 * 1000;
+
+  function readCarryRatio() {
+    try {
+      const r = JSON.parse(localStorage.getItem(CARRY_KEY) || "null");
+      return r && Number(r.ratio) > 0 ? Number(r.ratio) : 0;
+    } catch (e) {
+      return 0;
+    }
+  }
+
+  // Lit un champ du formulaire de convoi à partir de son libellé (ligne « Matériaux donnés » | champ)
+  function readCommerceField(labelRe) {
+    const rows = document.querySelectorAll("tr");
+    for (const tr of rows) {
+      if (tr.closest(".fmz-inline, #fmz-gb-root, #fmz-gb-left-dock")) continue;
+      const hasLabel = Array.from(tr.children).some((c) => {
+        const t = c.textContent || "";
+        return t.length < 60 && labelRe.test(t);
+      });
+      if (!hasLabel) continue;
+      const inp = tr.querySelector("input");
+      if (!inp) continue;
+      const n = parseInt(String(inp.value || "").replace(/\D/g, ""), 10);
+      return Number.isFinite(n) ? n : 0;
+    }
+    return 0;
+  }
+
+  // Le jeu calcule seul « Ouvrières requises » quand on saisit la quantité : on en déduit le ratio de CE joueur
+  function calibrateCarryRatio() {
+    if (!IS_COMMERCE) return;
+    try {
+      const apples = readCommerceField(/Nourriture\s+donn/i);
+      const wood = readCommerceField(/Mat[ée]riaux\s+donn/i);
+      const workers = readCommerceField(/Ouvri[èe]res\s+requises/i);
+      const total = apples + wood;
+      if (workers > 0 && total >= 20000) {
+        localStorage.setItem(CARRY_KEY, JSON.stringify({ ratio: total / workers, total, at: Date.now() }));
+      }
+    } catch (e) {}
+  }
+
+  function convoyWorkersNeeded(wood, apples) {
+    const ratio = readCarryRatio();
+    const total = Math.max(0, Number(wood) || 0) + Math.max(0, Number(apples) || 0);
+    return ratio > 0 && total > 0 ? Math.ceil(total / ratio - 1e-6) : 0;
+  }
+
+  function readConvoyAway(now = Date.now()) {
+    try {
+      const raw = JSON.parse(localStorage.getItem(CONVOY_AWAY_KEY) || "[]");
+      return (Array.isArray(raw) ? raw : []).filter((e) => e && Number(e.workers) > 0 && Number(e.returnAt) > now - 3 * 86400000);
+    } catch (e) {
+      return [];
+    }
+  }
+
+  // Convoi envoyé par le joueur : on garde ses ouvrières (retour = arrivée du convoi) pour son propre calculateur
+  function registerConvoyAway(cv, now = Date.now()) {
+    try {
+      const workers = Math.floor(Number(cv.ants) || 0);
+      const arrivalAt = Number(cv.arrivalAt);
+      if (!(workers > 0) || !Number.isFinite(arrivalAt)) return;
+      const list = readConvoyAway(now).filter((e) => String(e.id) !== String(cv.id));
+      list.push({ id: cv.id, workers, startAt: Number(cv.startAt) || now, returnAt: arrivalAt });
+      localStorage.setItem(CONVOY_AWAY_KEY, JSON.stringify(list.slice(-30)));
+    } catch (e) {}
+  }
+
+  // Ouvrières revenues de convoi depuis le relevé du cadran (parties avant ce relevé, arrivées depuis)
+  function ownWorkersReturnedSince(readAt, now = Date.now()) {
+    return readConvoyAway(now).reduce((n, e) => {
+      const left = Number(e.startAt) <= readAt + WORKERS_READ_SLACK_MS;
+      return n + (left && Number(e.returnAt) > readAt && Number(e.returnAt) <= now ? Math.floor(Number(e.workers)) : 0);
+    }, 0);
+  }
+
   let lastWorkersSyncAt = 0;
 
   function readOwnResources() {
@@ -4932,10 +5145,10 @@
     const res = readResourcePanel();
     if (!res || !res.ok) return;
     const v = res.values;
+    const now = Date.now();
     const sig = [v.workers, v.food, v.wood, v.tdc].join("|");
     if (sig === lastResPanelSig) return;
     lastResPanelSig = sig;
-    const now = Date.now();
     try {
       localStorage.setItem(OWN_RES_KEY, JSON.stringify({ ...v, at: now }));
     } catch (e) {}
@@ -5040,9 +5253,10 @@
     let wood = base.wood;
     let food = base.food;
     const tdcRaw = getPlayerTdc(pseudo);
-    const wk = knownWorkersOf(pseudo);
-    const tdc = wk != null ? Math.min(tdcRaw, wk) : tdcRaw; // pas plus de bois que d'ouvrières
-    if (tdc > 0 && dt > 0) wood += Math.floor((tdc * dt) / WOOD_TICK_MS);
+    // pas plus de bois que d'ouvrières disponibles, et ce nombre baisse pendant un convoi puis remonte à son arrivée
+    if (tdcRaw > 0 && dt > 0) {
+      wood += Math.floor(usefulTdcIntegral(tdcRaw, workersModel(pseudo, !!opts.sharedOnly), base.at, now) / WOOD_TICK_MS);
+    }
     const champ = (prof.buildings || {})["Champignonnière"];
     const perDay = champ ? CHAMPI_PROD_PER_DAY[Number(champ.level)] : null;
     if (perDay > 0 && dt > 0) food += Math.floor((perDay * dt) / 86400000);
@@ -6582,6 +6796,10 @@
       const destName = (cv.to && cv.to.name) || "";
       const destNorm = normalizePseudo(destName);
       const pendingMatch = consumePendingConvoyMatch(destNorm);
+      if (samePseudo(fromName, senderName)) {
+        const need = convoyWorkersNeeded(cv.wood, cv.apples);
+        if (need > 0) { cv.ants = need; registerConvoyAway(cv, now); }
+      }
 
       // Un convoi n'est imputé que sur un ordre dont le joueur connecté est le DONNEUR
       // et dont le destinataire est bien celui du convoi.
@@ -8717,7 +8935,7 @@
         ? `<b>${va}</b>`
         : `<span style="color:#94a3b8">Non renseignée</span>`;
 
-    const workersCount = getPlayerProfile(displayName).workers;
+    const workersCount = (() => { const w = knownWorkersOf(displayName); return w != null ? w : getPlayerProfile(displayName).workers; })();
     const workersBadge =
       workersCount != null
         ? `<b>${formatNumber(workersCount)}</b>`
@@ -10234,37 +10452,37 @@
   // hist = points [horodatage, tdc] ; cur = TDC actuel ; curAt = moment où cur a été relevé.
   // Avant le premier point connu on suppose la première valeur ; sans historique, le TDC actuel est supposé constant.
   // Retourne { avg, coverMs } : coverMs = durée réellement couverte par l'historique (0 = aucun historique).
-  // cap : nombre d'ouvrières connu → la production ne dépasse pas ce nombre (TDC utile = min(TDC, ouvrières))
+  // cap : modèle d'ouvrières (workersModel) ou nombre fixe → la production ne dépasse pas les ouvrières DISPONIBLES
+  // à chaque instant (TDC utile = min(TDC, ouvrières(t))) : le plafond baisse pendant un convoi et remonte à son arrivée.
   function prodTdcAverage(hist, cur, curAt, now, cap) {
     const W = 24 * 60 * 60 * 1000;
-    const lim = cap > 0 ? cap : Infinity;
-    cur = Math.min(cur, lim);
-    let pts = cleanTdcHist(hist).map((h) => [Math.min(h[0], now), Math.min(h[1], lim)]);
-    if (!pts.length) return { avg: cur, coverMs: 0 };
-    const last = pts[pts.length - 1];
-    if (last[1] !== cur) pts.push([Math.min(Math.max(curAt || now, last[0]), now), cur]);
+    const model = cap && typeof cap === "object" ? cap : null;
+    const fixed = !model && cap > 0 ? cap : Infinity;
+    const capAt = (t) => (model ? workersFromModel(model, t) : fixed);
     const start = now - W;
-    let total = 0;
-    for (let i = 0; i < pts.length; i++) {
-      const s = i === 0 ? start : Math.max(pts[i][0], start);
-      const e = i < pts.length - 1 ? Math.min(pts[i + 1][0], now) : now;
-      if (e > s) total += pts[i][1] * (e - s);
+    let pts = cleanTdcHist(hist).map((h) => [Math.min(h[0], now), h[1]]);
+    let coverMs = 0;
+    if (!pts.length) {
+      pts = [[start, cur]];
+    } else {
+      const last = pts[pts.length - 1];
+      if (last[1] !== cur) pts.push([Math.min(Math.max(curAt || now, last[0]), now), cur]);
+      coverMs = Math.min(W, Math.max(0, now - pts[0][0]));
     }
-    return { avg: total / W, coverMs: Math.min(W, Math.max(0, now - pts[0][0])) };
-  }
-
-  // Ouvrières connues d'un joueur (relevé partagé ; en direct pour soi-même), sinon null
-  function knownWorkersOf(pseudo) {
-    let w = null;
-    try {
-      const prof = getPlayerProfile(pseudo);
-      if (prof && Number(prof.workers) > 0) w = Math.floor(Number(prof.workers));
-      if (normalizePseudo(pseudo) === normalizePseudo(getDevUser())) {
-        const live = readOwnResources();
-        if (live && Number(live.workers) > 0) w = Math.floor(Number(live.workers));
-      }
-    } catch (e) {}
-    return w;
+    const cuts = new Set([start, now]);
+    pts.forEach((p) => { if (p[0] > start && p[0] < now) cuts.add(p[0]); });
+    workersBreakpoints(model, start, now).forEach((t) => cuts.add(t));
+    const sorted = Array.from(cuts).sort((a, b) => a - b);
+    let total = 0;
+    for (let i = 0; i < sorted.length - 1; i++) {
+      const a = sorted[i];
+      const b = sorted[i + 1];
+      if (!(b > a)) continue;
+      let v = pts[0][1];
+      for (let k = 0; k < pts.length; k++) { if (pts[k][0] <= a) v = pts[k][1]; else break; }
+      total += Math.min(v, capAt(a)) * (b - a);
+    }
+    return { avg: total / W, coverMs };
   }
 
   function collectProductionData() {
@@ -10302,8 +10520,9 @@
       }
       if (tdc > 0) {
         const rk = ranks[e.key];
-        const workers = knownWorkersOf(e.name);
-        const av = prodTdcAverage(entry && entry.hist, tdc, at, now, workers);
+        const wModel = workersModel(e.name);
+        const workers = wModel ? workersFromModel(wModel, now) : null;
+        const av = prodTdcAverage(entry && entry.hist, tdc, at, now, wModel);
         rows.push({ key: e.key, name: e.name, tdc, workers, capped: workers != null && tdc > workers, at, isLive, role: (rk && rk.t) || "", avgTdc: av.avg, coverMs: av.coverMs });
       } else {
         unknown.push(e.name);
@@ -12364,6 +12583,8 @@
     if (open) { forumMapCollect(); tick(); startLoop(); }
   }
 
+  let commerceCalibBound = false;
+
   function runPageTick() {
     if (!document.body) return;
     removeLegacyRessourcesPanel();
@@ -12382,6 +12603,13 @@
     if (IS_ATTACK_PAGE) reconcileArmeeAttacks();
     if (IS_ENNEMIE) setupAllianceAttackLimitBubble();
     if (IS_COMMERCE) {
+      calibrateCarryRatio();
+      if (!commerceCalibBound) {
+        commerceCalibBound = true;
+        ["input", "keyup", "change"].forEach((evName) => {
+          document.addEventListener(evName, () => setTimeout(calibrateCarryRatio, 250), true);
+        });
+      }
       consumePendingCommerceFillIfNeeded();
       reconcileCommerceConvoys();
     }
