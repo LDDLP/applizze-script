@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.8.90
+// @version      1.8.91
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.8.90";
+    return "1.8.91";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -240,7 +240,6 @@
   let lastReineSig = "";
 
   const prevPillCounts = { alliance: null, convoy: null, dome: null };
-  let cardFlashUntil = 0;
 
   const DEFAULT_PLAYERS = [
     { name: "peps", x: 80, y: 52, va: 0 },
@@ -312,19 +311,9 @@
   }
   let coordImportBusy = false;
   let coordImportTimer = null;
-  try {
-    const rawCfg = JSON.parse(localStorage.getItem(ALLIANCE_CFG_KEY) || "null");
-    if (rawCfg && typeof rawCfg === "object") {
-      allianceCfg = {
-        colonies: Array.isArray(rawCfg.colonies) ? rawCfg.colonies : null,
-        coords: rawCfg.coords && typeof rawCfg.coords === "object" ? rawCfg.coords : {},
-        shares: sanitizeShares(rawCfg.shares),
-        enemies: sanitizeEnemies(rawCfg.enemies)
-      };
-    }
-  } catch (e) {}
+  reloadAllianceCfgFromStorage(); // lecture initiale (la fonction est définie juste en dessous)
 
-  // Un autre onglet a mis à jour la config alliance (ennemis, coordonnées, parts) : on la relit
+  // Relit la config alliance (ennemis, coordonnées, parts) depuis le stockage : au démarrage, et quand un autre onglet la modifie
   function reloadAllianceCfgFromStorage() {
     try {
       const rawCfg = JSON.parse(localStorage.getItem(ALLIANCE_CFG_KEY) || "null");
@@ -665,16 +654,6 @@
     syncStatus = { state, label, at: Date.now() };
     if (isSessionLocked()) {
       accountDrawerOpen = false;
-    }
-  }
-
-  function triggerCardImportFlash() {
-    cardFlashUntil = Date.now() + 900;
-    const card = document.getElementById("fmz-gb-card");
-    if (card) {
-      card.classList.remove("fmz-import-flash");
-      void card.offsetWidth;
-      card.classList.add("fmz-import-flash");
     }
   }
 
@@ -1461,31 +1440,6 @@
     return null;
   }
 
-  function getHuntTdcSummary(huntItem) {
-    const chain = getHuntTdcChain().get(String((huntItem && (huntItem.sig || huntItem.id)) || ""));
-    if (chain && chain.before > 0) {
-      return {
-        hasTdc: true,
-        beforeTdc: chain.before,
-        afterTdc: chain.after,
-        gainedTdc: chain.gain
-      };
-    }
-    const playerPseudo = (huntItem && huntItem.player) || getDevUser();
-    const baseTdc = getPlayerTdc(playerPseudo);
-    if (!baseTdc || baseTdc <= 0) {
-      return { hasTdc: false, beforeTdc: null, afterTdc: null, gainedTdc: 0 };
-    }
-    const gainedTdc = Math.max(0, Number(huntItem && huntItem.area) || 0);
-    const afterTdc = baseTdc + gainedTdc;
-    return {
-      hasTdc: true,
-      beforeTdc: baseTdc,
-      afterTdc,
-      gainedTdc
-    };
-  }
-
   function estimateHuntDurationSec(areaVal) {
     const cleanArea = Math.max(0, Number(areaVal) || 0);
     if (cleanArea <= 0) return 0;
@@ -1571,30 +1525,7 @@
         const tBefore = getRun(a.target);
         const aBefore = getRun(a.attacker);
 
-        let willFail = false;
-        let failReason = "";
-        let ratioPct = null;
-
-        if (tBefore != null && tBefore > 0 && aBefore != null && aBefore > 0) {
-          ratioPct = Math.round((tBefore / aBefore) * 100);
-          if (tBefore < aBefore * 0.5) {
-            willFail = true;
-            failReason = `cible trop petite (${ratioPct}% < 50%)`;
-          } else if (tBefore > aBefore * 3) {
-            willFail = true;
-            failReason = `cible trop grande (${ratioPct}% > 300%)`;
-          }
-        }
-
-        const maxSteal20 = tBefore != null && tBefore > 0 ? Math.floor(tBefore * 0.2) : null;
-        let taken = 0;
-        if (!willFail && tBefore != null && tBefore > 0) {
-          if (ants > 0) {
-            taken = Math.min(ants, maxSteal20);
-          } else {
-            taken = maxSteal20;
-          }
-        }
+        const { willFail, failReason, ratioPct, maxSteal20, taken } = evaluateAttackOutcome(tBefore, aBefore, ants);
 
         const tAfter = tBefore != null ? Math.max(0, tBefore - taken) : null;
         const aAfter = aBefore != null ? aBefore + taken : null;
@@ -2211,20 +2142,6 @@
       <div class="fmz-tdc-chart">${buildTdcChartSvg(d, tab.color)}</div>
       <div id="fmz-tdc-tip" class="fmz-tdc-tip">Touche la courbe pour lire une valeur</div>`;
 
-    const maxAbs = rows.reduce((m, r) => Math.max(m, Math.abs(r.gain)), 0) || 1;
-    const gainsFrom = new Date(d.gainsFrom).toLocaleDateString("fr-FR", { day: "2-digit", month: "2-digit" });
-    const rowsHtml = rows.length
-      ? rows.map((r, idx) => {
-          const w = Math.max(3, Math.round((Math.abs(r.gain) / maxAbs) * 100));
-          const col = r.gain >= 0 ? "#34d399" : "#f87171";
-          return `
-            <div class="fmz-ap-row">
-              <div class="fmz-ap-label"><span>${idx + 1}. ${pnLinkHtml(r.name)}</span><b style="color:${col}">${fmtSignedNum(r.gain)} cm² <span style="color:#94a3b8;font-weight:400">(${fmtSignedPct(r.pct)})</span></b></div>
-              <div class="fmz-ap-track"><div class="fmz-ap-bar" style="width:${w}%;background:${col}"></div></div>
-            </div>`;
-        }).join("")
-      : `<div class="fmz-gb-empty">Pas encore de point de départ par joueur : ils apparaissent dès la première journée d'historique complète.</div>`;
-
     return `
       ${head}
       ${summary}
@@ -2532,20 +2449,13 @@
     return getTdcChains().attacks;
   }
 
-  function getHuntTdcChain() {
-    return getTdcChains().hunts;
-  }
-
-  function getAttackEvaluation(attackItem) {
-    const chain = getAttackTdcChain().get(String((attackItem && (attackItem.sig || attackItem.id)) || ""));
-    if (chain) return chain;
-    const tBefore = getPlayerTdc(attackItem && attackItem.target);
-    const aBefore = getPlayerTdc(attackItem && attackItem.attacker);
-    const ants = Math.max(0, getAttackSentAnts(attackItem));
+  // Règles d'une attaque : la cible doit faire entre 50 % et 300 % du TDC de l'attaquant, sinon l'attaque échoue ;
+  // sinon l'attaquant prend au plus 20 % du TDC de la cible (et pas plus que le nombre de fourmis envoyées).
+  function evaluateAttackOutcome(tBefore, aBefore, ants) {
     let willFail = false;
     let failReason = "";
     let ratioPct = null;
-    if (tBefore && aBefore) {
+    if (tBefore != null && tBefore > 0 && aBefore != null && aBefore > 0) {
       ratioPct = Math.round((tBefore / aBefore) * 100);
       if (tBefore < aBefore * 0.5) {
         willFail = true;
@@ -2555,8 +2465,18 @@
         failReason = `cible trop grande (${ratioPct}% > 300%)`;
       }
     }
-    const maxSteal20 = tBefore ? Math.floor(tBefore * 0.2) : null;
-    const taken = willFail || !tBefore ? 0 : (ants > 0 ? Math.min(ants, maxSteal20) : maxSteal20);
+    const maxSteal20 = tBefore != null && tBefore > 0 ? Math.floor(tBefore * 0.2) : null;
+    const taken = !willFail && maxSteal20 !== null ? (ants > 0 ? Math.min(ants, maxSteal20) : maxSteal20) : 0;
+    return { willFail, failReason, ratioPct, maxSteal20, taken };
+  }
+
+  function getAttackEvaluation(attackItem) {
+    const chain = getAttackTdcChain().get(String((attackItem && (attackItem.sig || attackItem.id)) || ""));
+    if (chain) return chain;
+    const tBefore = getPlayerTdc(attackItem && attackItem.target);
+    const aBefore = getPlayerTdc(attackItem && attackItem.attacker);
+    const ants = Math.max(0, getAttackSentAnts(attackItem));
+    const { willFail, failReason, ratioPct, maxSteal20, taken } = evaluateAttackOutcome(tBefore, aBefore, ants);
     return {
       item: attackItem,
       ants,
@@ -2833,26 +2753,30 @@
         ? (currentAttackable === false ? "Hors de portée actuellement" : "Risque d'échec à ton arrivée")
         : (!travel ? "Coordonnées ou VA manquantes" : "TDC insuffisant pour vérifier la sécurité de l'attaque");
 
+    const attackEval = {
+      attackable: currentAttackable,
+      ratioPct: currentRatioPct,
+      safeToAttack,
+      safeReason,
+      baseTargetTdc,
+      projTargetTdc,
+      baseAttackerTdc,
+      projAttackerTdc,
+      targetVa,
+      attackerVa,
+      distance: travel ? travel.distance : null,
+      travelSec: travel ? travel.seconds : null,
+      arrivalAt,
+      arrivalAttackable,
+      arrivalRatioPct,
+      arrivalTargetTdc,
+      arrivalAttackerTdc,
+      arrivalReason: !travel ? "Coordonnées ou VA manquantes" : (arrivalRatioPct == null ? "TDC inconnu à l'arrivée" : `${arrivalRatioPct}% à l'arrivée`)
+    };
+
     if (!projTargetTdc || projTargetTdc <= 0 || !projAttackerTdc || projAttackerTdc <= 0) {
       return {
-        attackable: currentAttackable,
-        ratioPct: currentRatioPct,
-        safeToAttack,
-        safeReason,
-        baseTargetTdc,
-        projTargetTdc,
-        baseAttackerTdc,
-        projAttackerTdc,
-        targetVa,
-        attackerVa,
-        distance: travel ? travel.distance : null,
-        travelSec: travel ? travel.seconds : null,
-        arrivalAt,
-        arrivalAttackable,
-        arrivalRatioPct,
-        arrivalTargetTdc,
-        arrivalAttackerTdc,
-        arrivalReason: !travel ? "Coordonnées ou VA manquantes" : (arrivalRatioPct == null ? "TDC inconnu à l'arrivée" : `${arrivalRatioPct}% à l'arrivée`),
+        ...attackEval,
         reason: "TDC manquant pour évaluer 50%–300%"
       };
     }
@@ -2877,24 +2801,7 @@
     }
 
     return {
-      attackable: currentAttackable,
-      ratioPct: currentRatioPct,
-      safeToAttack,
-      safeReason,
-      baseTargetTdc,
-      projTargetTdc,
-      baseAttackerTdc,
-      projAttackerTdc,
-      targetVa,
-      attackerVa,
-      distance: travel ? travel.distance : null,
-      travelSec: travel ? travel.seconds : null,
-      arrivalAt,
-      arrivalAttackable,
-      arrivalRatioPct,
-      arrivalTargetTdc,
-      arrivalAttackerTdc,
-      arrivalReason: !travel ? "Coordonnées ou VA manquantes" : (arrivalRatioPct == null ? "TDC inconnu à l'arrivée" : `${arrivalRatioPct}% à l'arrivée`),
+      ...attackEval,
       reason
     };
   }
@@ -4385,13 +4292,6 @@
   // et réutilisée pour colorer les pseudos partout dans le script. Aucun appel réseau.
   const RANK_MAP_KEY = "fmz_member_ranks_v1";
   const RANK_LABELS = { C: "Chasseurs", G: "Greniers", P: "Passeurs", R: "Recrues" };
-  const RANK_PAGE_STYLE = {
-    G: { color: "#00c957", weight: "400", shadow: "none" },
-    P: { color: "#ff8c00", weight: "400", shadow: "none" },
-    C: { color: "#ff2400", weight: "400", shadow: "none" },
-    R: { color: "#707070", weight: "400", shadow: "none" }
-  };
-
   /* RANK-CORE-START */
   // Priorité si plusieurs tags : C, puis G, puis P, puis recrue.
   function parseRankTag(rawText) {
@@ -4696,24 +4596,7 @@
       map._lastScanAt = now;
       writeAllianceTdcMap(map);
       const statsPayload = computeAndStoreAllianceStatsFromMap(map, now);
-      const profilesMap = readPlayerProfilesMap();
-      const knownKeys = getKnownAllianceKeys();
-      const playersList = Object.entries(map)
-        .filter(([k, v]) => k && !k.startsWith("_") && knownKeys.has(k) && v && v.tdc > 0)
-        .map(([k, v]) => {
-          const prof = profilesMap[k] || {};
-          return {
-            name: playerDisplayName(v.pseudo),
-            pseudo: playerDisplayName(v.pseudo),
-            tdc: Math.floor(v.tdc),
-            tdcAt: Number(v.updatedAt) || now,
-            alliance: OWN_ALLIANCE_TAG,
-            attackSpeed: prof.attackSpeed ?? null,
-            buildings: cleanLevelMap(prof.buildings, BUILDING_NAMES),
-            lab: cleanLevelMap(prof.lab, LAB_NAMES),
-            updatedAt: prof.updatedAt || now
-          };
-        });
+      const playersList = buildPlayersPayloadList(map, now);
       // Les stats partent APRÈS les joueurs : le Worker doit d'abord connaître la liste officielle des membres.
       const playersPush = syncWithWorker({ kind: "players", alliance: OWN_ALLIANCE_TAG, players: playersList, members: scannedList }, "lddlp_players");
       if (statsPayload) {
@@ -4726,15 +4609,11 @@
     return count;
   }
 
-  // Renvoie au Worker la liste des joueurs (TDC lus sur la page Membres) puis les stats, sans relire la page.
-  function pushLocalPlayersToWorker() {
-    const auth = readMembersAuth();
-    if (!auth) return;
-    const map = readAllianceTdcMap();
-    const now = Date.now();
+  // Liste des joueurs envoyée au Worker : TDC lus sur la page Membres (avec leur date de lecture) + profil connu
+  function buildPlayersPayloadList(map, now) {
     const profilesMap = readPlayerProfilesMap();
     const knownKeys = getKnownAllianceKeys();
-    const playersList = Object.entries(map)
+    return Object.entries(map)
       .filter(([k, v]) => k && !k.startsWith("_") && knownKeys.has(k) && v && v.tdc > 0)
       .map(([k, v]) => {
         const prof = profilesMap[k] || {};
@@ -4750,6 +4629,15 @@
           updatedAt: prof.updatedAt || now
         };
       });
+  }
+
+  // Renvoie au Worker la liste des joueurs (TDC lus sur la page Membres) puis les stats, sans relire la page.
+  function pushLocalPlayersToWorker() {
+    const auth = readMembersAuth();
+    if (!auth) return;
+    const map = readAllianceTdcMap();
+    const now = Date.now();
+    const playersList = buildPlayersPayloadList(map, now);
     if (!playersList.length) return;
     const statsPayload = computeAndStoreAllianceStatsFromMap(map, now);
     const push = syncWithWorker({ kind: "players", alliance: OWN_ALLIANCE_TAG, players: playersList, members: auth.names }, "lddlp_players");
@@ -4986,7 +4874,6 @@
   // Chaque convoi envoyé porte son nombre d'ouvrières (champ « ants »), calculé avec le ratio PROPRE au joueur.
   const CONVOY_AWAY_KEY = "fmz_convoy_workers_away_v1";
   const CARRY_KEY = "fmz_convoy_carry_v1";
-  const WORKERS_READ_SLACK_MS = 3 * 60 * 1000;
 
   function readCarryRatio() {
     try {
@@ -5054,14 +4941,6 @@
       list.push({ id: cv.id, workers, startAt: Number(cv.startAt) || now, returnAt: arrivalAt });
       localStorage.setItem(CONVOY_AWAY_KEY, JSON.stringify(list.slice(-30)));
     } catch (e) {}
-  }
-
-  // Ouvrières revenues de convoi depuis le relevé du cadran (parties avant ce relevé, arrivées depuis)
-  function ownWorkersReturnedSince(readAt, now = Date.now()) {
-    return readConvoyAway(now).reduce((n, e) => {
-      const left = Number(e.startAt) <= readAt + WORKERS_READ_SLACK_MS;
-      return n + (left && Number(e.returnAt) > readAt && Number(e.returnAt) <= now ? Math.floor(Number(e.workers)) : 0);
-    }, 0);
   }
 
   let lastWorkersSyncAt = 0;
@@ -5913,10 +5792,6 @@
     importToastTimer = setTimeout(() => {
       bubble.classList.remove("show");
     }, 3000);
-  }
-
-  function showArmeeImportedBubble(message = "Attaques importées") {
-    showImportedToast(message);
   }
 
   // ---------- Attaques lancées : on retient l'armée envoyée au clic sur « Attaquer » ----------
@@ -7845,12 +7720,6 @@
       }
       #fmz-gb-auth .fmz-au-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;font-size:15px}
       #fmz-gb-auth .fmz-au-x{background:transparent;border:1px solid #334155;color:#cbd5e1;border-radius:8px;width:32px;height:32px;font-size:14px;cursor:pointer}
-      #fmz-gb-auth .fmz-au-tabs{display:flex;gap:6px;margin-bottom:10px}
-      #fmz-gb-auth .fmz-au-tab{
-        flex:1 1 0;height:36px;border-radius:9px;border:1px solid #334155;background:#0f172a;color:#94a3b8;
-        font:700 13px system-ui,sans-serif;cursor:pointer;margin:0;padding:0;
-      }
-      #fmz-gb-auth .fmz-au-tab.active{background:rgba(8,145,178,.32);color:#ecfeff;border-color:#22d3ee}
       #fmz-gb-auth .fmz-au-label{display:block;margin:8px 0 3px;color:#94a3b8;font-size:12px}
       #fmz-gb-auth .fmz-au-input{
         width:100%;box-sizing:border-box;height:40px;padding:0 10px;border-radius:9px;border:1px solid #334155;
@@ -7888,9 +7757,6 @@
       .fmz-gb-actions.wrap button{flex:1 1 62px}
       #fmz-gb-card.fmz-hud-enter{
         animation:fmzHudEnter .16s ease-out;
-      }
-      #fmz-gb-card.fmz-import-flash{
-        border-color:rgba(52,211,153,.9);
       }
       #fmz-gb-card.fmz-player-page{
         position:fixed;
@@ -7965,11 +7831,6 @@
       .fmz-gb-sync-badge.error::before{background:#f87171}
       .fmz-gb-link{color:#38bdf8;text-decoration:none;font-weight:700}
       .fmz-gb-link:hover{color:#7dd3fc;text-decoration:underline}
-      .fmz-gb-account-box{
-        background:rgba(9,15,28,.9);border:1px solid rgba(56,189,248,.35);border-radius:10px;
-        padding:8px;margin-bottom:8px;
-      }
-      .fmz-gb-account-row{display:flex;gap:6px;margin-top:6px}
       .fmz-gb-account-input{
         flex:1;background:#0f172a;color:#f8fafc;border:1px solid rgba(56,189,248,.4);
         border-radius:7px;padding:5px 8px;font-size:12px;
@@ -8012,22 +7873,6 @@
       .fmz-gb-row.will-fail{background:rgba(245,158,11,.14);border-left:2px solid #fbbf24;padding:6px 7px;border-radius:8px}
       .fmz-gb-row:first-of-type{border-top:none;padding-top:2px}
       .fmz-gb-row-top{display:flex;justify-content:space-between;align-items:center;gap:6px}
-      .fmz-gb-rank-btn{
-        display:flex;justify-content:space-between;align-items:center;gap:6px;width:100%;
-        background:transparent !important;border:none !important;color:#f1f5f9 !important;
-        padding:2px 0;cursor:pointer;text-align:left;font-size:12px;
-      }
-      .fmz-gb-rank-btn:hover .fmz-gb-rank-name{color:#67e8f9;text-decoration:underline}
-      .fmz-gb-rank-left{display:inline-flex;align-items:center;gap:5px;min-width:0;flex-wrap:wrap}
-      .fmz-gb-rank-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-      .fmz-gb-rank-counters{display:inline-flex;align-items:center;gap:4px;flex-shrink:0}
-      .fmz-gb-cnt-badge{
-        display:inline-flex;align-items:center;gap:2px;
-        background:rgba(15,23,42,.95);border:1px solid rgba(148,163,184,.28);
-        border-radius:6px;padding:1px 5px;font-size:10px;font-weight:700;color:#e2e8f0;
-        white-space:nowrap;
-      }
-      .fmz-gb-rank-right{display:inline-flex;align-items:center;gap:6px;flex-shrink:0}
       .fmz-gb-cd{white-space:nowrap;font-weight:700;font-size:11px;color:#67e8f9}
       .fmz-gb-cd.critical{
         color:#fecaca;background:rgba(153,27,27,.88);padding:1px 6px;border-radius:5px;
@@ -8041,7 +7886,6 @@
       .fmz-gb-tdc-down{color:#fca5a5;background:rgba(127,29,29,.45);border:1px solid rgba(248,113,113,.45)}
       .fmz-gb-tdc-up{color:#6ee7b7;background:rgba(6,78,59,.45);border:1px solid rgba(52,211,153,.45)}
       .fmz-gb-tdc-flat{color:#cbd5e1;background:rgba(30,41,59,.75);border:1px solid rgba(148,163,184,.25)}
-      .fmz-gb-rule{color:#6ee7b7;font-size:11px;margin-top:2px}
       .fmz-gb-fail{color:#fbbf24;font-size:11px;font-weight:700;margin-top:2px}
       .fmz-gb-prog{
         height:5px;background:rgba(30,41,59,.9);border-radius:999px;
@@ -8053,7 +7897,6 @@
         border-radius:999px;
       }
       .fmz-gb-empty{color:#94a3b8;font-size:11px}
-      .fmz-gb-grid2{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:5px}
       .fmz-gb-lbl{display:block;color:#94a3b8;font-size:11px;margin-top:5px}
       .fmz-gb-inp{
         width:100%;background:#0f172a;color:#f8fafc;border:1px solid rgba(56,189,248,.32);
@@ -8164,7 +8007,7 @@
 
       /* ---- Ergonomie : ce qui se touche a l'air touchable ---- */
       #fmz-gb-root, #fmz-gb-left-dock{-webkit-tap-highlight-color:transparent}
-      .fmz-gb-fab, .fmz-gb-btn, .fmz-gb-tab, .fmz-gb-filter-btn, .fmz-gb-rank-btn{
+      .fmz-gb-fab, .fmz-gb-btn, .fmz-gb-tab, .fmz-gb-filter-btn{
         transition:transform .08s ease,background-color .14s ease,border-color .14s ease,color .14s ease;
       }
       .fmz-gb-fab:active, .fmz-gb-btn:active, .fmz-gb-tab:active, .fmz-gb-filter-btn:active{transform:scale(.96)}
@@ -8180,9 +8023,6 @@
       .fmz-gb-btn{min-height:30px;padding:5px 10px}
       .fmz-gb-head{flex-wrap:wrap}
       .fmz-gb-head-actions{margin-left:auto}
-      .fmz-gb-rank-btn{min-height:34px;border-radius:8px}
-      .fmz-gb-rank-btn:active{background:rgba(56,189,248,.14) !important}
-      .fmz-gb-go{color:#67e8f9;font-size:18px;line-height:1;font-weight:700;margin-left:2px;opacity:.9}
       .fmz-gb-hint{font-size:11px;color:#94a3b8;margin:0 0 6px 2px}
       .fmz-gb-sec-title{cursor:pointer}
       /* Onglets des stats : défilables, avec un dégradé qui montre qu'il y a une suite */
@@ -8380,21 +8220,6 @@
       name: playerDisplayName(p.name),
       tdc: Math.floor(Number(p.tdc) || 0)
     }));
-  }
-
-  function getPlayerActivityCounts(playerName, now = Date.now()) {
-    const pKey = normalizePseudo(playerName);
-    const allAttacks = getAllAllianceAttacks(now);
-    const attacksCount = allAttacks.filter(
-      (a) => normalizePseudo(a.attacker) === pKey || normalizePseudo(a.target) === pKey
-    ).length;
-    const huntsCount = getAllActiveHunts(now).filter((h) => normalizePseudo(h.player) === pKey).length;
-    const convoySum = getConvoySummaryForUser(playerName, now);
-    const deliveriesCount = (convoySum.incoming || []).length + (convoySum.outgoing || []).length;
-    return {
-      movementsCount: attacksCount + huntsCount,
-      deliveriesCount
-    };
   }
 
   function buildStatsBubbleHtml(devUser, now, collapsedMap) {
@@ -9673,6 +9498,25 @@
     `;
   }
 
+  // Remplace le contenu d'un conteneur de panneaux en gardant la position de défilement du panneau ouvert.
+  // Sans ça, chaque rafraîchissement (synchro, mise à jour des graphiques…) reconstruisait le panneau
+  // et la page remontait en haut. `key` identifie ce qui est affiché : s'il change (autre onglet, autre joueur),
+  // on repart en haut ; sinon on remet exactement la position précédente.
+  function swapCardHtml(container, key, html) {
+    const old = container.querySelector("#fmz-gb-card");
+    const prevKey = container.dataset.fmzScrollKey || "";
+    const savedTop = old ? old.scrollTop : 0;
+    container.innerHTML = html;
+    container.dataset.fmzScrollKey = key;
+    const card = container.querySelector("#fmz-gb-card");
+    if (!card || !old || prevKey !== key) return;
+    card.classList.remove("fmz-hud-enter"); // pas de nouvelle animation d'ouverture à chaque rafraîchissement
+    const restore = () => { if (card.isConnected && Math.abs(card.scrollTop - savedTop) > 1) card.scrollTop = savedTop; };
+    restore();
+    requestAnimationFrame(restore);
+    setTimeout(restore, 120); // après le calcul de hauteur maximale (fitGlobalCards)
+  }
+
   function renderGlobalBubble(forceRender = false) {
     if (!ensureContainersAttached()) return;
     injectGlobalBubbleStyles();
@@ -9739,7 +9583,7 @@
           ? `<div id="fmz-gb-card" class="fmz-gb-card fmz-hud-enter">${allianceStatsPageOpen ? buildAllianceStatsPageHtml(devUser, now) : buildStatsBubbleHtml(devUser, now, collapsedMap)}</div>`
           : "";
 
-      leftDock.innerHTML = `
+      const leftDockHtml = `
         ${playerCardHtml}
         ${statsCardHtml}
         <div class="fmz-gb-top-row">${buildAuthFabHtml()}${buildUpdateLinkHtml()}<button id="fmz-gb-help-fab" class="fmz-gb-fab help" type="button" title="Aide : à quoi servent les boutons"><span>❓</span></button></div>
@@ -9752,6 +9596,11 @@
           </button>
         </div>
       `;
+      swapCardHtml(
+        leftDock,
+        ["pl", playersOpen ? 1 : 0, selectedPlayerKey, selectedPlayerTab, statsOpen ? 1 : 0, allianceStatsPageOpen ? 1 : 0, allianceStatsTab, allianceStatsPeriod].join("|"),
+        leftDockHtml
+      );
       refreshTabScrollHints();
     }
 
@@ -9760,19 +9609,6 @@
     let cardHtml = "";
     if (!playersOpen) {
       if (domeOpen) {
-        const accountBoxHtml =
-          false
-            ? `
-              <div class="fmz-gb-account-box">
-                <div class="fmz-gb-sub" style="margin-top:0;color:#cbd5e1">Pseudo actif : <b>${esc(devUser)}</b></div>
-                <div class="fmz-gb-account-row">
-                  <input id="fmz-gb-pseudo-input" class="fmz-gb-account-input" type="text" value="${esc(devUser)}" placeholder="Ton pseudo">
-                  <button id="fmz-gb-pseudo-save" class="fmz-gb-btn primary" type="button">OK</button>
-                </div>
-              </div>
-            `
-            : "";
-
         const attacksHtml = !myAttacks.length
           ? `<div class="fmz-gb-empty">Aucune attaque envoyée en cours.</div>`
           : myAttacks
@@ -9828,7 +9664,6 @@
             <div class="fmz-gb-status-bar">
               ${renderSyncStatusHtml()}
             </div>
-            ${accountBoxHtml}
             ${renderSectionBlock("dome_all_hunts", "🌍 Chasses en cours", allHunts.length, allHuntsHtml, "hunt", !!collapsedMap.dome_all_hunts)}
             ${renderSectionBlock("dome_hunts", "🏹 Mes chasses", myHunts.length, huntsHtml, "hunt", !!collapsedMap.dome_hunts)}
             ${renderSectionBlock("dome_attacks", "⚔️ Mes attaques", myAttacks.length, attacksHtml, "danger", !!collapsedMap.dome_attacks)}
@@ -9876,7 +9711,7 @@
 
     if (!isTypingInCard && (forceRender || rootSig !== lastRootSig)) {
       lastRootSig = rootSig;
-      root.innerHTML = `
+      const rootHtml = `
         ${cardHtml}
         <div class="fmz-gb-dock">
           <button id="fmz-gb-en-fab" class="fmz-gb-fab enemies ${enemiesOpen ? "active" : ""} ${enemyAttackCount ? "hot" : ""}" type="button" title="Ennemis">
@@ -9899,6 +9734,7 @@
           </button>
         </div>
       `;
+      swapCardHtml(root, ["rt", domeOpen ? 1 : 0, allianceOpen ? 1 : 0, convoyOpen ? 1 : 0, enemiesOpen ? 1 : 0, playersOpen ? 1 : 0].join("|"), rootHtml);
 
       const alFab = document.getElementById("fmz-gb-al-fab");
       const cvFab = document.getElementById("fmz-gb-cv-fab");
@@ -10330,7 +10166,6 @@
 
     if (target.matches("[data-od-f]")) {
       const id = target.getAttribute("data-od-id");
-      const field = target.getAttribute("data-od-f");
       const o = convoyOrders.find((item) => item && String(item.id) === String(id));
       const rem = o ? orderRemaining(o) : 0;
       const card = target.closest("[data-od-card]");
