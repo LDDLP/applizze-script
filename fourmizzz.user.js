@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.8.92
+// @version      1.8.94
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.8.92";
+    return "1.8.94";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -841,6 +841,36 @@
       : "";
   }
 
+  // Ouvrières d'une livraison d'ordre { wood, apples, movementId, by, ants } : exactes si connues, sinon estimées
+  // avec le ratio de transport du donneur (ressources portées par ouvrière).
+  function deliveryAnts(d, o) {
+    const fromName = (d && (d.by || d.loggedBy)) || (o && o.from) || "";
+    const direct = convoyAntsOf({ id: d && d.movementId, fromName, wood: d && d.wood, apples: d && d.apples, ants: d && d.ants });
+    if (direct > 0) return { n: direct, approx: false };
+    let ratio = 0;
+    try { ratio = Number(getPlayerProfile(fromName).carryRatio) || 0; } catch (e) {}
+    const total = (Number(d && d.wood) || 0) + (Number(d && d.apples) || 0);
+    return ratio > 0 && total > 0 ? { n: Math.ceil(total / ratio - 1e-6), approx: false } : { n: 0, approx: false };
+  }
+
+  // Total des ouvrières des livraisons d'un ordre (onlyFlying : seulement les convois encore en route)
+  function orderAnts(o, onlyFlying, now) {
+    let n = 0;
+    let approx = false;
+    for (const d of (o && o.deliveries) || []) {
+      if (!d) continue;
+      if (onlyFlying && !(Number(d.arrivalAt) > now)) continue;
+      const r = deliveryAnts(d, o);
+      n += r.n;
+      if (r.n > 0 && r.approx) approx = true;
+    }
+    return { n, approx };
+  }
+
+  function orderAntsText(a) {
+    return a && a.n > 0 ? `👷 ${a.approx ? "≈ " : ""}${formatNumber(a.n)} ouvrières` : "";
+  }
+
   // Instants où le nombre d'ouvrières disponibles change, entre from et to
   function workersBreakpoints(model, from, to) {
     const out = [];
@@ -909,6 +939,33 @@
     const n = Number(level);
     return Number.isFinite(n) && n >= 0 && n <= 50 ? 500 + 1200 * Math.pow(2, n) : null;
   }
+  // Remplissage de l'entrepôt de nourriture : production de la champignonnière jusqu'à la capacité
+  function foodFillHtml(prof, food, now) {
+    try {
+      const b = (prof && prof.buildings) || {};
+      const wh = b["Entrepôt de Nourriture"];
+      const champ = b["Champignonnière"];
+      const cap = wh ? warehouseCapacity(Number(wh.level)) : null;
+      const amount = Number(food);
+      if (!cap || !Number.isFinite(amount) || !champ) return "";
+      const perDay = CHAMPI_PROD_PER_DAY[Number(champ.level)];
+      if (!(perDay >= 0)) return "";
+      const left = cap - amount;
+      if (left <= 0) {
+        return `<div class="fmz-gb-sub">🍄 Entrepôt de nourriture <b>plein</b>${perDay > 0 ? ` : la production de la champignonnière (+${formatNumber(perDay)} / jour) est perdue tant qu'il n'est pas vidé` : ""}</div>`;
+      }
+      if (!(perDay > 0)) return `<div class="fmz-gb-sub">🍄 Champignonnière niveau 0 : aucune production</div>`;
+      const sec = Math.ceil((left / perDay) * 86400);
+      const at = new Date(now + sec * 1000);
+      const when = sec < 20 * 3600
+        ? at.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })
+        : at.toLocaleString("fr-FR", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+      return `<div class="fmz-gb-sub">🍄 +${formatNumber(perDay)} / jour · plein dans <b>${esc(formatDuration(sec))}</b> (vers ${esc(when)}) · reste ${formatNumber(left)} de place</div>`;
+    } catch (e) {
+      return "";
+    }
+  }
+
   // Ligne d'information liée au niveau d'un bâtiment (production de la champi, capacité des entrepôts)
   function buildingLevelInfoHtml(name, v) {
     const f = foldName(name);
@@ -1002,6 +1059,7 @@
         attackSpeed: null,
         workers: null,
         workersAt: 0,
+        carryRatio: 0,
         food: null,
         wood: null,
         resAt: 0,
@@ -1017,6 +1075,7 @@
       attackSpeed: cur.attackSpeed != null && Number.isFinite(Number(cur.attackSpeed)) ? Number(cur.attackSpeed) : null,
       workers: cur.workers != null && Number.isFinite(Number(cur.workers)) && Number(cur.workers) >= 0 ? Number(cur.workers) : null,
       workersAt: Number(cur.workersAt || 0),
+      carryRatio: Number(cur.carryRatio) > 0 ? Number(cur.carryRatio) : 0,
       food: cur.food != null && Number.isFinite(Number(cur.food)) && Number(cur.food) >= 0 ? Number(cur.food) : null,
       wood: cur.wood != null && Number.isFinite(Number(cur.wood)) && Number(cur.wood) >= 0 ? Number(cur.wood) : null,
       resAt: Number(cur.resAt || 0),
@@ -1079,6 +1138,7 @@
     const nextFood = resValid ? Math.floor(patchFood) : (prev.food ?? null);
     const nextWood = resValid ? Math.floor(patchWood) : (prev.wood ?? null);
     const nextResAt = resValid ? (Number(patch.resAt) || Date.now()) : Number(prev.resAt || 0);
+    const nextCarry = patch && Number(patch.carryRatio) > 0 ? Number(patch.carryRatio) : Number(prev.carryRatio || 0);
     if (
       map[norm] &&
       sameLevels(prev.buildings, nextBuildings) &&
@@ -1086,6 +1146,7 @@
       (prev.attackSpeed ?? null) === (nextVa ?? null) &&
       (prev.workers ?? null) === (nextWorkers ?? null) &&
       prevWAt === nextWorkersAt &&
+      Number(prev.carryRatio || 0) === nextCarry &&
       (prev.food ?? null) === (nextFood ?? null) &&
       (prev.wood ?? null) === (nextWood ?? null) &&
       Number(prev.resAt || 0) === Number(nextResAt || 0)
@@ -1102,6 +1163,7 @@
           : prev.attackSpeed,
       workers: nextWorkers,
       workersAt: nextWorkersAt,
+      carryRatio: nextCarry,
       food: nextFood,
       wood: nextWood,
       resAt: nextResAt,
@@ -1200,6 +1262,7 @@
           if (rWAt > 0) patch.workersAt = rWAt;
         }
       }
+      if (Number(p.carryRatio) > 0) patch.carryRatio = Number(p.carryRatio);
 
       if (Object.keys(patch).length > 0) {
         updatePlayerProfile(name, patch, false);
@@ -4904,7 +4967,20 @@
   const CONVOY_AWAY_KEY = "fmz_convoy_workers_away_v1";
   const CARRY_KEY = "fmz_convoy_carry_v1";
 
+  // Ratio de CE joueur déduit de son étable à pucerons : 10 × (1 + 0,05 × niveau) ressources par ouvrière
+  function ownAphidRatio() {
+    try {
+      const b = (getPlayerProfile(getDevUser()).buildings || {})["Etable à pucerons"];
+      const n = Number(b && b.level);
+      return Number.isFinite(n) && n >= 0 ? 10 * (1 + 0.05 * n) : 0;
+    } catch (e) {
+      return 0;
+    }
+  }
+
   function readCarryRatio() {
+    const byAphid = ownAphidRatio();
+    if (byAphid > 0) return byAphid;
     try {
       const r = JSON.parse(localStorage.getItem(CARRY_KEY) || "null");
       return r && Number(r.ratio) > 0 ? Number(r.ratio) : 0;
@@ -4941,6 +5017,10 @@
       const total = apples + wood;
       if (workers > 0 && total >= 20000) {
         localStorage.setItem(CARRY_KEY, JSON.stringify({ ratio: total / workers, total, at: Date.now() }));
+        const byAphid = ownAphidRatio();
+        if (byAphid > 0 && Math.abs(byAphid - total / workers) / byAphid > 0.01) {
+          console.warn("[LDDLP] Ratio de transport : formule étable à pucerons", byAphid, "≠ formulaire", total / workers);
+        }
       }
     } catch (e) {}
   }
@@ -6845,7 +6925,8 @@
           apples: cv.apples,
           at: now,
           arrivalAt: cv.arrivalAt,
-          movementId: cv.id
+          movementId: cv.id,
+          ...(Number(cv.ants) > 0 ? { ants: Math.floor(Number(cv.ants)) } : {})
         };
         const dupDelivery = matchingOrder.deliveries.some(
           (d) =>
@@ -8799,6 +8880,7 @@
               <span class="fmz-gb-cd" data-cd="${st.arrivalAt}">${formatDuration(leftSec)}</span>
             </div>
             <div class="fmz-gb-tdc">⏳ Livré, en route</div>
+            ${orderAntsText(orderAnts(o, true, now)) ? `<div class="fmz-gb-sub">${orderAntsText(orderAnts(o, true, now))}</div>` : ""}
           </div>`;
       })
       .join("");
@@ -8816,6 +8898,7 @@
               <span>✅</span>
             </div>
             <div class="fmz-gb-tdc">Soldé · arrivée à ${hh}h${mm}</div>
+            ${orderAntsText(orderAnts(o, false, now)) ? `<div class="fmz-gb-sub">${orderAntsText(orderAnts(o, false, now))}</div>` : ""}
             <div class="fmz-gb-sub">🗄️ Archivé dans <span class="fmz-gb-cd" data-cd="${st.expiresAt}">${formatDuration(leftSec)}</span></div>
           </div>`;
       })
@@ -8833,7 +8916,7 @@
               <span><b>${pnLinkHtml(fromN)}</b> → <b>${pnLinkHtml(toN)}</b></span>
               <span class="fmz-gb-cd" data-cd="${m.arrivalAt}">${formatDuration(leftSec)}</span>
             </div>
-            <div class="fmz-gb-tdc">🪵 ${formatNumber(m.wood)} · 🍎 ${formatNumber(m.apples)}</div>
+            <div class="fmz-gb-tdc">🪵 ${formatNumber(m.wood)} · 🍎 ${formatNumber(m.apples)}${convoyAntsHtml({ id: m.id, fromName: fromN, wood: m.wood, apples: m.apples, ants: m.ants })}</div>
           </div>`;
       });
     const ongoingHtml = !directRows.length ? `<div class="fmz-gb-empty">Aucun convoi en cours.</div>` : directRows.join("");
@@ -9076,6 +9159,7 @@
           <div class="fmz-gb-sec-body">
             ${resView
               ? stockLine("🍎", "Pommes", resView.food, "Entrepôt de Nourriture") +
+                foodFillHtml(prof, resView.food, now) +
                 stockLine("🪵", "Bois", resView.wood, "Entrepôt de Matériaux") +
                 (isMe && liveRes && Number.isFinite(Number(liveRes.workers))
                   ? `<div class="fmz-gb-sub">👷 Ouvrières : <b>${formatNumber(liveRes.workers)}</b>${Number.isFinite(Number(liveRes.tdc)) ? ` · 🌿 Terrain de chasse : <b>${formatNumber(liveRes.tdc)}</b> cm²` : ""}</div>`
@@ -11184,6 +11268,11 @@
     return r;
   }
 
+  function moAntsSub(o, onlyFlying, now) {
+    const t = orderAntsText(orderAnts(o, onlyFlying, now));
+    return t ? `<span class="fmz-mo-sub">${t}</span>` : "";
+  }
+
   function moInflight(o, now) {
     return moFlights(o, now).total;
   }
@@ -11270,13 +11359,13 @@
         ? `${fl.n} convois · dernier à ${esc(moFmtClock(fl.lastAt, now))}`
         : esc(moFmtClock(fl.nextAt, now));
       return `<tr class="${cls}"><td>${pnLinkHtml(playerDisplayName(o.from))}</td><td>${pnLinkHtml(playerDisplayName(o.to))}</td>`
-        + `<td class="fmz-mo-num">${formatNumber(fl.total)}<span class="fmz-mo-sub">sur ${formatNumber(o.amount)}</span></td>`
+        + `<td class="fmz-mo-num">${formatNumber(fl.total)}<span class="fmz-mo-sub">sur ${formatNumber(o.amount)}</span>${moAntsSub(o, true, now)}</td>`
         + `<td>dans ${esc(moFmtDur((fl.nextAt - now) / 1000))}<span class="fmz-mo-sub">${sub}</span>${moProxyHtml(o, now, true)}</td></tr>`;
     }).join("");
 
     const doneRows = done.map(({ o, st }) => {
       const cls = isOrderGiver(o, me) ? "fmz-mo-mine" : "";
-      return `<tr class="${cls}">${names(o)}<td>${esc(moFmtClock(st.treatedAt, now))}<span class="fmz-mo-sub">archivé dans ${esc(moFmtDur((st.expiresAt - now) / 1000))}</span>${moProxyHtml(o, now, false)}</td></tr>`;
+      return `<tr class="${cls}"><td>${pnLinkHtml(playerDisplayName(o.from))}</td><td>${pnLinkHtml(playerDisplayName(o.to))}</td><td class="fmz-mo-num">${formatNumber(o.amount)}${moAntsSub(o, false, now)}</td><td>${esc(moFmtClock(st.treatedAt, now))}<span class="fmz-mo-sub">archivé dans ${esc(moFmtDur((st.expiresAt - now) / 1000))}</span>${moProxyHtml(o, now, false)}</td></tr>`;
     }).join("");
 
     return section("📥 Ordres en attente de traitement", pend.length, "<th>Donneur</th><th>Receveur</th><th>Montant</th><th>État</th>", pendRows, "Aucun ordre en attente.")
