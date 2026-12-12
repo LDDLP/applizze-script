@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.8.94
+// @version      1.8.95
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -4127,6 +4127,14 @@
   }
 
   let presenceByKey = {};
+  // Onglet « Script » (visible par DEADKAT seulement) : version du script de chaque joueur, renvoyée par le Worker
+  let scriptVersionByKey = {};
+  let scriptPanelOpen = false;
+  let scriptVersionsRev = 0;
+  const SCRIPT_VIEWER_KEY = "deadkat";
+  function isScriptViewer() {
+    return normalizePseudo(getDevUser()) === SCRIPT_VIEWER_KEY;
+  }
   let presenceFetchedAt = 0;
   let presenceWriteMs = 3 * 60 * 1000;
   const presenceClearedLocal = {};
@@ -4134,15 +4142,21 @@
 
   async function pullPresence(baseUrl, token, force = false) {
     // La présence n'est affichée que dans la bulle Stats : inutile de l'interroger en arrière-plan.
-    if (!force && !isStatsBubbleOpen()) return;
+    if (!force && !isStatsBubbleOpen() && !scriptPanelOpen) return;
     if (Date.now() - presenceFetchedAt < (force ? 30 * 1000 : 3 * 60 * 1000)) return;
     presenceFetchedAt = Date.now();
     const res = await httpJsonRequest("GET", `${baseUrl}/api/presence`, undefined, token);
     if (!res.ok || !res.data || res.data.ok !== true) return;
     const map = {};
+    const vmap = {};
     Object.values(res.data.players || {}).forEach((v) => {
-      if (v && v.name) map[normalizePseudo(v.name)] = Number(v.at) || 0;
+      if (v && v.name) {
+        map[normalizePseudo(v.name)] = Number(v.at) || 0;
+        if (v.v) vmap[normalizePseudo(v.name)] = String(v.v);
+      }
     });
+    if (JSON.stringify(vmap) !== JSON.stringify(scriptVersionByKey)) scriptVersionsRev++;
+    scriptVersionByKey = vmap;
     Object.keys(presenceClearedLocal).forEach((k) => {
       if ((map[k] || 0) <= presenceClearedLocal[k]) map[k] = 0;
     });
@@ -4264,7 +4278,7 @@
       return false;
     }
 
-    const syncQs = ["scope=active"];
+    const syncQs = ["scope=active", `sv=${encodeURIComponent(SCRIPT_VERSION)}`];
     if (!force && (document.hidden || Date.now() - lastUserActivityAt > IDLE_AFTER_MS)) syncQs.push("bg=1");
     if (!force && lastSyncUpdatedAt) syncQs.push(`since=${lastSyncUpdatedAt}`);
     const syncUrl = `${baseUrl}/api/sync?${syncQs.join("&")}`;
@@ -4481,6 +4495,69 @@
   }
 
   // Pseudo cliquable : un clic ouvre la page joueur (voir handleGlobalBubbleClick)
+  // ---- Onglet « Script » (DEADKAT) : qui a quelle version du script ----
+  function buildScriptVersionsHtml(now) {
+    const me = normalizePseudo(getDevUser());
+    const names = new Map();
+    const auth = readMembersAuth();
+    if (auth && Array.isArray(auth.names) && auth.names.length) auth.names.forEach((n) => names.set(normalizePseudo(n), n));
+    else getKnownAllianceKeys().forEach((k) => names.set(k, k));
+    names.set(me, getDevUser());
+
+    // Dernière version connue : la plus haute vue chez un joueur, chez toi ou sur GitHub
+    let latest = SCRIPT_VERSION;
+    Object.values(scriptVersionByKey).forEach((v) => { if (compareScriptVersions(latest, v) > 0) latest = v; });
+    if (updateAvailableInfo.remoteVersion && compareScriptVersions(latest, updateAvailableInfo.remoteVersion) > 0) latest = updateAvailableInfo.remoteVersion;
+
+    const rows = Array.from(names.entries()).map(([key, name]) => {
+      const v = key === me ? SCRIPT_VERSION : scriptVersionByKey[key] || "";
+      const state = !v ? "unknown" : compareScriptVersions(v, latest) > 0 ? "old" : "ok";
+      return { key, name, v, state };
+    });
+    const order = { old: 0, unknown: 1, ok: 2 };
+    rows.sort((a, b) =>
+      order[a.state] - order[b.state] ||
+      (a.state === "old" ? -compareScriptVersions(a.v, b.v) : 0) ||
+      a.name.localeCompare(b.name, "fr", { sensitivity: "base" })
+    );
+    const nOk = rows.filter((r) => r.state === "ok").length;
+    const nOld = rows.filter((r) => r.state === "old").length;
+    const nUnk = rows.filter((r) => r.state === "unknown").length;
+    const color = { ok: "#34d399", old: "#fbbf24", unknown: "#94a3b8" };
+
+    const rowsHtml = rows
+      .map((r) => {
+        const p = presenceInfo(r.name);
+        const seen = p ? (p.online ? "● en ligne" : p.text) : "jamais vu";
+        const label = r.v ? `v${esc(r.v)}` : "inconnue";
+        return `
+          <div class="fmz-gb-row">
+            <div class="fmz-gb-row-top">
+              <span>${pnLinkHtml(r.name)}</span>
+              <span style="color:${color[r.state]};font-weight:700">${label}${r.state === "old" ? " ⬆️" : ""}</span>
+            </div>
+            <div class="fmz-gb-sub">${esc(seen)}</div>
+          </div>`;
+      })
+      .join("");
+
+    return `
+      <div class="fmz-gb-head">
+        <b>🧩 Versions du script</b>
+        <div class="fmz-gb-head-actions">
+          <button id="fmz-gb-sv-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
+          <button id="fmz-gb-sv-close" class="fmz-gb-btn" type="button" title="Fermer">✕ Fermer</button>
+        </div>
+      </div>
+      <div class="fmz-gb-summary" style="display:flex;flex-direction:column;gap:4px">
+        <div>Dernière version : <b>v${esc(latest)}</b></div>
+        <div><span style="color:${color.ok}">✔ ${nOk} à jour</span> · <span style="color:${color.old}">⬆️ ${nOld} en retard</span> · <span style="color:${color.unknown}">? ${nUnk} inconnue${nUnk > 1 ? "s" : ""}</span></div>
+        <div style="color:#94a3b8;font-size:11px">La version est relevée à la synchro d'un joueur actif. « Inconnue » : pas encore vu depuis cette mise à jour du Worker et du script.</div>
+      </div>
+      ${rowsHtml || `<div class="fmz-gb-empty">Aucun membre connu.</div>`}
+    `;
+  }
+
   function pnLinkHtml(name) {
     const inner = pnHtml(name);
     if (!isLinkablePlayer(name)) return inner;
@@ -9656,6 +9733,7 @@
     const allianceOpen = isAllianceBubbleOpen();
     const statsOpen = isStatsBubbleOpen();
     const playersOpen = isPlayersBubbleOpen();
+    const scriptOpen = isScriptViewer() && scriptPanelOpen && !playersOpen && !statsOpen;
     const enemiesOpen = isEnemiesBubbleOpen();
     const enemyAttackCount = countAttacksOnEnemies(now);
 
@@ -9663,6 +9741,8 @@
       devUser,
       statsOpen ? "1" : "0",
       playersOpen ? "1" : "0",
+      scriptOpen ? "1" : "0",
+      scriptOpen ? scriptVersionsRev : "",
       selectedPlayerKey,
       selectedPlayerTab,
       playerInsightRev,
@@ -9696,10 +9776,15 @@
           ? `<div id="fmz-gb-card" class="fmz-gb-card fmz-hud-enter">${allianceStatsPageOpen ? buildAllianceStatsPageHtml(devUser, now) : buildStatsBubbleHtml(devUser, now, collapsedMap)}</div>`
           : "";
 
+      const scriptCardHtml = scriptOpen
+        ? `<div id="fmz-gb-card" class="fmz-gb-card fmz-hud-enter">${buildScriptVersionsHtml(now)}</div>`
+        : "";
+
       const leftDockHtml = `
         ${playerCardHtml}
         ${statsCardHtml}
-        <div class="fmz-gb-top-row">${buildAuthFabHtml()}${buildUpdateLinkHtml()}<button id="fmz-gb-help-fab" class="fmz-gb-fab help" type="button" title="Aide : à quoi servent les boutons"><span>❓</span></button></div>
+        ${scriptCardHtml}
+        <div class="fmz-gb-top-row">${buildAuthFabHtml()}${buildUpdateLinkHtml()}</div>
         <div class="fmz-gb-dock">
           <button id="fmz-gb-st-fab" class="fmz-gb-fab stats ${statsOpen ? "active" : ""}" type="button" title="Tableau de bord ${OWN_ALLIANCE_TAG}">
             <span>📊 ${OWN_ALLIANCE_TAG}</span>
@@ -9707,11 +9792,12 @@
           <button id="fmz-gb-pl-fab" class="fmz-gb-fab players ${playersOpen ? "active" : ""}" type="button" title="Fiche joueur (${esc(devUser)})">
             <span>👤 Joueur</span>
           </button>
+          ${isScriptViewer() ? `<button id="fmz-gb-sv-fab" class="fmz-gb-fab players ${scriptOpen ? "active" : ""}" type="button" title="Versions du script (réservé à DEADKAT)"><span>🧩 Script</span></button>` : ""}
         </div>
       `;
       swapCardHtml(
         leftDock,
-        ["pl", playersOpen ? 1 : 0, selectedPlayerKey, selectedPlayerTab, statsOpen ? 1 : 0, allianceStatsPageOpen ? 1 : 0, allianceStatsTab, allianceStatsPeriod].join("|"),
+        ["pl", scriptOpen ? 1 : 0, playersOpen ? 1 : 0, selectedPlayerKey, selectedPlayerTab, statsOpen ? 1 : 0, allianceStatsPageOpen ? 1 : 0, allianceStatsTab, allianceStatsPeriod].join("|"),
         leftDockHtml
       );
       refreshTabScrollHints();
@@ -9888,7 +9974,37 @@
 
     if (target.closest("#fmz-guide-next")) { advanceGuide(); return; }
     if (target.closest("#fmz-guide-skip")) { endGuide(); return; }
-    if (target.closest("#fmz-gb-help-fab")) { startGuide(true); return; }
+
+    // Un autre menu s'ouvre : l'onglet Script (DEADKAT) se referme
+    if (target.closest("#fmz-gb-st-fab, #fmz-gb-pl-fab, #fmz-gb-fab, #fmz-gb-al-fab, #fmz-gb-cv-fab, #fmz-gb-en-fab, [data-dashboard-player]")) {
+      scriptPanelOpen = false;
+    }
+    if (target.closest("#fmz-gb-sv-fab")) {
+      if (!isScriptViewer()) return;
+      const next = !scriptPanelOpen;
+      scriptPanelOpen = next;
+      if (next) {
+        allianceStatsPageOpen = false;
+        setPlayersBubbleOpen(false);
+        setStatsBubbleOpen(false);
+        setGlobalBubbleOpen(false);
+        setConvoyBubbleOpen(false);
+        setAllianceBubbleOpen(false);
+        setEnemiesBubbleOpen(false);
+        requestPresenceRefresh().then(() => { scriptVersionsRev++; renderGlobalBubble(true); });
+      }
+      renderGlobalBubble(true);
+      return;
+    }
+    if (target.closest("#fmz-gb-sv-close")) {
+      scriptPanelOpen = false;
+      renderGlobalBubble(true);
+      return;
+    }
+    if (target.closest("#fmz-gb-sv-refresh")) {
+      requestPresenceRefresh().then(() => { scriptVersionsRev++; renderGlobalBubble(true); });
+      return;
+    }
 
     const openPlayerEl = target.closest("[data-open-player]");
     if (openPlayerEl) {
@@ -9900,6 +10016,7 @@
         selectedPlayerKey = getKnownAllianceKeys().has(nKey) ? nKey : rawName;
         selectedPlayerTab = "combats";
         allianceStatsPageOpen = false;
+        scriptPanelOpen = false;
         setStatsBubbleOpen(false);
         setGlobalBubbleOpen(false);
         setConvoyBubbleOpen(false);
@@ -10311,7 +10428,7 @@
   function handleOutsideClickCollapse(e) {
     const anyOpen =
       isGlobalBubbleOpen() || isConvoyBubbleOpen() || isAllianceBubbleOpen() ||
-      isStatsBubbleOpen() || isPlayersBubbleOpen();
+      isStatsBubbleOpen() || isPlayersBubbleOpen() || scriptPanelOpen;
     if (!anyOpen) return;
     const path = typeof e.composedPath === "function" ? e.composedPath() : [];
     const isOwnUi = (el) => el && el.id && (el.id === "fmz-gb-root" || el.id === "fmz-gb-left-dock" || el.id === "fmz-gb-auth" || el.id === "fmz-gb-guide" || String(el.id).startsWith("fmz-inline"));
@@ -10325,6 +10442,7 @@
     setAllianceBubbleOpen(false);
     setStatsBubbleOpen(false);
     setPlayersBubbleOpen(false);
+    scriptPanelOpen = false;
     allianceStatsPageOpen = false;
     accountDrawerOpen = false;
     renderGlobalBubble(true);
@@ -10346,7 +10464,7 @@
     });
   }
 
-  // ---- Mini-guide de premier lancement (jamais bloquant, rouvrable avec le bouton ❓) ----
+  // ---- Mini-guide de premier lancement (jamais bloquant) ----
   const GUIDE_KEY = "fmz_guide_seen_v1";
   const GUIDE_STEPS = [
     { sel: "#fmz-gb-st-fab", title: "📊 Tableau de bord", text: "Touche ici pour ouvrir le classement de l'alliance. Touche ensuite un joueur pour ouvrir sa fiche." },
@@ -10354,7 +10472,7 @@
     { sel: "#fmz-gb-al-fab", title: "🛡️ Attaques", text: "Toutes les attaques de l'alliance, avec filtres, tri et compte à rebours." },
     { sel: "#fmz-gb-cv-fab", title: "🚚 Convois", text: "Les ordres de convois (partage des ressources) : tes livraisons à effectuer et ce que tu dois recevoir." },
     { sel: "#fmz-gb-en-fab", title: "🎯 Ennemis", text: "Les ennemis désignés par DEADKAT : attaques en cours sur chacun et temps de trajet de tous les membres. Ils apparaissent aussi sur la carte du forum." },
-    { sel: "#fmz-gb-fab", title: "🏛️ Dôme", text: "Tes chasses, tes attaques et tes convois en cours. Le ▴ au-dessus d'un bouton indique qu'il ouvre un panneau ; « Réduire ▾ » le referme. Le bouton ❓ rouvre ce guide." }
+    { sel: "#fmz-gb-fab", title: "🏛️ Dôme", text: "Tes chasses, tes attaques et tes convois en cours. Le ▴ au-dessus d'un bouton indique qu'il ouvre un panneau ; « Réduire ▾ » le referme." }
   ];
   let guideStep = -1;
 
