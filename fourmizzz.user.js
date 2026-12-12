@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.8.89
+// @version      1.8.90
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.8.89";
+    return "1.8.87";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -826,12 +826,40 @@
   }
 
   // Ouvrières disponibles (à la fourmilière) à l'instant t
+  // Ouvrières parties en convoi à l'instant x
+  function workersAwayAt(model, x) {
+    if (!model || !model.away || !model.away.length) return 0;
+    return model.away.reduce((n, c) =>
+      n + ((c.s <= x || (c.s <= model.at + WORKERS_SLACK_MS && x >= model.at)) && c.r > x ? c.a : 0), 0);
+  }
+
   function workersFromModel(model, t) {
     if (!model) return null;
     if (!(model.at > 0) || !model.away.length) return model.base;
-    const awayAt = (x) => model.away.reduce((n, c) =>
-      n + ((c.s <= x || (c.s <= model.at + WORKERS_SLACK_MS && x >= model.at)) && c.r > x ? c.a : 0), 0);
-    return Math.max(0, model.base + awayAt(model.at) - awayAt(t));
+    return Math.max(0, model.base + workersAwayAt(model, model.at) - workersAwayAt(model, t));
+  }
+
+  // Ouvrières parties avec un convoi donné (c : { id, fromName, wood, apples, ants }) ; 0 si inconnu
+  function convoyAntsOf(c) {
+    try {
+      const direct = Math.floor(Number(c && c.ants) || 0);
+      if (direct > 0) return direct;
+      const id = String((c && c.id) || "");
+      const norm = normalizePseudo(c && c.fromName);
+      const own = readConvoyAway().find((e) => String(e.id) === id);
+      if (own) return Math.floor(Number(own.workers) || 0);
+      const sh = (readSharedAway()[norm] || []).find((e) => String(e[0]) === id);
+      if (sh) return Math.floor(Number(sh[3]) || 0);
+      if (norm === normalizePseudo(getDevUser())) return convoyWorkersNeeded(c.wood, c.apples);
+    } catch (e) {}
+    return 0;
+  }
+
+  function convoyAntsHtml(c) {
+    const a = convoyAntsOf(c);
+    return a > 0
+      ? ` · <span title="Ouvrières parties avec le convoi : elles ne produisent pas pendant le trajet et reviennent à son arrivée">👷 ${formatNumber(a)}</span>`
+      : "";
   }
 
   // Instants où le nombre d'ouvrières disponibles change, entre from et to
@@ -5813,7 +5841,8 @@
           wood,
           apples,
           arrivalAt,
-          duration: Number(m.duration) || 0
+          duration: Number(m.duration) || 0,
+          ants: Math.floor(Number(m.ants) || 0)
         });
       }
     }
@@ -6865,6 +6894,11 @@
         cv.orderId = prevSame.orderId || "";
         dedupedMovements[idx] = { ...prevSame, ...cv };
       } else {
+        // Ouvrières parties avec le convoi : enregistrées AVANT l'écriture, sinon la liste locale ne les garde pas
+        if (samePseudo((cv.from && cv.from.name) || cv.createdBy || senderName, senderName)) {
+          const needNow = convoyWorkersNeeded(cv.wood, cv.apples);
+          if (needNow > 0) cv.ants = needNow;
+        }
         dedupedMovements.push(cv);
         newlyDetected.push(cv);
       }
@@ -9019,9 +9053,10 @@
         : `<span style="color:#94a3b8">Non renseignée</span>`;
 
     const workersCount = (() => { const w = knownWorkersOf(displayName); return w != null ? w : getPlayerProfile(displayName).workers; })();
+    const workersAwayNow = (() => { try { const m = workersModel(displayName); return m && m.at > 0 ? workersAwayAt(m, now) : 0; } catch (e) { return 0; } })();
     const workersBadge =
       workersCount != null
-        ? `<b>${formatNumber(workersCount)}</b>`
+        ? `<b>${formatNumber(workersCount)}</b>${workersAwayNow > 0 ? ` <span style="color:#94a3b8">(+${formatNumber(workersAwayNow)} en convoi)</span>` : ""}`
         : `<span style="color:#94a3b8">Non renseigné (ouvre la page Reine)</span>`;
 
     // Stocks exacts : cadran en direct pour soi, dernier relevé partagé pour les autres joueurs
@@ -9097,7 +9132,7 @@
                     <span>🚚 <b>${pnLinkHtml(c.fromName)}</b> → <b>${pnLinkHtml(c.toName)}</b></span>
                     <span class="fmz-gb-cd" data-cd="${c.arrivalAt}">${formatDuration(leftSec)}</span>
                   </div>
-                  <div class="fmz-gb-sub">🪵 ${formatNumber(c.wood)} · 🍎 ${formatNumber(c.apples)}</div>
+                  <div class="fmz-gb-sub">🪵 ${formatNumber(c.wood)} · 🍎 ${formatNumber(c.apples)}${convoyAntsHtml(c)}</div>
                 </div>
               `;
             })
@@ -9774,7 +9809,7 @@
                       <span>🚚 <b>${pnLinkHtml(c.fromName)}</b> → <b>${pnLinkHtml(c.toName)}</b></span>
                       <span class="fmz-gb-cd" data-cd="${c.arrivalAt}">${formatDuration(leftSec)}</span>
                     </div>
-                    <div class="fmz-gb-sub">🪵 ${formatNumber(c.wood)} · 🍎 ${formatNumber(c.apples)}</div>
+                    <div class="fmz-gb-sub">🪵 ${formatNumber(c.wood)} · 🍎 ${formatNumber(c.apples)}${convoyAntsHtml(c)}</div>
                   </div>
                 `;
               })
