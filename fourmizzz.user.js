@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.8.95
+// @version      1.8.96
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.8.94";
+    return "1.8.96";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -1176,7 +1176,11 @@
     writePlayerProfilesMap(map);
 
     if (syncRemote && getKnownAllianceKeys().has(norm)) {
-      const curTdc = getPlayerTdc(cleanName);
+      // On n'envoie un TDC que s'il a été réellement lu sur la page Alliance (avec sa date de lecture).
+      // Une valeur venant du Worker, d'un ennemi ou d'un défaut est un écho périmé : la renvoyer créait de faux gains/pertes.
+      const tdcEntry = readAllianceTdcMap()[normalizePseudo(cleanName)];
+      const tdcReadAt = tdcEntry && tdcEntry.source === "alliance_page" ? Number(tdcEntry.updatedAt) || 0 : 0;
+      const curTdc = tdcReadAt > 0 && Number(tdcEntry.tdc) > 0 ? Math.floor(Number(tdcEntry.tdc)) : null;
       syncWithWorker(
         {
           kind: "players",
@@ -1185,7 +1189,7 @@
             {
               name: next.pseudo,
               pseudo: next.pseudo,
-              ...(curTdc != null && curTdc > 0 ? { tdc: curTdc } : {}),
+              ...(curTdc != null && curTdc > 0 ? { tdc: curTdc, tdcAt: tdcReadAt } : {}),
               attackSpeed: next.attackSpeed,
               ...(patch && patch.workers !== undefined && next.workers != null ? { workers: next.workers, workersAt: next.workersAt || Date.now() } : {}),
               ...(norm === normalizePseudo(getDevUser()) && readCarryRatio() > 0 ? { carryRatio: readCarryRatio() } : {}),
