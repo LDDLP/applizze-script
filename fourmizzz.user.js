@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.8.96
+// @version      1.8.98
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.8.96";
+    return "1.8.98";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -291,8 +291,9 @@
   function sanitizeShares(raw) {
     if (!raw || typeof raw !== "object") return null;
     const out = {};
-    const num = (v) => {
+    const num = (v, allowEq) => {
       if (v === null || v === undefined || v === "") return null;
+      if (v === "=") return allowEq ? "=" : null; // "=" : joueur équilibré (ne livre ni ne reçoit)
       const n = Number(v);
       return Number.isFinite(n) && n >= 0 && n <= 3 ? n : null;
     };
@@ -302,7 +303,7 @@
       const pl = {};
       Object.keys(raw.players).slice(0, 200).forEach((k) => {
         const key = normalizePseudo(k);
-        const v = num(raw.players[k]);
+        const v = num(raw.players[k], true);
         if (key && v !== null) pl[key] = v;
       });
       if (Object.keys(pl).length) out.players = pl;
@@ -4564,9 +4565,146 @@
 
   function pnLinkHtml(name) {
     const inner = pnHtml(name);
-    if (!isLinkablePlayer(name)) return inner;
-    return `<span class="fmz-pl-link" data-open-player="${esc(playerDisplayName(name))}" title="Ouvrir la page joueur">${inner}</span>`;
+    if (!normalizePseudo(name)) return inner;
+    return `<span class="fmz-pl-link" data-open-player="${esc(playerDisplayName(name))}" title="Actions sur ce joueur">${inner}</span>`;
   }
+
+  // ===== Menu d'actions au clic sur un pseudo : profil, fiche du script, message, convoi, attaque =====
+  const PENDING_PROFILE_ACTION_KEY = "fmz_pending_profile_action_v1";
+
+  // Fiche joueur du script (ancien comportement du clic sur un pseudo)
+  function openPlayerSheet(rawName) {
+    const nKey = normalizePseudo(rawName);
+    if (!nKey) return;
+    selectedPlayerKey = getKnownAllianceKeys().has(nKey) ? nKey : rawName;
+    selectedPlayerTab = "combats";
+    allianceStatsPageOpen = false;
+    scriptPanelOpen = false;
+    setStatsBubbleOpen(false);
+    setGlobalBubbleOpen(false);
+    setConvoyBubbleOpen(false);
+    setAllianceBubbleOpen(false);
+    setEnemiesBubbleOpen(false);
+    setPlayersBubbleOpen(true);
+    renderGlobalBubble(true);
+  }
+
+  function closePlayerMenu() {
+    const m = document.getElementById("fmz-pl-menu");
+    if (m) m.remove();
+  }
+
+  function ensurePlayerMenuStyles() {
+    if (document.getElementById("fmz-pl-menu-style")) return;
+    const st = document.createElement("style");
+    st.id = "fmz-pl-menu-style";
+    st.textContent = `
+      .fmz-pl-link{cursor:pointer;text-decoration:underline dotted rgba(148,163,184,.65);text-underline-offset:2px}
+      #fmz-pl-menu{position:fixed;z-index:2147483647;min-width:200px;max-width:calc(100vw - 16px);background:#0f172a;color:#f8fafc;border:1px solid #475569;border-radius:12px;box-shadow:0 10px 32px rgba(0,0,0,.65);padding:6px;font:14px/1.3 sans-serif}
+      #fmz-pl-menu .fmz-pl-menu-h{padding:6px 10px 8px;font-weight:700;color:#fcd34d;border-bottom:1px solid #334155;margin-bottom:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      #fmz-pl-menu button{display:block;width:100%;text-align:left;padding:10px 12px;margin:0;border:0;border-radius:8px;background:transparent;color:#f8fafc;font:inherit;cursor:pointer}
+      #fmz-pl-menu button:hover,#fmz-pl-menu button:active{background:#1e293b}
+    `;
+    (document.head || document.documentElement).appendChild(st);
+  }
+
+  function showPlayerMenu(anchorEl, rawName) {
+    const name = playerDisplayName(rawName);
+    if (!name) return;
+    closePlayerMenu();
+    ensurePlayerMenuStyles();
+    const isMe = normalizePseudo(name) === normalizePseudo(getDevUser());
+    const items = [{ act: "profile", label: "👤 Profil Fourmizzz" }];
+    if (isLinkablePlayer(name)) items.push({ act: "sheet", label: "📋 Fiche (script)" });
+    if (!isMe) {
+      items.push({ act: "message", label: "✉️ Envoyer un message" });
+      items.push({ act: "convoy", label: "🚚 Envoyer un convoi" });
+      items.push({ act: "attack", label: "⚔️ Attaquer" });
+    }
+    const m = document.createElement("div");
+    m.id = "fmz-pl-menu";
+    m.setAttribute("data-name", name);
+    m.innerHTML = `<div class="fmz-pl-menu-h">${esc(name)}</div>` +
+      items.map((it) => `<button type="button" data-pl-act="${it.act}">${it.label}</button>`).join("");
+    document.body.appendChild(m);
+    const r = anchorEl.getBoundingClientRect();
+    const mw = m.offsetWidth, mh = m.offsetHeight;
+    const left = Math.max(8, Math.min(r.left, window.innerWidth - mw - 8));
+    let top = r.bottom + 6;
+    if (top + mh > window.innerHeight - 8) top = Math.max(8, r.top - mh - 6);
+    m.style.left = left + "px";
+    m.style.top = top + "px";
+  }
+
+  function runPlayerAction(act, name) {
+    closePlayerMenu();
+    const profileUrl = `/Membre.php?Pseudo=${encodeURIComponent(name)}`;
+    if (act === "profile") { window.location.href = profileUrl; return; }
+    if (act === "sheet") { openPlayerSheet(name); return; }
+    if (act === "convoy") {
+      queuePendingCommerceFill({ recipient: name, apples: 0, wood: 0 });
+      try { setConvoyBubbleOpen(false); } catch (e) {}
+      window.location.href = "/commerce.php";
+      return;
+    }
+    if (act === "message" || act === "attack") {
+      // On passe par la page profil du joueur, qui porte les liens « Envoyer un message » / « Attaquer » du site
+      try {
+        sessionStorage.setItem(PENDING_PROFILE_ACTION_KEY, JSON.stringify({ act, name, expiresAt: Date.now() + 30 * 1000 }));
+      } catch (e) {}
+      window.location.href = profileUrl;
+    }
+  }
+
+  // Sur la page profil : clique automatiquement le lien du site demandé depuis le menu
+  function runPendingProfileAction() {
+    if (!window.location.pathname.toLowerCase().endsWith("membre.php")) return;
+    let raw = "";
+    try { raw = sessionStorage.getItem(PENDING_PROFILE_ACTION_KEY) || ""; } catch (e) {}
+    if (!raw) return;
+    let data = null;
+    try { data = JSON.parse(raw); } catch (e) {}
+    const drop = () => { try { sessionStorage.removeItem(PENDING_PROFILE_ACTION_KEY); } catch (e) {} };
+    if (!data || Number(data.expiresAt || 0) < Date.now()) {
+      drop();
+      if (data) showImportedToast("Lien introuvable sur la page profil : utilise les boutons du site");
+      return;
+    }
+    let pseudo = "";
+    new URLSearchParams(window.location.search).forEach((v, k) => { if (k.toLowerCase() === "pseudo") pseudo = v; });
+    if (normalizePseudo(pseudo) !== normalizePseudo(data.name)) return;
+    const re = data.act === "message" ? /envoyer un message|message/i : /attaquer/i;
+    const el = Array.from(document.querySelectorAll("a, button, input[type='submit'], input[type='button']"))
+      .filter((x) => !x.closest(".fmz-inline, #fmz-gb-root, #fmz-gb-left-dock, #fmz-pl-menu"))
+      .find((x) => re.test(String(x.textContent || x.value || "")));
+    if (!el) return; // réessaie au prochain passage (la page peut encore se charger) jusqu'à expiration
+    drop();
+    el.click();
+  }
+
+  document.addEventListener("click", (e) => {
+    const t = e.target;
+    if (!t || !t.closest) return;
+    const item = t.closest("#fmz-pl-menu [data-pl-act]");
+    if (item) {
+      e.preventDefault();
+      e.stopPropagation();
+      const menu = document.getElementById("fmz-pl-menu");
+      runPlayerAction(item.getAttribute("data-pl-act"), (menu && menu.getAttribute("data-name")) || "");
+      return;
+    }
+    const link = t.closest("[data-open-player]");
+    if (link) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      showPlayerMenu(link, link.getAttribute("data-open-player") || "");
+      return;
+    }
+    if (!t.closest("#fmz-pl-menu")) closePlayerMenu();
+  }, true);
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closePlayerMenu(); });
+  window.addEventListener("scroll", closePlayerMenu, { passive: true, capture: true });
 
   function memberTableCols(tbl) {
     const rows = Array.from(tbl.rows || []);
@@ -10014,21 +10152,7 @@
     if (openPlayerEl) {
       e.preventDefault();
       e.stopPropagation();
-      const rawName = openPlayerEl.getAttribute("data-open-player") || "";
-      const nKey = normalizePseudo(rawName);
-      if (nKey) {
-        selectedPlayerKey = getKnownAllianceKeys().has(nKey) ? nKey : rawName;
-        selectedPlayerTab = "combats";
-        allianceStatsPageOpen = false;
-        scriptPanelOpen = false;
-        setStatsBubbleOpen(false);
-        setGlobalBubbleOpen(false);
-        setConvoyBubbleOpen(false);
-        setAllianceBubbleOpen(false);
-        setEnemiesBubbleOpen(false);
-        setPlayersBubbleOpen(true);
-        renderGlobalBubble(true);
-      }
+      openPlayerSheet(openPlayerEl.getAttribute("data-open-player") || "");
       return;
     }
 
@@ -10757,9 +10881,12 @@
     //    au prorata de leur poids (passeur 1, chasseur 1,25, grenier 1,10).
     // Modifier un joueur change donc la part de tous les joueurs en automatique : le total reste à 100 %.
     const SH = getProdShares();
-    const manualOf = (r) => (SH.players[r.key] !== undefined ? Number(SH.players[r.key]) : null);
-    const isFixed = (r) => manualOf(r) !== null || r.role === "R";
-    const fixedCoef = (r) => (manualOf(r) !== null ? manualOf(r) : (O > 0 ? SH.R : 1));
+    // "=" saisi pour un joueur : sa part est égale à sa production nette (après colonies), donc il ne livre ni ne reçoit.
+    const isEq = (r) => SH.players[r.key] === "=";
+    const manualOf = (r) => (SH.players[r.key] !== undefined && !isEq(r) ? Number(SH.players[r.key]) : null);
+    const isFixed = (r) => manualOf(r) !== null || isEq(r) || r.role === "R";
+    const eqCoef = (r) => (avg24 ? (r.avgTdc * PROD_MULT_24H - r.tributeOut + r.tributeIn) / avg24 : 1);
+    const fixedCoef = (r) => (isEq(r) ? eqCoef(r) : manualOf(r) !== null ? manualOf(r) : (O > 0 ? SH.R : 1));
     const recrueShare = O > 0 ? SH.R : 1;
     const fixedSum = rows.filter(isFixed).reduce((t, r) => t + fixedCoef(r), 0);
     const weightSum = rows.filter((r) => !isFixed(r)).reduce((t, r) => t + prodRoleWeight(r.role), 0);
@@ -10775,7 +10902,8 @@
       r.net = r.p24 - r.tributeOut + r.tributeIn; // production reellement disponible apres colonies (24 h)
       r.dev = r.net - avg24;
       r.devPct = avg24 ? (r.dev / avg24) * 100 : 0;
-      r.manual = manualOf(r) !== null;
+      r.manual = manualOf(r) !== null || isEq(r);
+      r.eq = isEq(r);
       r.shareCoef = isFixed(r) ? fixedCoef(r) : unit * prodRoleWeight(r.role);
       r.due = avg24 * r.shareCoef;
       r.flow = r.net - r.due; // > 0 : doit donner, < 0 : doit recevoir
@@ -10896,8 +11024,8 @@
         if (mineG && isTodo) actions += `<button type="button" class="fmz-prod-mini" data-prod-act="open-cv">🚚 Livrer</button>`;
         if (admin && isTodo) actions += ` <button type="button" class="fmz-prod-mini" data-prod-act="cancel" data-prod-id="${esc(o.id)}">🗑️</button>`;
         html += `<tr class="${st === "late" ? "fmz-prod-ordlate " : ""}${mineG ? "fmz-prod-mine-give" : mineR ? "fmz-prod-mine-recv" : ""}">
-          <td><span class="fmz-prod-name">${esc(playerDisplayName(o.from))}</span>${mineG ? '<span class="fmz-prod-role">à vous de livrer</span>' : ""}</td>
-          <td><span class="fmz-prod-name">${esc(playerDisplayName(o.to))}</span>${mineR ? '<span class="fmz-prod-role">vous recevez</span>' : ""}</td>
+          <td><span class="fmz-prod-name">${fmzProfileLink(playerDisplayName(o.from))}</span>${mineG ? '<span class="fmz-prod-role">à vous de livrer</span>' : ""}</td>
+          <td><span class="fmz-prod-name">${fmzProfileLink(playerDisplayName(o.to))}</span>${mineR ? '<span class="fmz-prod-role">vous recevez</span>' : ""}</td>
           <td>${formatNumber(o.amount)}</td>
           <td>${esc(prodTravelTxt(o.travelSec))}</td>
           <td>${esc(stateTxt)}</td>
@@ -10927,8 +11055,8 @@
       proposed.forEach((o) => {
         const mineG = canDeliverOrder(o, me);
         html += `<tr class="${mineG ? "fmz-prod-mine-give" : isOrderReceiver(o, me) ? "fmz-prod-mine-recv" : ""}">
-          <td><span class="fmz-prod-name">${esc(o.from)}</span></td>
-          <td><span class="fmz-prod-name">${esc(o.to)}</span></td>
+          <td><span class="fmz-prod-name">${fmzProfileLink(o.from)}</span></td>
+          <td><span class="fmz-prod-name">${fmzProfileLink(o.to)}</span></td>
           <td>${formatNumber(o.amount)}</td>
           <td>${esc(prodTravelTxt(o.travelSec))}</td>
         </tr>`;
@@ -11078,6 +11206,13 @@
     document.head.appendChild(st);
   }
 
+  // Pseudo cliquable → page du joueur sur Fourmizzz
+  function fmzProfileLink(name) {
+    const n = String(name || "");
+    if (!n) return "";
+    return `<span class="fmz-pl-link" data-open-player="${esc(n)}" title="Actions sur ce joueur">${esc(n)}</span>`;
+  }
+
   function prodAdmMemberNames() {
     const auth = readMembersAuth();
     const names = auth ? auth.names.slice() : [];
@@ -11109,15 +11244,15 @@
     const SH = getProdShares();
     const pctTxt = (v) => String(Math.round(v * 1000) / 10).replace(".", ",");
     h += `<div class="fmz-prod-adm-sub">⚖️ Part due par joueur (% de la moyenne)</div>`;
-    h += `<div class="fmz-prod-adm-empty">Vide = calcul automatique (passeur / chasseur / grenier). Un pourcentage saisi fixe la part de ce joueur ; le reste est réparti automatiquement entre les autres.</div><div class="fmz-prod-adm-shares">`;
+    h += `<div class="fmz-prod-adm-empty">Vide = calcul automatique (passeur / chasseur / grenier). Un pourcentage saisi fixe la part de ce joueur ; le reste est réparti automatiquement entre les autres. « = » : le joueur ne livre ni ne reçoit (sa part suit sa production).</div><div class="fmz-prod-adm-shares">`;
     h += `<div class="fmz-prod-adm-row"><span class="fmz-prod-adm-t"><b>Part d'une recrue</b></span>
       <input type="number" class="fmz-adm-rec" min="0" max="300" step="0.5" value="${allianceCfg.shares && allianceCfg.shares.R !== undefined ? pctTxt(SH.R).replace(",", ".") : ""}" placeholder="${pctTxt(PROD_SHARE_RECRUE)}"> % <span style="opacity:.7">(défaut : ${pctTxt(PROD_SHARE_RECRUE)} %)</span></div>`;
     ((d && d.rows) || []).slice().sort((a, b) => a.name.localeCompare(b.name, "fr")).forEach((r) => {
       const man = SH.players[r.key];
-      const val = man !== undefined ? String(Math.round(Number(man) * 1000) / 10) : "";
-      const autoTxt = r.manual ? "fixé" : "auto : " + pctTxt(r.shareCoef) + " %";
-      h += `<div class="fmz-prod-adm-row"><span class="fmz-prod-adm-t"><b>${esc(r.name)}</b> <span style="opacity:.7">${esc(prodRoleLabel(r.role))}</span></span>
-        <input type="number" class="fmz-adm-pshare" data-key="${esc(r.key)}" min="0" max="300" step="0.5" value="${val}" placeholder="auto"> %
+      const val = man === "=" ? "=" : (man !== undefined ? String(Math.round(Number(man) * 1000) / 10) : "");
+      const autoTxt = r.eq ? "= équilibré : " + pctTxt(r.shareCoef) + " %" : r.manual ? "fixé" : "auto : " + pctTxt(r.shareCoef) + " %";
+      h += `<div class="fmz-prod-adm-row"><span class="fmz-prod-adm-t"><b>${fmzProfileLink(r.name)}</b> <span style="opacity:.7">${esc(prodRoleLabel(r.role))}</span></span>
+        <input type="text" inputmode="decimal" class="fmz-adm-pshare" data-key="${esc(r.key)}" value="${esc(val)}" placeholder="auto" title="Vide = auto · nombre = % fixe · = : ne livre ni ne reçoit" style="width:72px"> %
         <span style="opacity:.7">(${esc(autoTxt)})</span></div>`;
     });
     h += `</div><div class="fmz-prod-adm-row"><button type="button" data-prod-cfg="sh-save">Enregistrer les pourcentages</button> <button type="button" data-prod-cfg="sh-reset">Tout en automatique</button></div>`;
@@ -11168,13 +11303,14 @@
         const readPct = (inp) => {
           const txt = String(inp.value || "").trim().replace(",", ".");
           if (txt === "") return null; // vide = automatique / défaut
+          if (txt === "=") return "="; // équilibré : ne livre ni ne reçoit
           const v = Number(txt);
           return Number.isFinite(v) && v >= 0 && v <= 300 ? v / 100 : NaN;
         };
         const rec = box && box.querySelector(".fmz-adm-rec");
         if (rec) {
           const v = readPct(rec);
-          if (Number.isNaN(v)) bad = "la part recrue";
+          if (Number.isNaN(v) || v === "=") bad = "la part recrue";
           else if (v !== null) raw.R = v;
         }
         box && box.querySelectorAll(".fmz-adm-pshare").forEach((inp) => {
@@ -11268,7 +11404,7 @@
         colonyTxt = `<span class="fmz-prod-recv">+${formatNumber(Math.round(r.tributeIn))}</span><span class="fmz-prod-sub">de ${r.colonyNames.map(esc).join(", ")}</span>`;
       }
       html += `<tr class="${cls}">
-        <td><span class="fmz-prod-name">${i + 1}. ${esc(r.name)}${liveTag}</span><span class="fmz-prod-role">${esc(prodRoleLabel(r.role))} · ${prodFmtPct(r.shareCoef * 100, false)} de la moyenne${r.manual ? " ✏️" : ""}</span></td>
+        <td><span class="fmz-prod-name">${i + 1}. ${fmzProfileLink(r.name)}${liveTag}</span><span class="fmz-prod-role">${esc(prodRoleLabel(r.role))} · ${prodFmtPct(r.shareCoef * 100, false)} de la moyenne${r.eq ? " = (équilibré)" : r.manual ? " ✏️" : ""}</span></td>
         <td>${formatNumber(r.tdc)}</td>
         <td>${formatNumber(Math.round(r.avgTdc))}${coverTxt}${r.capped ? `<span class="fmz-prod-sub">👷 plafonné : ${formatNumber(r.workers)} ouvrières</span>` : ""}</td>
         <td class="fmz-prod-v">${formatNumber(Math.round(r.p24))}</td>
@@ -11552,6 +11688,7 @@
   function refreshInlineCards() {
     try { setupCommerceOrdersBox(); } catch (e) { console.warn("[fmz] cadran convois", e); }
     try { setupAllyProfileCard(); } catch (e) { console.warn("[fmz] cadran joueur", e); }
+    try { runPendingProfileAction(); } catch (e) { console.warn("[fmz] action profil", e); }
   }
   setInterval(refreshInlineCards, 1500);
   document.addEventListener("click", (e) => {
