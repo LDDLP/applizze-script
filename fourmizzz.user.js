@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.8.98
+// @version      1.8.99
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.8.98";
+    return "1.8.99";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -3848,14 +3848,16 @@
       return { ok: false, mode: "auth-failed", error: "Impossible d'obtenir un token Worker" };
     }
 
-    const path = resolveWorkerEndpoint(kind);
+    // Attaques / chasses : on joint l'heure de l'appareil (?ct=) pour que le Worker corrige une horloge mal réglée
+    const path = resolveWorkerEndpoint(kind) + ((kind === "attacks" || kind === "hunts") ? `?ct=${Date.now()}` : "");
     let res = await httpJsonRequest("POST", `${baseUrl}${path}`, payload, token);
 
     if (!res.ok && res.status === 401) {
       setStoredToken("");
       token = await ensureWorkerToken(baseUrl, true);
       if (token) {
-        res = await httpJsonRequest("POST", `${baseUrl}${path}`, payload, token);
+        const retryPath = path.replace(/\?ct=\d+$/, (kind === "attacks" || kind === "hunts") ? `?ct=${Date.now()}` : "");
+        res = await httpJsonRequest("POST", `${baseUrl}${retryPath}`, payload, token);
       }
     }
 
@@ -4030,7 +4032,33 @@
         };
       });
 
-    const merged = dedupeForumAttacks(mineLocal.concat(othersRemote));
+    // Ses propres attaques présentes sur le serveur mais absentes du local (lecture de la page Armée ratée, autre
+    // appareil…) : on les remet pour que le joueur les voie aussi. La page Armée les retirera si elles n'y sont plus.
+    const mineRestored = remoteAttacks
+      .filter((m) => normalizePseudo(m.from && m.from.name) === myNorm && Number(m.arrivalAt) > now)
+      .map((m) => {
+        const troops = Array.isArray(m.troops) ? m.troops : [];
+        const targetName = (m.to && m.to.name) || "";
+        return {
+          id: String(m.id),
+          sig: String(m.id),
+          type: "attack",
+          attacker: (m.from && m.from.name) || getDevUser(),
+          target: targetName,
+          targetPseudo: normalizePseudo(targetName),
+          targetKind: m.targetKind || "",
+          source: m.source === "forum" ? "forum" : "",
+          troops,
+          ants: Number(m.ants) || troops.reduce((s, t) => s + (Number(t.quantity) || 0), 0),
+          arrivalLabel: m.arrivalLabel || "",
+          detectedAt: Number(m.startAt) || now,
+          arrivalAt: Number(m.arrivalAt),
+          active: true
+        };
+      })
+      .filter((r) => !mineLocal.some((l) => sameAttackKey(l, r)));
+
+    const merged = dedupeForumAttacks(mineLocal.concat(mineRestored, othersRemote));
     writeJsonArray(STORAGE_KEYS.attacks, merged);
     return merged;
   }
@@ -6362,6 +6390,21 @@
     return parsed;
   }
 
+  // La page Armée est-elle bien chargée ET sans aucune attaque en cours ? (sert à distinguer « le joueur a annulé /
+  // ses attaques sont arrivées » d'une lecture ratée de la page, qui ne doit rien effacer)
+  function armeeEmptyConfirmed() {
+    try {
+      if (!IS_ARMEE || !document.body || document.readyState !== "complete") return false;
+      const text = readPageTextWithoutOwnUi();
+      if (text.length < 300) return false;
+      return !text.split(/\r?\n/).some(
+        (l) => /attaquer/i.test(l) && /\d+\s*(?:jours?|j|heures?|h|minutes?|mins?|m|secondes?|secs?|s)\b/i.test(l)
+      );
+    } catch (e) {
+      return false;
+    }
+  }
+
   function reconcileArmeeAttacks() {
     const now = Date.now();
     const attackerName = getDevUser();
@@ -6373,7 +6416,8 @@
 
     // Sur ennemie.php (page de lancement), la liste des attaques en cours n'est pas affichée :
     // on ne supprime donc jamais d'attaque connue depuis cette page.
-    const canPruneAttacks = IS_ARMEE || currentScan.length > 0;
+    const emptyConfirmed = currentScan.length === 0 && armeeEmptyConfirmed();
+    const canPruneAttacks = currentScan.length > 0 || emptyConfirmed;
     stored = stored.filter((a) => {
       if (normalizePseudo(a.attacker) !== normAttacker) return true;
       if (a.source === "forum") return a.arrivalAt > now; // lue sur le forum : la page Armée ne la montre pas
@@ -6411,7 +6455,7 @@
     const nextAttacks = dedupeForumAttacks(Array.from(bySig.values()));
     writeJsonArray(STORAGE_KEYS.attacks, nextAttacks);
     const myAttacks = nextAttacks.filter((a) => normalizePseudo(a.attacker) === normAttacker);
-    syncWithWorker({ kind: "attacks", attacker: attackerName, attacks: myAttacks });
+    syncWithWorker({ kind: "attacks", attacker: attackerName, attacks: myAttacks, confirmedEmpty: !myAttacks.length && emptyConfirmed });
 
     const snapshotKey = currentScan.map((a) => a.sig).sort().join("||");
     if (currentScan.length > 0 && (addedOrUpdatedCount > 0 || snapshotKey !== lastArmeeSnapshotKey)) {
