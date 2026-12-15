@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.8.99
+// @version      1.9.0
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.8.99";
+    return "1.9.0";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -3575,7 +3575,7 @@
   }
 
   function parseTroopsList(line) {
-    const after = String(line || "").split(/troupes\s+en\s+(?:chasses?|attaques?)\s*:/i)[1] || "";
+    const after = String(line || "").split(/troupes(?:\s+en\s+(?:chasses?|attaques?))?\s*:/i)[1] || "";
     return after
       .split(",")
       .map((part) => {
@@ -6305,7 +6305,7 @@
         if (current) blocks.push(current);
         current = [line.replace(/^-+\s*/, "")];
       } else if (current) {
-        if (/^(?:troupes\s+en\s+attaques?\s*:|arriv[ée]e?\s+(?:demain\s+)?à\s+)/i.test(line)) {
+        if (/^(?:troupes(?:\s+en\s+attaques?)?\s*:|arriv[ée]e?\s+(?:demain\s+)?à\s+)/i.test(line)) {
           current.push(line);
         } else if (/^-?\s*vous\s+(?:allez|chassez|convoquez)/i.test(line)) {
           blocks.push(current);
@@ -6332,7 +6332,7 @@
 
       if (!targetPseudo) return;
 
-      const troopLine = blk.find((l) => /troupes\s+en\s+attaques?\s*:/i.test(l)) || "";
+      const troopLine = blk.find((l) => /troupes(?:\s+en\s+attaques?)?\s*:/i.test(l)) || "";
       let troops = parseTroopsList(troopLine);
       let totalAnts = troops.reduce((sum, t) => sum + (Number(t.quantity) || 0), 0);
       if (totalAnts <= 0) {
@@ -7347,7 +7347,7 @@
         if (cur) blocks.push(cur);
         cur = [line.replace(/^-+\s*/, "")];
       } else if (cur) {
-        if (/^(?:troupes\s+en\s+attaques?\s*:|arriv[ée]e?\s+(?:demain\s+)?à\s+)/i.test(line)) cur.push(line);
+        if (/^(?:troupes(?:\s+en\s+attaques?)?\s*:|arriv[ée]e?\s+(?:demain\s+)?à\s+)/i.test(line)) cur.push(line);
         else if (/^-*\s*vous\s+(?:chassez|convoquez)/i.test(line)) { blocks.push(cur); cur = null; }
       }
     }
@@ -7384,7 +7384,7 @@
       }
       if (arrivalAt <= now) continue;
 
-      const troops = parseTroopsList(blk.find((l) => /troupes\s+en\s+attaques?\s*:/i.test(l)) || "");
+      const troops = parseTroopsList(blk.find((l) => /troupes(?:\s+en\s+attaques?)?\s*:/i.test(l)) || "");
       const ants = troops.reduce((s, t) => s + (Number(t.quantity) || 0), 0);
       const ap = parisParts(arrivalAt);
       const pad = (n) => String(n).padStart(2, "0");
