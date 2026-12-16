@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.10.1
+// @version      1.10.2
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.10.1";
+    return "1.10.2";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -4847,7 +4847,7 @@
         return Array.from(el.options).some((o) => /terrain|fourmili|d[oô]me/i.test(o.textContent || ""));
       });
       if (!sel) return { ok: false, msg: "Menu du lieu visé introuvable" };
-      const re = job.kind === "Dôme" ? /d[oô]me/i : job.kind === "Fourmilière" ? /fourmili/i : /terrain/i;
+      const re = job.kind === "Dôme" ? /d[oô]me|loge/i : job.kind === "Fourmilière" ? /fourmili/i : /terrain/i;
       const opt = Array.from(sel.options).find((o) => re.test(o.textContent || ""));
       if (!opt) return { ok: false, msg: "Lieu « " + job.kind + " » introuvable" };
       sel.value = opt.value;
@@ -4894,14 +4894,22 @@
     return { ok: true, msg: `Formulaire rempli : ${formatNumber(total)} fourmis → ${job.target}`, ants: total };
   }
 
-  function schedFindProfileAttackLink(job) {
-    if (!window.location.pathname.toLowerCase().endsWith("membre.php")) return null;
+  function schedOnProfileOf(job) {
+    if (!window.location.pathname.toLowerCase().endsWith("membre.php")) return false;
     let pseudo = "";
     new URLSearchParams(window.location.search).forEach((v, k) => { if (k.toLowerCase() === "pseudo") pseudo = v; });
-    if (normalizePseudo(pseudo) !== normalizePseudo(job.target)) return null;
-    return Array.from(document.querySelectorAll("a, button, input[type='submit'], input[type='button']"))
-      .filter((x) => !x.closest(SCHED_UI_SEL))
-      .find((x) => /attaquer/i.test(String(x.textContent || x.value || ""))) || null;
+    return normalizePseudo(pseudo) === normalizePseudo(job.target);
+  }
+
+  // Sur le profil, « Attaquer : Terrain de chasse / Fourmilière / Loge Impériale » sont des liens ennemie.php?Attaquer=…&lieu=…
+  // (avec un jeton propre à la page : on clique le lien du site, on ne reconstruit jamais l'adresse).
+  function schedFindProfileAttackLink(job) {
+    if (!schedOnProfileOf(job)) return null;
+    const kindRe = job.kind === "Dôme" ? /loge|d[oô]me/i : job.kind === "Fourmilière" ? /fourmili/i : /terrain/i;
+    const anchors = Array.from(document.querySelectorAll("a[href]")).filter(
+      (a) => !a.closest(SCHED_UI_SEL) && /ennemie\.php\?[^#]*attaquer=/i.test(a.getAttribute("href") || "")
+    );
+    return anchors.find((a) => kindRe.test(a.textContent || "")) || null;
   }
 
   function schedGoToProfile(job) {
@@ -4942,7 +4950,7 @@
     return list.map((j) => {
       const troops = (j.troops || []).map((t) => `${t.unit === "*" ? "Toutes les unités" : esc(schedCap(t.unit))} ${t.qty === "max" ? "(tout)" : formatNumber(t.qty)}`).join(", ");
       return `<div class="job">
-        <div><b>${esc(j.target)}</b> · ${esc(j.kind || "Terrain de chasse")} · ${esc(SCHED_STATUS_LABEL[j.status] || j.status)}${j.simulate ? " · 🧪 simulation" : ""}</div>
+        <div><b>${esc(j.target)}</b> · ${esc(j.kind === "Dôme" ? "Loge Impériale" : (j.kind || "Terrain de chasse"))} · ${esc(SCHED_STATUS_LABEL[j.status] || j.status)}${j.simulate ? " · 🧪 simulation" : ""}</div>
         <div class="muted">Lancement : ${schedFmt(j.launchAt)}${j.refreshAt ? " · Actualisation : " + schedFmt(j.refreshAt) : ""}</div>
         <div class="muted">${troops}</div>
         ${j.log ? `<div class="muted">${esc(j.log)}</div>` : ""}
@@ -5006,7 +5014,7 @@
         <label>Joueur ciblé (pseudo)</label>
         <input type="text" id="fmz-sch-target" autocomplete="off" placeholder="Pseudo">
         <label>Lieu visé</label>
-        <select id="fmz-sch-kind"><option>Terrain de chasse</option><option>Fourmilière</option><option>Dôme</option></select>
+        <select id="fmz-sch-kind"><option>Terrain de chasse</option><option>Fourmilière</option><option value="Dôme">Loge Impériale</option></select>
         <label>Armée envoyée (nombre vide = tout)</label>
         <div id="fmz-sch-troops">${schedUnitRowHtml("*", "")}</div>
         <div class="row" style="margin-top:2px"><button type="button" data-sch="addunit">+ Ajouter une unité</button></div>
@@ -5258,6 +5266,13 @@
         else {
           const link = schedFindProfileAttackLink(job);
           if (link) { schedWrite(list); link.click(); return; }
+          if (schedOnProfileOf(job) && now - (job.navAt || 0) > 10 * 1000) {
+            job.status = "failed";
+            job.log = `Lien « ${job.kind} » introuvable sur le profil de ${job.target} (joueur non attaquable ?)`;
+            dirty = true;
+            showImportedToast("Échec : " + job.log);
+            continue;
+          }
           if (now - (job.navAt || 0) > 25 * 1000) {
             if ((job.tries || 0) >= 3) { job.status = "failed"; job.log = "Page d'attaque introuvable"; dirty = true; continue; }
             job.tries = (job.tries || 0) + 1; job.navAt = now;
