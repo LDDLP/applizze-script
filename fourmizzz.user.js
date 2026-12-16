@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.9.0
+// @version      1.10.0
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.9.0";
+    return "1.10.0";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -4731,6 +4731,451 @@
     }
     if (!t.closest("#fmz-pl-menu")) closePlayerMenu();
   }, true);
+  // ===== Planification d'attaques (onglet « 📅 », réservé à DEADKAT) =====
+  // Le script ne construit aucune requête : il recharge la page, ouvre la page d'attaque comme un clic de lien,
+  // remplit le formulaire du site et clique sur son bouton « Attaquer … ». Simulation activée par défaut.
+  const SCHED_KEY = "fmz_sched_v1";
+  const SCHED_MAX_ACTIVE = 3;
+  const SCHED_PREP_MS = 120 * 1000; // on ouvre la page d'attaque 2 min avant l'heure de lancement
+  const SCHED_CONFIRM_MS = 5000; // compte à rebours visible avant le clic
+  const SCHED_UI_SEL = ".fmz-inline, #fmz-gb-root, #fmz-gb-left-dock, #fmz-sch-panel, #fmz-sch-banner";
+  const SCHED_STATUS_LABEL = {
+    pending: "⏳ En attente",
+    navigating: "🧭 Ouverture de la page d'attaque",
+    ready: "✅ Prête, envoi à l'heure",
+    sent: "⚔️ Envoyée",
+    simulated: "🧪 Simulée (rien envoyé)",
+    cancelled: "🚫 Annulée",
+    failed: "❌ Échec",
+    missed: "⌛ Manquée"
+  };
+  let schedPanelOpen = false;
+  let schedLaunching = false;
+
+  function schedRead() {
+    try {
+      const a = JSON.parse(localStorage.getItem(SCHED_KEY) || "[]");
+      return Array.isArray(a) ? a : [];
+    } catch (e) {
+      return [];
+    }
+  }
+  function schedWrite(list) {
+    try { localStorage.setItem(SCHED_KEY, JSON.stringify(list.slice(-30))); } catch (e) {}
+  }
+  function schedActive(j) {
+    return j && (j.status === "pending" || j.status === "navigating" || j.status === "ready");
+  }
+  function schedUpdate(id, patch) {
+    const l = schedRead();
+    const j = l.find((x) => x.id === id);
+    if (j) { Object.assign(j, patch); schedWrite(l); }
+    return j || null;
+  }
+  function schedFmt(ts) {
+    const d = new Date(ts);
+    const p = (n) => String(n).padStart(2, "0");
+    return `${p(d.getDate())}/${p(d.getMonth() + 1)} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  }
+  function schedToLocalInput(ts) {
+    const d = new Date(ts);
+    const p = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  }
+
+  // « Jeune Soldate Naine = 100000 » ou « Soldate : tout », une unité par ligne
+  function schedParseTroops(text) {
+    const out = [];
+    const errors = [];
+    String(text || "").split(/\n/).forEach((raw) => {
+      const line = raw.trim();
+      if (!line) return;
+      const m = line.match(/^(.+?)\s*[=:]\s*(.+)$/);
+      if (!m) { errors.push(`Ligne illisible : « ${line} »`); return; }
+      const unit = foldName(m[1]);
+      if (!ATTACK_UNIT_LABELS.includes(unit)) { errors.push(`Unité inconnue : « ${m[1].trim()} »`); return; }
+      const rawQty = m[2].trim().toLowerCase();
+      if (/^(tout|toutes?|max)$/.test(rawQty)) { out.push({ unit, qty: "max" }); return; }
+      const q = parseFrInt(rawQty);
+      if (!q || q <= 0) { errors.push(`Quantité invalide : « ${line} »`); return; }
+      out.push({ unit, qty: q });
+    });
+    return { troops: out, errors };
+  }
+
+  function schedUnitRows() {
+    const skip = ["hidden", "submit", "button", "checkbox", "radio", "image", "reset"];
+    const rows = [];
+    document.querySelectorAll("tr").forEach((tr) => {
+      if (tr.closest(SCHED_UI_SEL)) return;
+      const first = tr.querySelector("td, th");
+      if (!first) return;
+      const label = foldName(first.textContent);
+      if (!ATTACK_UNIT_LABELS.includes(label)) return;
+      const input = Array.from(tr.querySelectorAll("input")).find((el) => !el.disabled && !skip.includes(String(el.type || "text").toLowerCase()));
+      if (input) rows.push({ label, tr, input });
+    });
+    return rows;
+  }
+
+  function schedSetValue(input, v) {
+    try { input.focus(); } catch (e) {}
+    input.value = String(v);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  function schedFindAttackButton() {
+    return Array.from(document.querySelectorAll("button, input[type='submit'], input[type='button']")).find(
+      (el) => !el.closest(SCHED_UI_SEL) && /^\s*attaquer\s+\S/i.test(String(el.value || el.textContent || ""))
+    ) || null;
+  }
+
+  function schedPageTargetIs(job) {
+    if (!IS_ENNEMIE) return false;
+    return normalizePseudo(getAttackPageTargetPseudo()) === normalizePseudo(job.target);
+  }
+
+  // Remplit le formulaire de la page d'attaque (sans rien envoyer). Retourne { ok, msg }
+  function schedFillForm(job) {
+    if (!IS_ENNEMIE) return { ok: false, msg: "Pas sur la page d'attaque (ennemie.php)" };
+    if (!schedPageTargetIs(job)) return { ok: false, msg: "La page d'attaque ne vise pas " + job.target };
+    // Lieu visé
+    if (job.kind) {
+      const sel = Array.from(document.querySelectorAll("select")).find((el) => {
+        if (el.closest(SCHED_UI_SEL)) return false;
+        return Array.from(el.options).some((o) => /terrain|fourmili|d[oô]me/i.test(o.textContent || ""));
+      });
+      if (!sel) return { ok: false, msg: "Menu du lieu visé introuvable" };
+      const re = job.kind === "Dôme" ? /d[oô]me/i : job.kind === "Fourmilière" ? /fourmili/i : /terrain/i;
+      const opt = Array.from(sel.options).find((o) => re.test(o.textContent || ""));
+      if (!opt) return { ok: false, msg: "Lieu « " + job.kind + " » introuvable" };
+      sel.value = opt.value;
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    // Armée
+    const rows = schedUnitRows();
+    if (!rows.length) return { ok: false, msg: "Champs d'armée introuvables" };
+    let total = 0;
+    const missing = [];
+    (job.troops || []).forEach((t) => {
+      const row = rows.find((r) => r.label === t.unit);
+      if (!row) { missing.push(t.unit); return; }
+      let qty = t.qty;
+      if (qty === "max") {
+        let best = 0;
+        row.tr.querySelectorAll("td, th").forEach((c) => {
+          if (c.contains(row.input)) return;
+          String(c.textContent || "").replace(/(\d[\d\s\u00a0]*)/g, (m) => { const n = parseFrInt(m); if (n > best) best = n; return m; });
+        });
+        qty = best;
+      }
+      if (!qty || qty <= 0) { missing.push(t.unit + " (quantité 0)"); return; }
+      schedSetValue(row.input, qty);
+      total += qty;
+    });
+    if (missing.length) return { ok: false, msg: "Unités non remplies : " + missing.join(", ") };
+    if (total <= 0) return { ok: false, msg: "Aucune fourmi à envoyer" };
+    return { ok: true, msg: `Formulaire rempli : ${formatNumber(total)} fourmis → ${job.target}`, ants: total };
+  }
+
+  function schedFindProfileAttackLink(job) {
+    if (!window.location.pathname.toLowerCase().endsWith("membre.php")) return null;
+    let pseudo = "";
+    new URLSearchParams(window.location.search).forEach((v, k) => { if (k.toLowerCase() === "pseudo") pseudo = v; });
+    if (normalizePseudo(pseudo) !== normalizePseudo(job.target)) return null;
+    return Array.from(document.querySelectorAll("a, button, input[type='submit'], input[type='button']"))
+      .filter((x) => !x.closest(SCHED_UI_SEL))
+      .find((x) => /attaquer/i.test(String(x.textContent || x.value || ""))) || null;
+  }
+
+  function schedGoToProfile(job) {
+    // Un lien vers le profil sur la page ? On clique dessus comme un joueur. Sinon, ouverture de la page profil.
+    const sel = `a[href*="Pseudo=${encodeURIComponent(job.target)}"], a[href*="pseudo=${encodeURIComponent(job.target)}"]`;
+    let link = null;
+    try { link = Array.from(document.querySelectorAll(sel)).find((a) => !a.closest(SCHED_UI_SEL)); } catch (e) {}
+    if (link) link.click();
+    else window.location.href = `/Membre.php?Pseudo=${encodeURIComponent(job.target)}`;
+  }
+
+  function schedEnsureStyles() {
+    if (document.getElementById("fmz-sch-style")) return;
+    const st = document.createElement("style");
+    st.id = "fmz-sch-style";
+    st.textContent = `
+      #fmz-sch-panel{position:fixed;left:8px;right:8px;bottom:70px;max-height:calc(100vh - 150px);overflow:auto;z-index:2147483000;background:#0f172a;color:#f8fafc;border:1px solid #475569;border-radius:14px;box-shadow:0 12px 34px rgba(0,0,0,.65);padding:12px;font:14px/1.35 sans-serif}
+      #fmz-sch-panel h3{margin:0 0 8px;font-size:16px;color:#fcd34d}
+      #fmz-sch-panel label{display:block;margin:8px 0 3px;font-size:12px;color:#cbd5e1}
+      #fmz-sch-panel input[type=text],#fmz-sch-panel input[type=datetime-local],#fmz-sch-panel select,#fmz-sch-panel textarea{width:100%;box-sizing:border-box;background:#020617;color:#f8fafc;border:1px solid #334155;border-radius:8px;padding:8px;font:inherit}
+      #fmz-sch-panel textarea{min-height:64px}
+      #fmz-sch-panel .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+      #fmz-sch-panel button{background:#1e293b;color:#f8fafc;border:1px solid #475569;border-radius:8px;padding:9px 12px;font:inherit;cursor:pointer}
+      #fmz-sch-panel button.primary{background:#b45309;border-color:#f59e0b}
+      #fmz-sch-panel .job{border-top:1px solid #334155;margin-top:10px;padding-top:8px}
+      #fmz-sch-panel .muted{color:#94a3b8;font-size:12px}
+      #fmz-sch-msg{margin-top:8px;min-height:16px;color:#fca5a5;font-size:13px}
+      #fmz-sch-banner{position:fixed;top:8px;left:8px;right:8px;z-index:2147483100;background:#7c2d12;color:#fff;border:1px solid #f59e0b;border-radius:12px;padding:10px 12px;font:14px/1.3 sans-serif;display:flex;gap:10px;align-items:center;justify-content:space-between;box-shadow:0 8px 24px rgba(0,0,0,.6)}
+      #fmz-sch-banner button{background:#111827;color:#fff;border:1px solid #f59e0b;border-radius:8px;padding:8px 12px;font:inherit;cursor:pointer}
+      #fmz-gb-sch-fab.active{outline:2px solid #fcd34d}
+    `;
+    (document.head || document.documentElement).appendChild(st);
+  }
+
+  function schedJobsHtml() {
+    const list = schedRead().slice().reverse();
+    if (!list.length) return `<div class="muted">Aucune programmation.</div>`;
+    return list.map((j) => {
+      const troops = (j.troops || []).map((t) => `${esc(t.unit)} ${t.qty === "max" ? "tout" : formatNumber(t.qty)}`).join(", ");
+      return `<div class="job">
+        <div><b>${esc(j.target)}</b> · ${esc(j.kind || "Terrain de chasse")} · ${esc(SCHED_STATUS_LABEL[j.status] || j.status)}${j.simulate ? " · 🧪 simulation" : ""}</div>
+        <div class="muted">Lancement : ${schedFmt(j.launchAt)}${j.refreshAt ? " · Actualisation : " + schedFmt(j.refreshAt) : ""}</div>
+        <div class="muted">${troops}</div>
+        ${j.log ? `<div class="muted">${esc(j.log)}</div>` : ""}
+        ${schedActive(j) ? `<div class="row"><button type="button" data-sch="cancel" data-id="${esc(j.id)}">Annuler</button></div>` : ""}
+      </div>`;
+    }).join("");
+  }
+
+  function schedRenderPanel() {
+    let p = document.getElementById("fmz-sch-panel");
+    const fab = document.getElementById("fmz-gb-sch-fab");
+    if (fab) fab.classList.toggle("active", schedPanelOpen);
+    if (!schedPanelOpen || !isScriptViewer()) {
+      if (p) p.remove();
+      return;
+    }
+    schedEnsureStyles();
+    if (!p) {
+      p = document.createElement("div");
+      p.id = "fmz-sch-panel";
+      const defLaunch = schedToLocalInput(Date.now() + 10 * 60 * 1000);
+      p.innerHTML = `
+        <h3>📅 Attaque programmée</h3>
+        <div class="muted">Le script remplit le formulaire du site et clique sur « Attaquer ». Onglet à garder ouvert. Simulation cochée = rien n'est envoyé.</div>
+        <label>Joueur ciblé (pseudo)</label>
+        <input type="text" id="fmz-sch-target" autocomplete="off" placeholder="Pseudo">
+        <label>Lieu visé</label>
+        <select id="fmz-sch-kind"><option>Terrain de chasse</option><option>Fourmilière</option><option>Dôme</option></select>
+        <label>Armée (une unité par ligne : « Unité = nombre » ou « Unité = tout »)</label>
+        <textarea id="fmz-sch-troops" placeholder="Jeune Soldate Naine = 100000"></textarea>
+        <label>Actualiser la page à (facultatif)</label>
+        <input type="datetime-local" step="1" id="fmz-sch-refresh">
+        <label>Lancer l'attaque à</label>
+        <input type="datetime-local" step="1" id="fmz-sch-launch" value="${defLaunch}">
+        <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="fmz-sch-sim" checked> Simulation (remplir sans envoyer)</label>
+        <div id="fmz-sch-msg"></div>
+        <div class="row">
+          <button type="button" class="primary" data-sch="add">Programmer</button>
+          <button type="button" data-sch="test">Tester le remplissage ici</button>
+          <button type="button" data-sch="close">Fermer</button>
+        </div>
+        <h3 style="margin-top:14px">Programmations</h3>
+        <div id="fmz-sch-list">${schedJobsHtml()}</div>
+        <div class="row"><button type="button" data-sch="clear">Effacer les terminées</button></div>
+      `;
+      document.body.appendChild(p);
+    } else {
+      const l = document.getElementById("fmz-sch-list");
+      if (l) l.innerHTML = schedJobsHtml();
+    }
+  }
+
+  function schedMsg(t) {
+    const el = document.getElementById("fmz-sch-msg");
+    if (el) el.textContent = t || "";
+  }
+
+  function schedReadForm() {
+    const v = (id) => { const el = document.getElementById(id); return el ? el.value : ""; };
+    const target = playerDisplayName(v("fmz-sch-target"));
+    const parsed = schedParseTroops(v("fmz-sch-troops"));
+    const refreshAt = v("fmz-sch-refresh") ? new Date(v("fmz-sch-refresh")).getTime() : 0;
+    const launchAt = v("fmz-sch-launch") ? new Date(v("fmz-sch-launch")).getTime() : 0;
+    const sim = document.getElementById("fmz-sch-sim");
+    return { target, kind: v("fmz-sch-kind") || "Terrain de chasse", troops: parsed.troops, errors: parsed.errors, refreshAt, launchAt, simulate: sim ? !!sim.checked : true };
+  }
+
+  function schedHandlePanelClick(e) {
+    const btn = e.target.closest && e.target.closest("[data-sch]");
+    if (!btn) return;
+    const act = btn.getAttribute("data-sch");
+    if (act === "close") { schedPanelOpen = false; schedRenderPanel(); return; }
+    if (act === "cancel") {
+      schedUpdate(btn.getAttribute("data-id"), { status: "cancelled", log: "Annulée par DEADKAT" });
+      schedRenderPanel(); schedRenderBanner();
+      return;
+    }
+    if (act === "clear") {
+      schedWrite(schedRead().filter(schedActive));
+      schedRenderPanel();
+      return;
+    }
+    if (act === "test") {
+      const f = schedReadForm();
+      if (!f.target) return schedMsg("Indique un pseudo.");
+      if (f.errors.length) return schedMsg(f.errors[0]);
+      if (!f.troops.length) return schedMsg("Indique au moins une unité.");
+      if (!IS_ENNEMIE) return schedMsg("Ouvre d'abord la page d'attaque de ce joueur (menu 🧭 sur son pseudo → Attaquer), puis reviens ici.");
+      const r = schedFillForm({ target: f.target, kind: f.kind, troops: f.troops });
+      schedMsg(r.msg);
+      if (r.ok) showImportedToast(r.msg + " (rien envoyé)");
+      return;
+    }
+    if (act === "add") {
+      const f = schedReadForm();
+      const now = Date.now();
+      if (!f.target) return schedMsg("Indique un pseudo.");
+      if (f.errors.length) return schedMsg(f.errors[0]);
+      if (!f.troops.length) return schedMsg("Indique au moins une unité.");
+      if (!f.launchAt || f.launchAt < now + 20 * 1000) return schedMsg("L'heure de lancement doit être dans le futur (20 s minimum).");
+      if (f.refreshAt && (f.refreshAt < now || f.refreshAt > f.launchAt - 20 * 1000)) return schedMsg("L'actualisation doit être entre maintenant et 20 s avant le lancement.");
+      if (schedRead().filter(schedActive).length >= SCHED_MAX_ACTIVE) return schedMsg(`Maximum ${SCHED_MAX_ACTIVE} programmations actives.`);
+      const list = schedRead();
+      list.push({
+        id: now + "_" + Math.floor(Math.random() * 1e6),
+        target: f.target, kind: f.kind, troops: f.troops,
+        refreshAt: f.refreshAt || 0, launchAt: f.launchAt, simulate: f.simulate,
+        status: "pending", refreshed: false, tries: 0, log: ""
+      });
+      schedWrite(list);
+      schedMsg("");
+      showImportedToast(`Programmée : ${f.target} à ${schedFmt(f.launchAt)}${f.simulate ? " (simulation)" : ""}`);
+      schedRenderPanel(); schedRenderBanner();
+    }
+  }
+
+  function schedRenderBanner() {
+    let b = document.getElementById("fmz-sch-banner");
+    const active = isScriptViewer() ? schedRead().filter(schedActive).sort((x, y) => x.launchAt - y.launchAt) : [];
+    if (!active.length) { if (b) b.remove(); return; }
+    schedEnsureStyles();
+    const j = active[0];
+    const left = Math.max(0, Math.ceil((j.launchAt - Date.now()) / 1000));
+    const txt = left <= 5
+      ? `⚔️ Envoi sur <b>${esc(j.target)}</b> dans ${left} s${j.simulate ? " (simulation)" : ""}…`
+      : `📅 Attaque programmée sur <b>${esc(j.target)}</b> à ${schedFmt(j.launchAt)}${j.simulate ? " (simulation)" : ""}${active.length > 1 ? ` · +${active.length - 1}` : ""}`;
+    if (!b) {
+      b = document.createElement("div");
+      b.id = "fmz-sch-banner";
+      b.addEventListener("click", (e) => {
+        const c = e.target.closest && e.target.closest("[data-sch-cancel]");
+        if (!c) return;
+        schedUpdate(c.getAttribute("data-sch-cancel"), { status: "cancelled", log: "Annulée par DEADKAT" });
+        schedRenderBanner(); schedRenderPanel();
+      });
+      document.body.appendChild(b);
+    }
+    const html = `<span>${txt}</span><button type="button" data-sch-cancel="${esc(j.id)}">Annuler</button>`;
+    if (b.getAttribute("data-sig") !== html) { b.setAttribute("data-sig", html); b.innerHTML = html; }
+  }
+
+  function schedLaunch(jobId) {
+    if (schedLaunching) return;
+    schedLaunching = true;
+    try {
+      const job = schedRead().find((x) => x.id === jobId);
+      if (!job || job.status !== "ready") return; // annulée entre-temps
+      if (job.simulate) {
+        const r = schedFillForm(job);
+        schedUpdate(job.id, { status: r.ok ? "simulated" : "failed", log: r.ok ? "Simulation : formulaire rempli, rien envoyé" : r.msg });
+        showImportedToast(r.ok ? "Simulation terminée : rien envoyé" : "Échec : " + r.msg);
+        return;
+      }
+      const r = schedFillForm(job);
+      if (!r.ok) { schedUpdate(job.id, { status: "failed", log: r.msg }); showImportedToast("Échec : " + r.msg); return; }
+      const btn = schedFindAttackButton();
+      if (!btn) { schedUpdate(job.id, { status: "failed", log: "Bouton « Attaquer » introuvable" }); showImportedToast("Échec : bouton Attaquer introuvable"); return; }
+      const label = String(btn.value || btn.textContent || "").match(/^\s*attaquer\s+(.+?)\s*!?\s*$/i);
+      if (!label || normalizePseudo(label[1]) !== normalizePseudo(job.target)) {
+        schedUpdate(job.id, { status: "failed", log: "Le bouton ne vise pas " + job.target });
+        showImportedToast("Échec : mauvaise cible sur le bouton");
+        return;
+      }
+      schedUpdate(job.id, { status: "sent", log: `${r.msg} · envoyée à ${schedFmt(Date.now())}` });
+      btn.click();
+    } finally {
+      schedLaunching = false;
+    }
+  }
+
+  function schedTick() {
+    if (!isScriptViewer() || !document.body) return;
+    const now = Date.now();
+    const list = schedRead();
+    const active = list.filter(schedActive).sort((a, b) => a.launchAt - b.launchAt);
+    let dirty = false;
+    for (const job of active) {
+      if (now > job.launchAt + 60 * 1000) { job.status = "missed"; job.log = "Heure de lancement dépassée"; dirty = true; continue; }
+      // 1) actualisation demandée
+      if (job.refreshAt && !job.refreshed && now >= job.refreshAt) {
+        job.refreshed = true;
+        schedWrite(list);
+        if (now < job.launchAt - 15 * 1000) { window.location.reload(); return; }
+        continue;
+      }
+      // 2) ouverture de la page d'attaque 2 min avant
+      if (job.status === "pending" && now >= job.launchAt - SCHED_PREP_MS) {
+        if (schedPageTargetIs(job)) { job.status = "ready"; dirty = true; }
+        else {
+          job.status = "navigating"; job.navAt = now; job.tries = 1;
+          schedWrite(list);
+          schedGoToProfile(job);
+          return;
+        }
+      }
+      if (job.status === "navigating") {
+        if (schedPageTargetIs(job)) { job.status = "ready"; dirty = true; }
+        else {
+          const link = schedFindProfileAttackLink(job);
+          if (link) { schedWrite(list); link.click(); return; }
+          if (now - (job.navAt || 0) > 25 * 1000) {
+            if ((job.tries || 0) >= 3) { job.status = "failed"; job.log = "Page d'attaque introuvable"; dirty = true; continue; }
+            job.tries = (job.tries || 0) + 1; job.navAt = now;
+            schedWrite(list);
+            schedGoToProfile(job);
+            return;
+          }
+        }
+      }
+      // 3) prête : on remplit, puis on envoie à l'heure
+      if (job.status === "ready") {
+        if (!schedPageTargetIs(job)) { job.status = "navigating"; job.navAt = now; dirty = true; continue; }
+        if (window.__fmzSchedFilled !== job.id) {
+          const r = schedFillForm(job);
+          window.__fmzSchedFilled = job.id;
+          if (!r.ok) { job.status = "failed"; job.log = r.msg; dirty = true; showImportedToast("Échec : " + r.msg); continue; }
+          job.log = r.msg; dirty = true;
+        }
+        if (now >= job.launchAt) { schedWrite(list); schedLaunch(job.id); return; }
+      }
+    }
+    if (dirty) schedWrite(list);
+    schedRenderBanner();
+    if (schedPanelOpen) {
+      const l = document.getElementById("fmz-sch-list");
+      if (l) l.innerHTML = schedJobsHtml();
+    }
+  }
+
+  document.addEventListener("click", (e) => {
+    const t = e.target;
+    if (!t || !t.closest) return;
+    if (t.closest("#fmz-gb-sch-fab")) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!isScriptViewer()) return;
+      schedPanelOpen = !schedPanelOpen;
+      schedRenderPanel();
+      return;
+    }
+    if (schedPanelOpen && t.closest("#fmz-gb-st-fab, #fmz-gb-pl-fab, #fmz-gb-fab, #fmz-gb-al-fab, #fmz-gb-cv-fab, #fmz-gb-en-fab, #fmz-gb-sv-fab")) {
+      schedPanelOpen = false;
+      schedRenderPanel();
+    }
+    if (t.closest("#fmz-sch-panel")) schedHandlePanelClick(e);
+  }, true);
+  setInterval(() => { try { schedTick(); } catch (e) { console.warn("[fmz] planification", e); } }, 500);
+
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") closePlayerMenu(); });
   window.addEventListener("scroll", closePlayerMenu, { passive: true, capture: true });
 
@@ -9979,6 +10424,7 @@
             <span>👤 Joueur</span>
           </button>
           ${isScriptViewer() ? `<button id="fmz-gb-sv-fab" class="fmz-gb-fab players ${scriptOpen ? "active" : ""}" type="button" title="Versions du script (réservé à DEADKAT)"><span>🧩 Script</span></button>` : ""}
+          ${isScriptViewer() ? `<button id="fmz-gb-sch-fab" class="fmz-gb-fab players ${schedPanelOpen ? "active" : ""}" type="button" title="Attaque programmée (réservé à DEADKAT)"><span>📅</span></button>` : ""}
         </div>
       `;
       swapCardHtml(
