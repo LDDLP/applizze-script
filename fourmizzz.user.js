@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.10.2
+// @version      1.10.3
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.10.2";
+    return "1.10.3";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -10569,7 +10569,6 @@
             <span>👤 Joueur</span>
           </button>
           ${isScriptViewer() ? `<button id="fmz-gb-sv-fab" class="fmz-gb-fab players ${scriptOpen ? "active" : ""}" type="button" title="Versions du script (réservé à DEADKAT)"><span>🧩 Script</span></button>` : ""}
-          ${isScriptViewer() ? `<button id="fmz-gb-sch-fab" class="fmz-gb-fab players ${schedPanelOpen ? "active" : ""}" type="button" title="Attaque programmée (réservé à DEADKAT)"><span>📅</span></button>` : ""}
         </div>
       `;
       swapCardHtml(
@@ -10690,6 +10689,7 @@
       const rootHtml = `
         ${cardHtml}
         <div class="fmz-gb-dock">
+          ${isScriptViewer() ? `<button id="fmz-gb-sch-fab" class="fmz-gb-fab players ${schedPanelOpen ? "active" : ""}" type="button" title="Attaque programmée (réservé à DEADKAT)"><span>📅</span></button>` : ""}
           <button id="fmz-gb-en-fab" class="fmz-gb-fab enemies ${enemiesOpen ? "active" : ""} ${enemyAttackCount ? "hot" : ""}" type="button" title="Ennemis">
             <span>🎯 Ennemis</span>
             <span class="fmz-gb-pill">${enemyAttackCount}</span>
