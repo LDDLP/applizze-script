@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.10.0
+// @version      1.10.1
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.10.0";
+    return "1.10.1";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -4858,7 +4858,22 @@
     if (!rows.length) return { ok: false, msg: "Champs d'armée introuvables" };
     let total = 0;
     const missing = [];
-    (job.troops || []).forEach((t) => {
+    const maxOfRow = (row) => {
+      let best = 0;
+      row.tr.querySelectorAll("td, th").forEach((c) => {
+        if (c.contains(row.input)) return;
+        String(c.textContent || "").replace(/(\d[\d\s\u00a0]*)/g, (m) => { const n = parseFrInt(m); if (n > best) best = n; return m; });
+      });
+      return best;
+    };
+    const wantsAll = (job.troops || []).some((t) => t.unit === "*");
+    if (wantsAll) {
+      rows.forEach((row) => {
+        const q = maxOfRow(row);
+        if (q > 0) { schedSetValue(row.input, q); total += q; }
+      });
+    }
+    (job.troops || []).filter((t) => t.unit !== "*").forEach((t) => {
       const row = rows.find((r) => r.label === t.unit);
       if (!row) { missing.push(t.unit); return; }
       let qty = t.qty;
@@ -4925,7 +4940,7 @@
     const list = schedRead().slice().reverse();
     if (!list.length) return `<div class="muted">Aucune programmation.</div>`;
     return list.map((j) => {
-      const troops = (j.troops || []).map((t) => `${esc(t.unit)} ${t.qty === "max" ? "tout" : formatNumber(t.qty)}`).join(", ");
+      const troops = (j.troops || []).map((t) => `${t.unit === "*" ? "Toutes les unités" : esc(schedCap(t.unit))} ${t.qty === "max" ? "(tout)" : formatNumber(t.qty)}`).join(", ");
       return `<div class="job">
         <div><b>${esc(j.target)}</b> · ${esc(j.kind || "Terrain de chasse")} · ${esc(SCHED_STATUS_LABEL[j.status] || j.status)}${j.simulate ? " · 🧪 simulation" : ""}</div>
         <div class="muted">Lancement : ${schedFmt(j.launchAt)}${j.refreshAt ? " · Actualisation : " + schedFmt(j.refreshAt) : ""}</div>
@@ -4934,6 +4949,41 @@
         ${schedActive(j) ? `<div class="row"><button type="button" data-sch="cancel" data-id="${esc(j.id)}">Annuler</button></div>` : ""}
       </div>`;
     }).join("");
+  }
+
+  function schedCap(label) {
+    return String(label || "").replace(/(^|\s)(\S)/g, (m, sp, c) => sp + c.toUpperCase());
+  }
+  function schedUnitRowHtml(unit, qty) {
+    const opts = [`<option value="*"${unit === "*" ? " selected" : ""}>Toutes les unités</option>`]
+      .concat(ATTACK_UNIT_LABELS.map((u) => `<option value="${esc(u)}"${u === unit ? " selected" : ""}>${esc(schedCap(u))}</option>`)).join("");
+    return `<div class="sch-unit" style="display:flex;gap:6px;margin-bottom:6px">
+      <select class="sch-unit-sel" style="flex:2">${opts}</select>
+      <input type="text" class="sch-unit-qty" inputmode="numeric" placeholder="tout" value="${esc(qty || "")}" style="flex:1;min-width:0">
+      <button type="button" data-sch="rmunit" title="Retirer">✕</button>
+    </div>`;
+  }
+  function schedHms(prefix, d) {
+    const p = (n) => String(n).padStart(2, "0");
+    const v = (x) => (d ? p(x) : "");
+    return `<div class="hms" style="display:flex;gap:6px;align-items:center">
+      <input type="text" inputmode="numeric" maxlength="2" id="fmz-sch-${prefix}h" placeholder="HH" value="${d ? v(d.getHours()) : ""}" style="text-align:center"> :
+      <input type="text" inputmode="numeric" maxlength="2" id="fmz-sch-${prefix}m" placeholder="MM" value="${d ? v(d.getMinutes()) : ""}" style="text-align:center"> :
+      <input type="text" inputmode="numeric" maxlength="2" id="fmz-sch-${prefix}s" placeholder="SS" value="${d ? v(d.getSeconds()) : ""}" style="text-align:center">
+    </div>`;
+  }
+  function schedSetHms(prefix, ts) {
+    const d = new Date(ts);
+    const p = (n) => String(n).padStart(2, "0");
+    const set = (id, val) => { const el = document.getElementById(id); if (el) el.value = val; };
+    set(`fmz-sch-${prefix}h`, p(d.getHours()));
+    set(`fmz-sch-${prefix}m`, p(d.getMinutes()));
+    set(`fmz-sch-${prefix}s`, p(d.getSeconds()));
+  }
+  function schedDayOffsetOf(ts) {
+    const a = new Date(); a.setHours(0, 0, 0, 0);
+    const b = new Date(ts); b.setHours(0, 0, 0, 0);
+    return Math.round((b.getTime() - a.getTime()) / 86400000);
   }
 
   function schedRenderPanel() {
@@ -4948,20 +4998,39 @@
     if (!p) {
       p = document.createElement("div");
       p.id = "fmz-sch-panel";
-      const defLaunch = schedToLocalInput(Date.now() + 10 * 60 * 1000);
+      const defLaunch = Date.now() + 10 * 60 * 1000;
+      const dayOff = Math.min(2, Math.max(0, schedDayOffsetOf(defLaunch)));
       p.innerHTML = `
         <h3>📅 Attaque programmée</h3>
-        <div class="muted">Le script remplit le formulaire du site et clique sur « Attaquer ». Onglet à garder ouvert. Simulation cochée = rien n'est envoyé.</div>
+        <div class="muted">Le script remplit le formulaire du site et clique sur « Attaquer ». Garde cet onglet ouvert. Simulation cochée = rien n'est envoyé.</div>
         <label>Joueur ciblé (pseudo)</label>
         <input type="text" id="fmz-sch-target" autocomplete="off" placeholder="Pseudo">
         <label>Lieu visé</label>
         <select id="fmz-sch-kind"><option>Terrain de chasse</option><option>Fourmilière</option><option>Dôme</option></select>
-        <label>Armée (une unité par ligne : « Unité = nombre » ou « Unité = tout »)</label>
-        <textarea id="fmz-sch-troops" placeholder="Jeune Soldate Naine = 100000"></textarea>
-        <label>Actualiser la page à (facultatif)</label>
-        <input type="datetime-local" step="1" id="fmz-sch-refresh">
-        <label>Lancer l'attaque à</label>
-        <input type="datetime-local" step="1" id="fmz-sch-launch" value="${defLaunch}">
+        <label>Armée envoyée (nombre vide = tout)</label>
+        <div id="fmz-sch-troops">${schedUnitRowHtml("*", "")}</div>
+        <div class="row" style="margin-top:2px"><button type="button" data-sch="addunit">+ Ajouter une unité</button></div>
+        <label>Jour</label>
+        <select id="fmz-sch-day">
+          <option value="0"${dayOff === 0 ? " selected" : ""}>Aujourd'hui</option>
+          <option value="1"${dayOff === 1 ? " selected" : ""}>Demain</option>
+          <option value="2"${dayOff === 2 ? " selected" : ""}>Après-demain</option>
+        </select>
+        <label>🚀 Lancer l'attaque à (heure : minute : seconde)</label>
+        ${schedHms("l", new Date(defLaunch))}
+        <div class="row" style="margin-top:6px">
+          <button type="button" data-sch="preset-launch" data-sec="60">dans 1 min</button>
+          <button type="button" data-sch="preset-launch" data-sec="300">dans 5 min</button>
+          <button type="button" data-sch="preset-launch" data-sec="600">dans 10 min</button>
+        </div>
+        <label>🔄 Actualiser la page à (facultatif)</label>
+        ${schedHms("r", null)}
+        <div class="row" style="margin-top:6px">
+          <button type="button" data-sch="preset-refresh" data-sec="30">30 s avant</button>
+          <button type="button" data-sch="preset-refresh" data-sec="60">1 min avant</button>
+          <button type="button" data-sch="preset-refresh" data-sec="120">2 min avant</button>
+          <button type="button" data-sch="preset-refresh" data-sec="0">Aucune</button>
+        </div>
         <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="fmz-sch-sim" checked> Simulation (remplir sans envoyer)</label>
         <div id="fmz-sch-msg"></div>
         <div class="row">
@@ -4985,14 +5054,45 @@
     if (el) el.textContent = t || "";
   }
 
+  // HH / MM / SS (MM et SS vides = 0). Retourne 0 si l'heure est vide, -1 si elle est invalide.
+  function schedTimeFromFields(prefix, dayOffset) {
+    const get = (k) => String((document.getElementById(`fmz-sch-${prefix}${k}`) || {}).value || "").trim();
+    const hs = get("h"), ms = get("m"), ss = get("s");
+    if (!hs && !ms && !ss) return 0;
+    if (!hs) return -1;
+    const h = Number(hs), m = ms ? Number(ms) : 0, sec = ss ? Number(ss) : 0;
+    if (![h, m, sec].every(Number.isInteger) || h < 0 || h > 23 || m < 0 || m > 59 || sec < 0 || sec > 59) return -1;
+    const d = new Date();
+    d.setDate(d.getDate() + dayOffset);
+    d.setHours(h, m, sec, 0);
+    return d.getTime();
+  }
+
   function schedReadForm() {
     const v = (id) => { const el = document.getElementById(id); return el ? el.value : ""; };
+    const errors = [];
     const target = playerDisplayName(v("fmz-sch-target"));
-    const parsed = schedParseTroops(v("fmz-sch-troops"));
-    const refreshAt = v("fmz-sch-refresh") ? new Date(v("fmz-sch-refresh")).getTime() : 0;
-    const launchAt = v("fmz-sch-launch") ? new Date(v("fmz-sch-launch")).getTime() : 0;
+    const troops = [];
+    document.querySelectorAll("#fmz-sch-troops .sch-unit").forEach((row) => {
+      const unit = row.querySelector(".sch-unit-sel").value;
+      const raw = String(row.querySelector(".sch-unit-qty").value || "").trim().toLowerCase();
+      let qty = "max";
+      if (raw && !/^(tout|toutes?|max)$/.test(raw)) {
+        qty = parseFrInt(raw);
+        if (!qty || qty <= 0) { errors.push(`Nombre invalide : « ${raw} »`); return; }
+      }
+      if (troops.some((t) => t.unit === unit)) { errors.push("Une unité est choisie deux fois."); return; }
+      troops.push({ unit, qty });
+    });
+    if (troops.some((t) => t.unit === "*") && troops.length > 1) errors.push("« Toutes les unités » ne se combine pas avec une autre ligne.");
+    if (troops.some((t) => t.unit === "*" && t.qty !== "max")) errors.push("« Toutes les unités » s'envoie en entier : laisse le nombre vide.");
+    const dayOffset = Number(v("fmz-sch-day")) || 0;
+    const launchAt = schedTimeFromFields("l", dayOffset);
+    const refreshAt = schedTimeFromFields("r", dayOffset);
+    if (launchAt === -1) errors.push("Heure de lancement invalide (HH de 0 à 23, MM et SS de 0 à 59).");
+    if (refreshAt === -1) errors.push("Heure d'actualisation invalide.");
     const sim = document.getElementById("fmz-sch-sim");
-    return { target, kind: v("fmz-sch-kind") || "Terrain de chasse", troops: parsed.troops, errors: parsed.errors, refreshAt, launchAt, simulate: sim ? !!sim.checked : true };
+    return { target, kind: v("fmz-sch-kind") || "Terrain de chasse", troops, errors, refreshAt: Math.max(0, refreshAt), launchAt: Math.max(0, launchAt), simulate: sim ? !!sim.checked : true };
   }
 
   function schedHandlePanelClick(e) {
@@ -5000,6 +5100,35 @@
     if (!btn) return;
     const act = btn.getAttribute("data-sch");
     if (act === "close") { schedPanelOpen = false; schedRenderPanel(); return; }
+    if (act === "addunit") {
+      const box = document.getElementById("fmz-sch-troops");
+      if (box && box.children.length < 8) box.insertAdjacentHTML("beforeend", schedUnitRowHtml("jeune soldate naine", ""));
+      return;
+    }
+    if (act === "rmunit") {
+      const box = document.getElementById("fmz-sch-troops");
+      const row = btn.closest(".sch-unit");
+      if (box && row && box.children.length > 1) row.remove();
+      return;
+    }
+    if (act === "preset-launch") {
+      const ts = Date.now() + Number(btn.getAttribute("data-sec") || 60) * 1000;
+      schedSetHms("l", ts);
+      const day = document.getElementById("fmz-sch-day");
+      if (day) day.value = String(Math.min(2, Math.max(0, schedDayOffsetOf(ts))));
+      return schedMsg("");
+    }
+    if (act === "preset-refresh") {
+      const sec = Number(btn.getAttribute("data-sec") || 0);
+      if (!sec) {
+        ["h", "m", "s"].forEach((k) => { const el = document.getElementById(`fmz-sch-r${k}`); if (el) el.value = ""; });
+        return schedMsg("");
+      }
+      const f = schedReadForm();
+      if (!f.launchAt) return schedMsg("Règle d'abord l'heure de lancement.");
+      schedSetHms("r", f.launchAt - sec * 1000);
+      return schedMsg("");
+    }
     if (act === "cancel") {
       schedUpdate(btn.getAttribute("data-id"), { status: "cancelled", log: "Annulée par DEADKAT" });
       schedRenderPanel(); schedRenderBanner();
@@ -5015,7 +5144,7 @@
       if (!f.target) return schedMsg("Indique un pseudo.");
       if (f.errors.length) return schedMsg(f.errors[0]);
       if (!f.troops.length) return schedMsg("Indique au moins une unité.");
-      if (!IS_ENNEMIE) return schedMsg("Ouvre d'abord la page d'attaque de ce joueur (menu 🧭 sur son pseudo → Attaquer), puis reviens ici.");
+      if (!IS_ENNEMIE) return schedMsg("Ouvre d'abord la page d'attaque de ce joueur (clic sur son pseudo → Attaquer), puis reviens ici.");
       const r = schedFillForm({ target: f.target, kind: f.kind, troops: f.troops });
       schedMsg(r.msg);
       if (r.ok) showImportedToast(r.msg + " (rien envoyé)");
@@ -5027,8 +5156,9 @@
       if (!f.target) return schedMsg("Indique un pseudo.");
       if (f.errors.length) return schedMsg(f.errors[0]);
       if (!f.troops.length) return schedMsg("Indique au moins une unité.");
-      if (!f.launchAt || f.launchAt < now + 20 * 1000) return schedMsg("L'heure de lancement doit être dans le futur (20 s minimum).");
-      if (f.refreshAt && (f.refreshAt < now || f.refreshAt > f.launchAt - 20 * 1000)) return schedMsg("L'actualisation doit être entre maintenant et 20 s avant le lancement.");
+      if (!f.launchAt) return schedMsg("Indique l'heure de lancement.");
+      if (f.launchAt < now + 20 * 1000) return schedMsg("L'heure de lancement est passée ou trop proche (20 s minimum). Essaie « Demain » ou un bouton « dans … min ».");
+      if (f.refreshAt && (f.refreshAt < now || f.refreshAt > f.launchAt - 20 * 1000)) return schedMsg("L'actualisation doit être dans le futur et au moins 20 s avant le lancement.");
       if (schedRead().filter(schedActive).length >= SCHED_MAX_ACTIVE) return schedMsg(`Maximum ${SCHED_MAX_ACTIVE} programmations actives.`);
       const list = schedRead();
       list.push({
