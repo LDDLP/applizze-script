@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.11.2
+// @version      1.12.0
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.11.2";
+    return "1.12.0";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -1030,6 +1030,7 @@
     truck: '<path d="M14 18V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v11a1 1 0 0 0 1 1h2"/><path d="M15 18H9"/><path d="M19 18h2a1 1 0 0 0 1-1v-3.65a1 1 0 0 0-.22-.624l-3.48-4.35A1 1 0 0 0 17.52 8H14"/><circle cx="17" cy="18" r="2"/><circle cx="7" cy="18" r="2"/>',
     dome: '<path d="M3 21h18"/><path d="M4 21v-6h16v6"/><path d="M5 15a7 7 0 0 1 14 0"/><path d="M12 8V4"/><path d="M10.5 4h3"/><path d="M10 21v-3a2 2 0 0 1 4 0v3"/>',
     target: '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/>',
+    clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
     calendar: '<path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/>'
   };
   function fmzIcon(name) {
@@ -8830,6 +8831,45 @@
         border-radius:999px;background:#dc2626;border:0;color:#fff;font-size:11px;line-height:1;
       }
       .fmz-gb-dock .fmz-gb-fab .fmz-gb-pill.zero{background:rgba(71,85,105,.85);color:#cbd5e1}
+
+      /* ===== Barre d'onglets du bas (6 onglets : icône au-dessus du libellé, pastille rouge, onglet actif en cyan) ===== */
+      :root{--fmz-lw:40%}
+      :root:has(#fmz-gb-sv-fab){--fmz-lw:50%}
+      body{padding-bottom:72px !important}
+      #fmz-gb-left-dock{left:0 !important;bottom:0 !important;width:var(--fmz-lw);gap:0 !important}
+      #fmz-gb-root{right:0 !important;bottom:0 !important;width:calc(100% - var(--fmz-lw));gap:0 !important}
+      #fmz-armee-badge-wrap{bottom:84px !important}
+      #fmz-gb-left-dock > #fmz-gb-card{margin:0 0 8px 8px}
+      #fmz-gb-root > #fmz-gb-card{margin:0 8px 8px 0}
+      #fmz-gb-left-dock > .fmz-gb-top-row{margin:0 0 6px 8px}
+      #fmz-gb-root > .fmz-gb-dock:not(:last-child){margin:0 8px 6px 0;justify-content:flex-end;width:auto}
+      #fmz-gb-left-dock > .fmz-gb-dock:last-child, #fmz-gb-root > .fmz-gb-dock:last-child{
+        width:100%;gap:0;flex-wrap:nowrap;justify-content:stretch;align-items:stretch;
+        background:rgba(8,14,28,.98);border-top:1px solid #1b2c4b;
+        padding:0 0 env(safe-area-inset-bottom,0px);
+      }
+      #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-gb-fab, #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab{
+        flex:1 1 0;min-width:0;min-height:58px;position:relative;
+        flex-direction:column;justify-content:center;align-items:center;gap:3px;
+        background:transparent !important;border:0 !important;border-radius:0 !important;box-shadow:none !important;
+        padding:7px 2px 5px;color:#94a3b8;font-size:11px;font-weight:600;
+      }
+      #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-gb-fab::before, #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab::before{content:none}
+      #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-gb-fab > span:first-child, #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab > span:first-child{
+        flex-direction:column;gap:3px;font-size:11px;
+      }
+      #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-ico, #fmz-gb-root > .fmz-gb-dock:last-child .fmz-ico{width:23px;height:23px}
+      #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-gb-fab.active, #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab.active{
+        color:#22d3ee !important;background:rgba(34,211,238,.09) !important;
+      }
+      #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-gb-fab.active::before, #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab.active::before{
+        content:"";position:absolute;top:0;left:20%;right:20%;height:2px;border-radius:0 0 3px 3px;background:#22d3ee;transform:none;font-size:0;
+      }
+      #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab.convoy:not(.active){color:#fbbf24}
+      #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab.alert{color:#fca5a5;background:rgba(127,29,29,.35) !important}
+      #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-gb-pill, #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-pill{
+        position:absolute;top:3px;left:calc(50% + 6px);
+      }
       #fmz-gb-card, .fmz-gb-card{
         width:min(372px, calc(100vw - 24px));
         max-height:calc(100vh - 125px);
@@ -12443,6 +12483,22 @@
       #fmz-mo-box .fmz-mo-sub { display: block; font-size: 11px; color: #94a3b8; }
       #fmz-mo-box .fmz-mo-proxy { color: #fbbf24; }
       #fmz-mo-box .fmz-mo-empty { font-size: 12.5px; color: #94a3b8; }
+      /* Sections colorées comme la maquette : orange (en attente), bleu (en livraison), vert (terminée) */
+      #fmz-mo-box .fmz-mo-sec { border-radius: 14px; padding: 12px; background: #0a1324; }
+      #fmz-mo-box .fmz-mo-pend { border: 1px solid #8a5a12; box-shadow: 0 0 0 1px rgba(245,158,11,.12) inset; }
+      #fmz-mo-box .fmz-mo-proc { border: 1px solid #1f5f9e; box-shadow: 0 0 0 1px rgba(56,189,248,.12) inset; }
+      #fmz-mo-box .fmz-mo-done { border: 1px solid #1c7a4f; box-shadow: 0 0 0 1px rgba(52,211,153,.12) inset; }
+      #fmz-mo-box .fmz-mo-pend table.fmz-mo-t th { background: #3b2a0c; color: #fcd9a0; border-bottom-color: #8a5a12; }
+      #fmz-mo-box .fmz-mo-proc table.fmz-mo-t th { background: #0f2747; color: #a8d4ff; border-bottom-color: #1f5f9e; }
+      #fmz-mo-box .fmz-mo-done table.fmz-mo-t th { background: #0d3524; color: #a7f0c8; border-bottom-color: #1c7a4f; }
+      #fmz-mo-box .fmz-mo-pend .fmz-mo-count { background: #3b2a0c; border-color: #8a5a12; color: #fbbf24; }
+      #fmz-mo-box .fmz-mo-proc .fmz-mo-count { background: #0f2747; border-color: #1f5f9e; color: #7dd3fc; }
+      #fmz-mo-box .fmz-mo-done .fmz-mo-count { background: #0d3524; border-color: #1c7a4f; color: #6ee7b7; }
+      #fmz-mo-box tr.fmz-mo-late td { background: rgba(127,29,29,.28); }
+      #fmz-mo-box .fmz-mo-eta { display: inline-flex; align-items: center; gap: 5px; font-weight: 700; color: #f1f5f9; }
+      #fmz-mo-box .fmz-mo-eta .fmz-ico { width: 14px; height: 14px; color: #7dd3fc; }
+      #fmz-mo-box .fmz-mo-bar { display: block; height: 6px; margin-top: 5px; border-radius: 99px; background: #16294a; overflow: hidden; }
+      #fmz-mo-box .fmz-mo-bar i { display: block; height: 100%; border-radius: 99px; background: linear-gradient(90deg,#2563eb,#38bdf8); }
     `;
     document.head.appendChild(st);
   }
@@ -12459,8 +12515,8 @@
     const done = withState.filter((x) => x.st.state === "treated").sort((a, b) => b.st.treatedAt - a.st.treatedAt);
 
     const names = (o) => `<td>${pnLinkHtml(playerDisplayName(o.from))}</td><td>${pnLinkHtml(playerDisplayName(o.to))}</td><td class="fmz-mo-num">${formatNumber(o.amount)}</td>`;
-    const section = (title, count, head, rowsHtml, emptyTxt) => `
-      <div class="fmz-mo-sec">
+    const section = (title, count, head, rowsHtml, emptyTxt, tone) => `
+      <div class="fmz-mo-sec fmz-mo-${tone}">
         <div class="fmz-mo-h"><span>${title}</span><span class="fmz-mo-count">${count}</span></div>
         ${count
           ? `<div class="fmz-mo-wrap"><table class="fmz-mo-t"><thead><tr>${head}</tr></thead><tbody>${rowsHtml}</tbody></table></div>`
@@ -12490,7 +12546,8 @@
         : esc(moFmtClock(fl.nextAt, now));
       return `<tr class="${cls}"><td>${pnLinkHtml(playerDisplayName(o.from))}</td><td>${pnLinkHtml(playerDisplayName(o.to))}</td>`
         + `<td class="fmz-mo-num">${formatNumber(fl.total)}<span class="fmz-mo-sub">sur ${formatNumber(o.amount)}</span>${moAntsSub(o, true, now)}</td>`
-        + `<td>dans ${esc(moFmtDur((fl.nextAt - now) / 1000))}<span class="fmz-mo-sub">${sub}</span>${moProxyHtml(o, now, true)}</td></tr>`;
+        + `<td><span class="fmz-mo-eta">${fmzIcon("clock")}dans ${esc(moFmtDur((fl.nextAt - now) / 1000))}</span><span class="fmz-mo-sub">${sub}</span>`
+        + `<span class="fmz-mo-bar"><i style="width:${Math.max(4, Math.min(100, Math.round((fl.total / Math.max(1, Number(o.amount) || 1)) * 100)))}%"></i></span>${moProxyHtml(o, now, true)}</td></tr>`;
     }).join("");
 
     const doneRows = done.map(({ o, st }) => {
@@ -12498,9 +12555,9 @@
       return `<tr class="${cls}"><td>${pnLinkHtml(playerDisplayName(o.from))}</td><td>${pnLinkHtml(playerDisplayName(o.to))}</td><td class="fmz-mo-num">${formatNumber(o.amount)}${moAntsSub(o, false, now)}</td><td>${esc(moFmtClock(st.treatedAt, now))}<span class="fmz-mo-sub">archivé dans ${esc(moFmtDur((st.expiresAt - now) / 1000))}</span>${moProxyHtml(o, now, false)}</td></tr>`;
     }).join("");
 
-    return section("📥 Ordres en attente de traitement", pend.length, "<th>Donneur</th><th>Receveur</th><th>Montant</th><th>État</th>", pendRows, "Aucun ordre en attente.")
-      + section("🚚 Ordres en cours de livraison", proc.length, "<th>Donneur</th><th>Receveur</th><th>En route</th><th>Arrivée</th>", procRows, "Aucun ordre en cours de livraison.")
-      + section("✅ Livraison terminée", done.length, "<th>Donneur</th><th>Receveur</th><th>Montant</th><th>Arrivée</th>", doneRows, "Aucune livraison terminée récemment.");
+    return section("📥 Ordres en attente de traitement", pend.length, "<th>Donneur</th><th>Receveur</th><th>Montant</th><th>État</th>", pendRows, "Aucun ordre en attente.", "pend")
+      + section("🚚 Ordres en cours de livraison", proc.length, "<th>Donneur</th><th>Receveur</th><th>En route</th><th>Arrivée</th>", procRows, "Aucun ordre en cours de livraison.", "proc")
+      + section("✅ Livraison terminée", done.length, "<th>Donneur</th><th>Receveur</th><th>Montant</th><th>Arrivée</th>", doneRows, "Aucune livraison terminée récemment.", "done");
   }
 
   // ---------- Cadrans intégrés dans les pages du jeu (même habillage que les menus du script) ----------
@@ -12566,6 +12623,72 @@
   document.addEventListener("click", (e) => {
     if (e.target.closest && e.target.closest(".fmz-inline")) setTimeout(refreshInlineCards, 80);
   });
+
+  // ===== Page Membres : habillage sombre (tableau en cartes, fond sombre, bouton vert) =====
+  const DKM_STYLE_ID = "fmz-dkm-style";
+  let dkmLastScan = 0;
+  function ensureDkmStyles() {
+    if (document.getElementById(DKM_STYLE_ID)) return;
+    const st = document.createElement("style");
+    st.id = DKM_STYLE_ID;
+    st.textContent = `
+      html.fmz-dkm, html.fmz-dkm body { background: #070f1f !important; background-image: none !important; color: #e2e8f0; }
+      html.fmz-dkm .fmz-dkm-anc { background: transparent !important; background-image: none !important; box-shadow: none !important; border-color: transparent !important; }
+      html.fmz-dkm body :where(p, span, div, li, label, font, b, strong, i, em, h1, h2, h3, h4, center, small):not(#fmz-mo-box *):not(#fmz-gb-root *):not(#fmz-gb-left-dock *):not(.fmz-inline *) { color: #e2e8f0; }
+      html.fmz-dkm body a:not(#fmz-mo-box a):not(#fmz-gb-root a):not(#fmz-gb-left-dock a) { color: #7dd3fc; }
+      html.fmz-dkm table.fmz-dkm-t { border-collapse: separate !important; border-spacing: 0 6px !important; background: transparent !important; border: 0 !important; width: 100% !important; }
+      html.fmz-dkm table.fmz-dkm-t tr { background: transparent !important; }
+      html.fmz-dkm table.fmz-dkm-t th { background: #0d1a31 !important; color: #8ea3c4 !important; border: 0 !important; font-size: 11px !important; font-weight: 700 !important; padding: 9px 6px !important; text-align: center; }
+      html.fmz-dkm table.fmz-dkm-t td { background: #0f1b31 !important; color: #e2e8f0 !important; border: 0 !important; border-top: 1px solid #1b2c4b !important; border-bottom: 1px solid #1b2c4b !important; padding: 10px 6px !important; font-size: 13px !important; text-align: center; font-variant-numeric: tabular-nums; vertical-align: middle; }
+      html.fmz-dkm table.fmz-dkm-t td:first-child { border-left: 1px solid #1b2c4b !important; border-radius: 12px 0 0 12px; }
+      html.fmz-dkm table.fmz-dkm-t td:last-child { border-right: 1px solid #1b2c4b !important; border-radius: 0 12px 12px 0; }
+      html.fmz-dkm table.fmz-dkm-t td a, html.fmz-dkm table.fmz-dkm-t td b, html.fmz-dkm table.fmz-dkm-t td strong { color: #f8fafc !important; font-weight: 700; text-decoration: none; }
+      html.fmz-dkm table.fmz-dkm-t td img { max-height: 22px; width: auto; }
+      html.fmz-dkm .fmz-dkm-addall { display: inline-block !important; margin: 10px 0 !important; padding: 9px 14px !important; border: 1px solid #22c55e !important; border-radius: 10px !important; background: rgba(6,95,70,.35) !important; color: #86efac !important; font-weight: 700; text-decoration: none !important; font-size: 13px; }
+      html.fmz-dkm .fmz-dkm-addall::before { content: "+ "; }
+      html.fmz-dkm #fmz-rank-legend { background: #0d1a31 !important; color: #cbd5e1 !important; border: 1px solid #1b2c4b; }
+      html.fmz-dkm #fmz-rank-legend span { color: #cbd5e1 !important; }
+    `;
+    document.head.appendChild(st);
+  }
+
+  function isLightColor(c) {
+    const m = String(c || "").match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+    if (!m) return false;
+    if (m[4] !== undefined && Number(m[4]) < 0.2) return false;
+    return (0.299 * m[1] + 0.587 * m[2] + 0.114 * m[3]) > 150;
+  }
+
+  function applyMembersTheme() {
+    const root = document.documentElement;
+    if (!document.body || !isMembersPageView() || !isOwnMembersUrl()) {
+      if (root.classList.contains("fmz-dkm")) root.classList.remove("fmz-dkm");
+      return;
+    }
+    ensureDkmStyles();
+    root.classList.add("fmz-dkm");
+    const tables = Array.from(document.querySelectorAll("table")).filter(
+      (tbl) => !(tbl.closest && tbl.closest(".fmz-inline, #fmz-gb-root, #fmz-gb-left-dock, #" + MO_BOX_ID)) && memberTableCols(tbl)
+    );
+    tables.forEach((tbl) => tbl.classList.add("fmz-dkm-t"));
+    // Bouton « Ajouter tous les membres à ma liste d'amis »
+    document.querySelectorAll("a, button, input[type=submit], input[type=button]").forEach((el) => {
+      if (el.closest("#fmz-gb-root, #fmz-gb-left-dock, .fmz-inline, #" + MO_BOX_ID)) return;
+      if (/ajouter\s+tous\s+les\s+membres/i.test(el.value || el.textContent || "")) el.classList.add("fmz-dkm-addall");
+    });
+    // Fonds clairs du jeu (beige) : rendus transparents pour laisser voir le fond sombre (scan léger, toutes les 4 s)
+    const now = Date.now();
+    if (now - dkmLastScan < 4000) return;
+    dkmLastScan = now;
+    const all = document.body.querySelectorAll("div, td, th, table, center, section, main, header, footer, ul, li, p, form, fieldset");
+    let n = 0;
+    for (const el of all) {
+      if (++n > 1500) break;
+      if (el.closest("#fmz-gb-root, #fmz-gb-left-dock, .fmz-inline, #" + MO_BOX_ID) || el.classList.contains("fmz-dkm-t")) continue;
+      if (tables.some((t) => t.contains(el))) continue;
+      if (isLightColor(getComputedStyle(el).backgroundColor)) el.classList.add("fmz-dkm-anc");
+    }
+  }
 
   function setupMembersOrdersBox() {
     if (!document.body || !isMembersPageView() || !isOwnMembersUrl()) return;
@@ -13835,6 +13958,7 @@
     try { importEnemyTdcFromProfile(); } catch (e) {}
     applyMemberRanks();
     try { setupMembersOrdersBox(); } catch (e) {}
+    try { applyMembersTheme(); } catch (e) { console.warn("[fmz] thème membres", e); }
     try { recordAllianceHistory(); } catch (e) {}
     renderGlobalBubble();
   }
