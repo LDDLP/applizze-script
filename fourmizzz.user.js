@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.12.2
+// @version      1.12.0
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.12.2";
+    return "1.12.0";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -12624,119 +12624,77 @@
     if (e.target.closest && e.target.closest(".fmz-inline")) setTimeout(refreshInlineCards, 80);
   });
 
-  // ===== Thème sombre sur toutes les pages du jeu (Reine, Fourmilière, Construction, Laboratoire, Armée, Commerce,
-  // Ressources, Alliance, Membres, forum…) : fond sombre, tableaux en cartes, textes clairs, champs et boutons assortis.
-  // Ne touche à rien de ce que le script ajoute lui-même (éléments en « fmz… »). Désactivable : localStorage fmz_dark_theme = "0".
+  // ===== Page Membres : habillage sombre (tableau en cartes, fond sombre, bouton vert) =====
   const DKM_STYLE_ID = "fmz-dkm-style";
-  const DKX_OWN = '[id^="fmz"], [class*="fmz-"]';
   let dkmLastScan = 0;
-  let dkmLastHref = "";
   function ensureDkmStyles() {
     if (document.getElementById(DKM_STYLE_ID)) return;
     const st = document.createElement("style");
     st.id = DKM_STYLE_ID;
     st.textContent = `
-      html.dkx, html.dkx body { background: #070f1f !important; background-image: none !important; color: #e2e8f0; }
-      html.dkx .dkx-anc { background: transparent !important; background-image: none !important; box-shadow: none !important; border-color: transparent !important; }
-      html.dkx .dkx-bar { background: #16294a !important; border-color: #1b2c4b !important; }
-      html.dkx .dkx-txt { color: #e2e8f0 !important; }
-      html.dkx body :where(p, span, div, li, ul, ol, dl, dt, dd, label, font, b, strong, i, em, u, h1, h2, h3, h4, h5, h6, center, small, td, th, pre, blockquote) { color: #e2e8f0; }
-      html.dkx body a:not(#fmz-mo-box a):not(#fmz-gb-root a):not(#fmz-gb-left-dock a):not([class*="fmz-"]) { color: #7dd3fc; }
-      html.dkx input:not([type=checkbox]):not([type=radio]):not([type=image]):not([type=submit]):not([type=button]):not([type=hidden]):not([class*="fmz-"]):not([id^="fmz"]):not(.fmz-inline *),
-      html.dkx select:not([class*="fmz-"]):not([id^="fmz"]):not(.fmz-inline *), html.dkx textarea:not([class*="fmz-"]):not([id^="fmz"]):not(.fmz-inline *) {
-        background: #0b1730 !important; color: #e2e8f0 !important; border: 1px solid #28406b !important; border-radius: 6px; }
-      html.dkx input[type=submit]:not([class*="fmz-"]):not([id^="fmz"]):not(.fmz-inline *), html.dkx input[type=button]:not([class*="fmz-"]):not([id^="fmz"]):not(.fmz-inline *),
-      html.dkx button:not([class*="fmz-"]):not([id^="fmz"]):not(#fmz-gb-root *):not(#fmz-gb-left-dock *):not(.fmz-inline *) {
-        background: #16294a !important; color: #e2e8f0 !important; border: 1px solid #2b4a7c !important; border-radius: 8px; }
-      html.dkx table.dkx-t { border-collapse: separate !important; border-spacing: 0 3px !important; background: transparent !important; border: 0 !important; max-width: 100%; }
-      html.dkx table.dkx-t tr { background: transparent !important; }
-      html.dkx table.dkx-t th { background: #0d1a31 !important; color: #8ea3c4 !important; border: 0 !important; font-size: 11px !important; font-weight: 700 !important; padding: 6px 4px !important; text-align: center; }
-      html.dkx table.dkx-t td { background: #0f1b31 !important; color: #e2e8f0 !important; border: 0 !important; border-top: 1px solid #1b2c4b !important; border-bottom: 1px solid #1b2c4b !important; padding: 6px 5px !important; line-height: 1.25 !important; font-variant-numeric: tabular-nums; vertical-align: middle; }
-      html.dkx table.dkx-t td:first-child { border-left: 1px solid #1b2c4b !important; border-radius: 9px 0 0 9px; }
-      html.dkx table.dkx-t td:last-child { border-right: 1px solid #1b2c4b !important; border-radius: 0 9px 9px 0; }
-      html.dkx table.dkx-t td a, html.dkx table.dkx-t td b, html.dkx table.dkx-t td strong { font-weight: 700; }
-      html.dkx table.dkx-m td { text-align: center; font-size: 12px !important; white-space: nowrap; }
-      html.dkx table.dkx-m th { text-align: center; font-size: 10px !important; padding: 6px 3px !important; }
-      html.dkx table.dkx-m td { padding: 4px 3px !important; }
-      html.dkx table.dkx-m td.dkx-rank { white-space: normal; font-size: 10.5px !important; line-height: 1.15 !important; }
-      html.dkx table.dkx-m td img { max-height: 17px !important; width: auto !important; vertical-align: middle; }
-      html.dkx table.dkx-m td a, html.dkx table.dkx-m td b, html.dkx table.dkx-m td strong { color: #f8fafc !important; text-decoration: none; }
-      html.dkx .dkx-addall { display: inline-block !important; margin: 10px 0 !important; padding: 9px 14px !important; border: 1px solid #22c55e !important; border-radius: 10px !important; background: rgba(6,95,70,.35) !important; color: #86efac !important; font-weight: 700; text-decoration: none !important; font-size: 13px; }
-      html.dkx .dkx-addall::before { content: "+ "; }
-      html.dkx #fmz-rank-legend { background: #0d1a31 !important; color: #cbd5e1 !important; border: 1px solid #1b2c4b; }
-      html.dkx #fmz-rank-legend span { color: #cbd5e1 !important; }
+      html.fmz-dkm, html.fmz-dkm body { background: #070f1f !important; background-image: none !important; color: #e2e8f0; }
+      html.fmz-dkm .fmz-dkm-anc { background: transparent !important; background-image: none !important; box-shadow: none !important; border-color: transparent !important; }
+      html.fmz-dkm body :where(p, span, div, li, label, font, b, strong, i, em, h1, h2, h3, h4, center, small):not(#fmz-mo-box *):not(#fmz-gb-root *):not(#fmz-gb-left-dock *):not(.fmz-inline *) { color: #e2e8f0; }
+      html.fmz-dkm body a:not(#fmz-mo-box a):not(#fmz-gb-root a):not(#fmz-gb-left-dock a) { color: #7dd3fc; }
+      html.fmz-dkm table.fmz-dkm-t { border-collapse: separate !important; border-spacing: 0 3px !important; background: transparent !important; border: 0 !important; width: 100% !important; }
+      html.fmz-dkm table.fmz-dkm-t tr { background: transparent !important; }
+      html.fmz-dkm table.fmz-dkm-t th { background: #0d1a31 !important; color: #8ea3c4 !important; border: 0 !important; font-size: 10px !important; font-weight: 700 !important; padding: 6px 3px !important; text-align: center; }
+      html.fmz-dkm table.fmz-dkm-t td { background: #0f1b31 !important; color: #e2e8f0 !important; border: 0 !important; border-top: 1px solid #1b2c4b !important; border-bottom: 1px solid #1b2c4b !important; padding: 4px 3px !important; font-size: 12px !important; line-height: 1.2 !important; text-align: center; font-variant-numeric: tabular-nums; vertical-align: middle; white-space: nowrap; }
+      html.fmz-dkm table.fmz-dkm-t td.fmz-dkm-rank { white-space: normal; font-size: 10.5px !important; line-height: 1.15 !important; }
+      html.fmz-dkm table.fmz-dkm-t td:first-child { border-left: 1px solid #1b2c4b !important; border-radius: 9px 0 0 9px; }
+      html.fmz-dkm table.fmz-dkm-t td:last-child { border-right: 1px solid #1b2c4b !important; border-radius: 0 9px 9px 0; }
+      html.fmz-dkm table.fmz-dkm-t td a, html.fmz-dkm table.fmz-dkm-t td b, html.fmz-dkm table.fmz-dkm-t td strong { color: #f8fafc !important; font-weight: 700; text-decoration: none; }
+      html.fmz-dkm table.fmz-dkm-t td img { max-height: 17px !important; width: auto !important; vertical-align: middle; }
+      html.fmz-dkm .fmz-dkm-addall { display: inline-block !important; margin: 10px 0 !important; padding: 9px 14px !important; border: 1px solid #22c55e !important; border-radius: 10px !important; background: rgba(6,95,70,.35) !important; color: #86efac !important; font-weight: 700; text-decoration: none !important; font-size: 13px; }
+      html.fmz-dkm .fmz-dkm-addall::before { content: "+ "; }
+      html.fmz-dkm #fmz-rank-legend { background: #0d1a31 !important; color: #cbd5e1 !important; border: 1px solid #1b2c4b; }
+      html.fmz-dkm #fmz-rank-legend span { color: #cbd5e1 !important; }
     `;
     document.head.appendChild(st);
   }
 
-  // [r, g, b, alpha] d'une couleur CSS « rgb()/rgba() » (null si illisible)
-  function dkxRgba(c) {
+  function isLightColor(c) {
     const m = String(c || "").match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
-    return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])] : null;
+    if (!m) return false;
+    if (m[4] !== undefined && Number(m[4]) < 0.2) return false;
+    return (0.299 * m[1] + 0.587 * m[2] + 0.114 * m[3]) > 150;
   }
-  function dkxLum(rgb) { return 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]; }
 
-  function applyGameTheme() {
+  function applyMembersTheme() {
     const root = document.documentElement;
-    let off = false;
-    try { off = localStorage.getItem("fmz_dark_theme") === "0"; } catch (e) {}
-    if (off || !document.body) {
-      if (root.classList.contains("dkx")) root.classList.remove("dkx");
+    if (!document.body || !isMembersPageView() || !isOwnMembersUrl()) {
+      if (root.classList.contains("fmz-dkm")) root.classList.remove("fmz-dkm");
       return;
     }
     ensureDkmStyles();
-    root.classList.add("dkx");
-
-    // Tableaux « liste » (feuilles de 2 lignes ou plus, sans tableau imbriqué) : mis en cartes
-    const ownSel = DKX_OWN + ", #fmz-gb-root, #fmz-gb-left-dock";
-    const isMembers = isMembersPageView() && isOwnMembersUrl();
-    document.querySelectorAll("table").forEach((tbl) => {
-      if (tbl.closest(ownSel)) return;
-      const cols = isMembers ? memberTableCols(tbl) : null;
-      if (cols) {
-        tbl.classList.add("dkx-t", "dkx-m");
-        Array.from(tbl.rows || []).forEach((r, i) => {
-          if (i > 0 && r.cells && r.cells[cols.rank]) r.cells[cols.rank].classList.add("dkx-rank");
-        });
-        return;
-      }
-      if (tbl.classList.contains("dkx-t")) return;
-      if (tbl.querySelector("table")) return;
-      if ((tbl.rows || []).length >= 2) tbl.classList.add("dkx-t");
-    });
-
-    // Bouton « Ajouter tous les membres à ma liste d'amis »
-    if (isMembers) {
-      document.querySelectorAll("a, button, input[type=submit], input[type=button]").forEach((el) => {
-        if (el.closest(ownSel)) return;
-        if (/ajouter\s+tous\s+les\s+membres/i.test(el.value || el.textContent || "")) el.classList.add("dkx-addall");
+    root.classList.add("fmz-dkm");
+    const tables = Array.from(document.querySelectorAll("table")).filter(
+      (tbl) => !(tbl.closest && tbl.closest(".fmz-inline, #fmz-gb-root, #fmz-gb-left-dock, #" + MO_BOX_ID)) && memberTableCols(tbl)
+    );
+    tables.forEach((tbl) => {
+      tbl.classList.add("fmz-dkm-t");
+      const cols = memberTableCols(tbl);
+      if (!cols) return;
+      Array.from(tbl.rows || []).forEach((r, i) => {
+        if (i > 0 && r.cells && r.cells[cols.rank]) r.cells[cols.rank].classList.add("fmz-dkm-rank");
       });
-    }
-
-    // Fonds clairs du jeu (beige, blanc) → transparents ; textes gris/noirs → clairs ; petites barres claires → bleu foncé.
-    // Scan léger : toutes les 4 s, ou tout de suite quand on change de page.
+    });
+    // Bouton « Ajouter tous les membres à ma liste d'amis »
+    document.querySelectorAll("a, button, input[type=submit], input[type=button]").forEach((el) => {
+      if (el.closest("#fmz-gb-root, #fmz-gb-left-dock, .fmz-inline, #" + MO_BOX_ID)) return;
+      if (/ajouter\s+tous\s+les\s+membres/i.test(el.value || el.textContent || "")) el.classList.add("fmz-dkm-addall");
+    });
+    // Fonds clairs du jeu (beige) : rendus transparents pour laisser voir le fond sombre (scan léger, toutes les 4 s)
     const now = Date.now();
-    if (now - dkmLastScan < 4000 && dkmLastHref === location.href) return;
+    if (now - dkmLastScan < 4000) return;
     dkmLastScan = now;
-    dkmLastHref = location.href;
-    const all = document.body.querySelectorAll("div, td, th, tr, tbody, thead, table, center, section, main, header, footer, ul, ol, li, p, form, fieldset, span, a, b, strong, font, label, small, h1, h2, h3, h4, h5, h6");
+    const all = document.body.querySelectorAll("div, td, th, table, center, section, main, header, footer, ul, li, p, form, fieldset");
     let n = 0;
     for (const el of all) {
-      if (++n > 2500) break;
-      if (el.closest(ownSel)) continue;
-      const cs = getComputedStyle(el);
-      const inCards = !!el.closest("table.dkx-t");
-      if (!inCards) {
-        const bg = dkxRgba(cs.backgroundColor);
-        if (bg && bg[3] >= 0.2 && dkxLum(bg) > 150) {
-          const h = el.offsetHeight;
-          el.classList.add(h > 0 && h <= 20 && el.tagName !== "TR" && el.tagName !== "TD" ? "dkx-bar" : "dkx-anc");
-        }
-      }
-      const fg = dkxRgba(cs.color);
-      if (fg && dkxLum(fg) < 125 && Math.max(fg[0], fg[1], fg[2]) - Math.min(fg[0], fg[1], fg[2]) < 45 && !el.classList.contains("dkx-addall")) {
-        el.classList.add("dkx-txt");
-      }
+      if (++n > 1500) break;
+      if (el.closest("#fmz-gb-root, #fmz-gb-left-dock, .fmz-inline, #" + MO_BOX_ID) || el.classList.contains("fmz-dkm-t")) continue;
+      if (tables.some((t) => t.contains(el))) continue;
+      if (isLightColor(getComputedStyle(el).backgroundColor)) el.classList.add("fmz-dkm-anc");
     }
   }
 
@@ -14008,7 +13966,7 @@
     try { importEnemyTdcFromProfile(); } catch (e) {}
     applyMemberRanks();
     try { setupMembersOrdersBox(); } catch (e) {}
-    try { applyGameTheme(); } catch (e) { console.warn("[fmz] thème sombre", e); }
+    try { applyMembersTheme(); } catch (e) { console.warn("[fmz] thème membres", e); }
     try { recordAllianceHistory(); } catch (e) {}
     renderGlobalBubble();
   }
