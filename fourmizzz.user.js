@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.10.3
+// @version      1.11.1
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -3245,6 +3245,17 @@
       return;
     }
 
+    if (res.data && res.data.pending) {
+      authUi.mode = "login";
+      authUi.error = "";
+      authUi.info = res.data.message || res.data.error || "Ton compte est en attente de validation par l'administrateur.";
+      authUi.pass = "";
+      authUi.pass2 = "";
+      const rpPend = getRosterPlayer(pseudo);
+      if (rpPend) { rpPend.registered = true; saveRosterToCache(); }
+      renderAuthPanel();
+      return;
+    }
     const rpErr = getRosterPlayer(pseudo);
     if (res.status === 409) { authUi.mode = "login"; if (rpErr) rpErr.registered = true; }
     if (res.status === 404 && !isReg) { authUi.mode = "register"; if (rpErr) rpErr.registered = false; }
@@ -4168,6 +4179,103 @@
   function isScriptViewer() {
     return normalizePseudo(getDevUser()) === SCRIPT_VIEWER_KEY;
   }
+  // ---- Statuts d'accès (DEADKAT) : inscriptions à valider, passage recrue / membre ----
+  let pendingAccess = [];
+  let accessUsers = [];
+  const notifiedPending = new Set();
+
+  function workerBaseUrl() {
+    return String(WORKER_CONFIG.endpoint || "").replace(/\/+$/, "");
+  }
+
+  async function loadAccessUsers() {
+    if (!isScriptViewer()) return;
+    const base = workerBaseUrl();
+    const token = getStoredToken();
+    if (!base || !token) return;
+    const res = await httpJsonRequest("GET", `${base}/api/auth/users`, undefined, token);
+    if (res.ok && res.data && Array.isArray(res.data.users)) {
+      accessUsers = res.data.users;
+      scriptVersionsRev++;
+      renderGlobalBubble(true);
+    }
+  }
+
+  // Appelée à chaque synchro : le Worker joint les inscriptions en attente pour l'administrateur
+  function applyAccessInfo(data) {
+    if (!isScriptViewer() || !data || !Array.isArray(data.pending)) return;
+    const list = data.pending.filter((p) => p && p.pseudo);
+    const before = pendingAccess.map((p) => p.pseudo).join("|");
+    const after = list.map((p) => p.pseudo).join("|");
+    pendingAccess = list;
+    const fresh = list.filter((p) => !notifiedPending.has(normalizePseudo(p.pseudo)));
+    fresh.forEach((p) => notifiedPending.add(normalizePseudo(p.pseudo)));
+    if (fresh.length) {
+      showImportedToast(`🔔 ${fresh.map((p) => p.pseudo).join(", ")} demande${fresh.length > 1 ? "nt" : ""} à rejoindre : ouvre « 🧩 Script »`);
+    }
+    if (before !== after) {
+      scriptVersionsRev++;
+      if (scriptPanelOpen) loadAccessUsers();
+      renderGlobalBubble(true);
+    }
+  }
+
+  async function setAccessFor(pseudo, access) {
+    const base = workerBaseUrl();
+    const token = getStoredToken();
+    if (!base || !token || !pseudo) return;
+    if (access === "refuser" && !window.confirm(`Refuser et supprimer le compte de ${pseudo} ?`)) return;
+    const res = await httpJsonRequest("POST", `${base}/api/auth/access`, { pseudo, access }, token);
+    if (res.ok) {
+      pendingAccess = pendingAccess.filter((p) => normalizePseudo(p.pseudo) !== normalizePseudo(pseudo));
+      showImportedToast(access === "refuser" ? `${pseudo} refusé` : `${pseudo} : ${access === "membre" ? "membre" : "recrue"}`);
+      await loadAccessUsers();
+    } else {
+      showImportedToast(`Erreur : ${res.error || "échec"}`);
+    }
+    scriptVersionsRev++;
+    renderGlobalBubble(true);
+  }
+
+  function buildAccessHtml() {
+    const map = new Map();
+    accessUsers.filter((u) => u && !u.isAdmin).forEach((u) => map.set(normalizePseudo(u.pseudo), { pseudo: u.pseudo, access: u.access || "membre" }));
+    pendingAccess.forEach((p) => { if (!map.has(normalizePseudo(p.pseudo))) map.set(normalizePseudo(p.pseudo), { pseudo: p.pseudo, access: "pending" }); });
+    const rows = Array.from(map.values());
+    if (!rows.length) return "";
+    const order = { pending: 0, recrue: 1, membre: 2 };
+    rows.sort((a, b) => (order[a.access] ?? 3) - (order[b.access] ?? 3) || a.pseudo.localeCompare(b.pseudo, "fr", { sensitivity: "base" }));
+    const label = { pending: "⏳ En attente", recrue: "👁 Recrue", membre: "✅ Membre" };
+    const color = { pending: "#fbbf24", recrue: "#94a3b8", membre: "#34d399" };
+    const btn = (u, a, t) =>
+      `<button class="fmz-gb-btn" type="button" data-acc-set="${a}" data-acc-user="${esc(u.pseudo)}" style="margin-right:6px;margin-top:4px">${t}</button>`;
+    const html = rows
+      .map((u) => {
+        const actions =
+          u.access === "pending"
+            ? btn(u, "membre", "✅ Membre") + btn(u, "recrue", "👁 Recrue") + btn(u, "refuser", "❌ Refuser")
+            : u.access === "recrue"
+              ? btn(u, "membre", "→ Membre")
+              : btn(u, "recrue", "→ Recrue");
+        return `
+          <div class="fmz-gb-row">
+            <div class="fmz-gb-row-top">
+              <span>${esc(u.pseudo)}</span>
+              <span style="color:${color[u.access] || "#94a3b8"};font-weight:700">${label[u.access] || esc(u.access)}</span>
+            </div>
+            <div class="fmz-gb-sub">${actions}</div>
+          </div>`;
+      })
+      .join("");
+    return `
+      <div class="fmz-gb-summary" style="display:flex;flex-direction:column;gap:4px">
+        <div><b>🔐 Accès des joueurs</b></div>
+        <div style="color:#94a3b8;font-size:11px">Recrue : voit tout sauf les attaques et les chasses des autres. Membre : voit tout. Un changement s'applique à la prochaine synchro du joueur.</div>
+      </div>
+      ${html}
+      <div style="height:8px"></div>`;
+  }
+
   let presenceFetchedAt = 0;
   let presenceWriteMs = 3 * 60 * 1000;
   const presenceClearedLocal = {};
@@ -4334,6 +4442,7 @@
     setSyncState("ok", "Synchro OK");
     const data = res.data || {};
     lastPullAt = Date.now();
+    try { applyAccessInfo(data); } catch (e) {}
     const remoteStamp = typeof data.updatedAt === "number" ? data.updatedAt : null;
     // Rien de nouveau : on peut avancer tout de suite. Sinon la version n'est mémorisée qu'une fois les données
     // appliquées (une erreur en cours de route ne doit pas faire croire que tout est à jour).
@@ -4582,6 +4691,7 @@
           <button id="fmz-gb-sv-close" class="fmz-gb-btn" type="button" title="Fermer">✕ Fermer</button>
         </div>
       </div>
+      ${buildAccessHtml()}
       <div class="fmz-gb-summary" style="display:flex;flex-direction:column;gap:4px">
         <div>Dernière version : <b>v${esc(latest)}</b></div>
         <div><span style="color:${color.ok}">✔ ${nOk} à jour</span> · <span style="color:${color.old}">⬆️ ${nOld} en retard</span> · <span style="color:${color.unknown}">? ${nUnk} inconnue${nUnk > 1 ? "s" : ""}</span></div>
@@ -6630,6 +6740,7 @@
   });
   let convoyLog = readJsonArray(STORAGE_KEYS.convoyLog);
   const convoyDrafts = {};
+  const applesPctDrafts = {}; // pourcentage de pommes en cours de saisie par le receveur
   const convoyBlocked = {}; // ordres dont l'envoi a été suspendu (entrepôt plein) : { [orderId]: { wood, message } }
   let lastCommerceMessage = "";
   let accountDrawerOpen = false;
@@ -7079,9 +7190,25 @@
     return { wood, apples, total: wood + apples };
   }
 
-  // Reste à livrer (l'ordre porte sur du bois ; d'éventuelles anciennes livraisons de pommes comptent encore)
+  // Reste à livrer (bois + pommes : les deux comptent dans le montant de l'ordre)
   function orderRemaining(o) {
     return Math.max(0, (Number(o && o.amount) || 0) - orderDelivered(o).total);
+  }
+
+  // Demande du receveur : part de l'envoi à livrer en pommes (0 = tout en bois)
+  function orderApplesPct(o) {
+    const p = Math.round(Number(o && o.applesPct));
+    return p > 0 && p <= 100 ? p : 0;
+  }
+
+  // Reste à livrer, réparti en bois / pommes selon la demande du receveur
+  function orderRemainingSplit(o) {
+    const rem = orderRemaining(o);
+    const pct = orderApplesPct(o);
+    if (!rem) return { wood: 0, apples: 0, rem: 0, pct };
+    const targetApples = Math.round(((Number(o && o.amount)) || 0) * pct / 100);
+    const apples = Math.min(rem, Math.max(0, targetApples - orderDelivered(o).apples));
+    return { wood: rem - apples, apples, rem, pct };
   }
 
   function getOngoingDirectConvoys(now = Date.now()) {
@@ -7132,7 +7259,7 @@
 
   function convoyOrdersSig(now = Date.now()) {
     return convoyOrders
-      .map((o) => `${o && o.id}:${getOrderState(o, now).state}:${o && Array.isArray(o.deliveries) ? o.deliveries.length : 0}`)
+      .map((o) => `${o && o.id}:${getOrderState(o, now).state}:${o && Array.isArray(o.deliveries) ? o.deliveries.length : 0}:${orderApplesPct(o)}`)
       .join(",");
   }
 
@@ -8403,6 +8530,22 @@
     }
   }
 
+  // Demande de pommes du receveur (0 = tout en bois) : enregistrée sur le Worker, vue par le donneur à sa prochaine synchro
+  async function requestApplesPct(o, pct) {
+    if (orderBusy) return { ok: false, message: "⏳ Une opération est déjà en cours." };
+    orderBusy = true;
+    try {
+      const res = await syncWithWorker({ kind: "orders", action: "request", id: o.id, applesPct: pct }, false);
+      if (!res || !res.ok) return { ok: false, message: "⚠️ " + ((res && (res.error || (res.data && res.data.error))) || "Échec de l'envoi") };
+      if (pct > 0) o.applesPct = pct;
+      else delete o.applesPct;
+      await pullFromWorker(true);
+      return { ok: true, message: pct > 0 ? `✓ Demande envoyée : ${pct} % en pommes.` : "✓ Demande retirée : tout en bois." };
+    } finally {
+      orderBusy = false;
+    }
+  }
+
   // Rafraîchit les deux endroits où les ordres sont affichés (bulle Convois + panneau de la page Ressources)
   function refreshOrdersUi() {
     try { renderGlobalBubble(true); } catch (e) {}
@@ -8422,10 +8565,10 @@
 
     const rem = orderRemaining(o);
     const wVal = clampNonNegativeInt(rawWood);
-    const aVal = 0; // ordres de convoi : bois uniquement
+    const aVal = clampNonNegativeInt(rawApples);
 
-    if (wVal > rem) {
-      return { ok: false, message: `⚠️ Max restant : ${formatNumber(rem)} bois.` };
+    if (wVal + aVal > rem) {
+      return { ok: false, message: `⚠️ Max restant : ${formatNumber(rem)} (bois + pommes).` };
     }
     if (wVal + aVal <= 0) {
       return { ok: false, message: "⚠️ Indique une quantité supérieure à 0." };
@@ -9653,9 +9796,24 @@
       : `À livrer : ${formatNumber(rem)} bois`);
     const progHtml = del.total > 0 ? `<div class="fmz-gb-prog"><span style="width:${pct}%"></span></div>` : "";
 
+    const split = orderRemainingSplit(o);
     const dr = convoyDrafts[o.id] || {};
-    // Les ordres de convoi ne portent que sur le bois (défaut : tout le reste à livrer)
-    const wVal = dr.wood !== undefined ? Math.min(dr.wood, rem) : rem;
+    // Par défaut : le reste à livrer, réparti selon la demande de pommes du receveur
+    const wVal = dr.wood !== undefined ? Math.min(dr.wood, rem) : split.wood;
+    const aVal = dr.apples !== undefined ? Math.min(dr.apples, rem) : split.apples;
+    const reqLine = split.pct > 0 && rem > 0
+      ? `<div class="fmz-gb-sub" style="color:#fbbf24;font-weight:700">🍎 ${receiver ? "Vous demandez" : `${pnLinkHtml(playerDisplayName(o.to))} demande`} ${split.pct} % en pommes · reste ${formatNumber(split.apples)} 🍎 + ${formatNumber(split.wood)} 🪵</div>`
+      : "";
+    let reqBlock = "";
+    if (receiver && rem > 0 && o.status !== "done") {
+      const pv = applesPctDrafts[o.id] !== undefined ? applesPctDrafts[o.id] : orderApplesPct(o);
+      reqBlock = `
+        <div>
+          <label class="fmz-gb-lbl">🍎 Pommes demandées (% de l'envoi, 0 = tout en bois)</label>
+          <input class="fmz-gb-inp" data-od-f="applespct" data-od-id="${esc(o.id)}" type="number" min="0" max="100" value="${esc(pv)}">
+        </div>
+        <div class="fmz-gb-actions"><button class="fmz-gb-btn primary" data-od-act="reqapples" data-od-id="${esc(o.id)}" type="button">🍎 Demander</button></div>`;
+    }
 
     let actionBlock = "";
     if (giver && rem > 0) {
@@ -9664,8 +9822,12 @@
           <label class="fmz-gb-lbl">🪵 Bois</label>
           <input class="fmz-gb-inp" data-od-f="wood" data-od-id="${esc(o.id)}" type="number" min="0" max="${rem}" value="${esc(wVal)}">
         </div>
+        <div>
+          <label class="fmz-gb-lbl">🍎 Pommes</label>
+          <input class="fmz-gb-inp" data-od-f="apples" data-od-id="${esc(o.id)}" type="number" min="0" max="${rem}" value="${esc(aVal)}">
+        </div>
         <div class="fmz-gb-actions wrap">
-          <button class="fmz-gb-btn" data-od-act="allwood" data-od-id="${esc(o.id)}" type="button">Tout 🪵</button>
+          <button class="fmz-gb-btn" data-od-act="allwood" data-od-id="${esc(o.id)}" type="button">${split.pct > 0 ? "Tout (selon demande)" : "Tout 🪵"}</button>
           <button class="fmz-gb-btn accent" data-od-act="pct15" data-od-id="${esc(o.id)}" type="button">15 %</button>
           <button class="fmz-gb-btn accent" data-od-act="pct30" data-od-id="${esc(o.id)}" type="button">30 %</button>
           <button class="fmz-gb-btn accent" data-od-act="pct49" data-od-id="${esc(o.id)}" type="button">49 %</button>
@@ -9694,8 +9856,10 @@
         </div>
         <div class="fmz-gb-tdc">${esc(statusText)}</div>
         ${progHtml}
-        ${rem > 0 ? orderRoomHtml(o, giver ? wVal : rem, now) : ""}
+        ${reqLine}
+        ${rem > 0 ? orderRoomHtml(o, giver ? wVal : split.wood, now) : ""}
         ${actionBlock}
+        ${reqBlock}
         ${blockHtml}
         ${adminBlock}
       </div>`;
@@ -10519,6 +10683,7 @@
       playersOpen ? "1" : "0",
       scriptOpen ? "1" : "0",
       scriptOpen ? scriptVersionsRev : "",
+      pendingAccess.length,
       selectedPlayerKey,
       selectedPlayerTab,
       playerInsightRev,
@@ -10568,7 +10733,7 @@
           <button id="fmz-gb-pl-fab" class="fmz-gb-fab players ${playersOpen ? "active" : ""}" type="button" title="Fiche joueur (${esc(devUser)})">
             <span>👤 Joueur</span>
           </button>
-          ${isScriptViewer() ? `<button id="fmz-gb-sv-fab" class="fmz-gb-fab players ${scriptOpen ? "active" : ""}" type="button" title="Versions du script (réservé à DEADKAT)"><span>🧩 Script</span></button>` : ""}
+          ${isScriptViewer() ? `<button id="fmz-gb-sv-fab" class="fmz-gb-fab players ${scriptOpen ? "active" : ""}" type="button" title="Versions du script (réservé à DEADKAT)"><span>🧩 Script${pendingAccess.length ? ` 🔔${pendingAccess.length}` : ""}</span></button>` : ""}
         </div>
       `;
       swapCardHtml(
@@ -10768,9 +10933,16 @@
         setConvoyBubbleOpen(false);
         setAllianceBubbleOpen(false);
         setEnemiesBubbleOpen(false);
+        loadAccessUsers();
         requestPresenceRefresh().then(() => { scriptVersionsRev++; renderGlobalBubble(true); });
       }
       renderGlobalBubble(true);
+      return;
+    }
+    const accBtn = target.closest("[data-acc-set]");
+    if (accBtn) {
+      if (!isScriptViewer()) return;
+      setAccessFor(accBtn.getAttribute("data-acc-user") || "", accBtn.getAttribute("data-acc-set") || "");
       return;
     }
     if (target.closest("#fmz-gb-sv-close")) {
@@ -10779,7 +10951,8 @@
       return;
     }
     if (target.closest("#fmz-gb-sv-refresh")) {
-      requestPresenceRefresh().then(() => { scriptVersionsRev++; renderGlobalBubble(true); });
+      loadAccessUsers();
+        requestPresenceRefresh().then(() => { scriptVersionsRev++; renderGlobalBubble(true); });
       return;
     }
 
@@ -11104,6 +11277,20 @@
       const o = convoyOrders.find((item) => item && String(item.id) === String(id));
       if (!o) return;
 
+      if (act === "reqapples") {
+        if (!isOrderReceiver(o, getDevUser()) && !isConvoyAdmin()) return;
+        const reqCard = target.closest("[data-od-card]");
+        const reqInp = reqCard ? reqCard.querySelector('[data-od-f="applespct"]') : null;
+        const pct = Math.max(0, Math.min(100, clampNonNegativeInt(reqInp ? reqInp.value : applesPctDrafts[id])));
+        requestApplesPct(o, pct).then((res) => {
+          delete applesPctDrafts[id];
+          lastCommerceMessage = res.message;
+          showImportedToast(res.ok ? (pct > 0 ? `Demande : ${pct} % de pommes` : "Demande retirée") : "Échec de la demande");
+          refreshOrdersUi();
+        });
+        return;
+      }
+
       if (act === "cancel") {
         if (!isConvoyAdmin()) return;
         if (!window.confirm(`Annuler l'ordre ${playerDisplayName(o.from)} → ${playerDisplayName(o.to)} (${formatNumber(o.amount)}) ?`)) return;
@@ -11125,25 +11312,39 @@
       const rem = orderRemaining(o);
       const card = target.closest("[data-od-card]");
       const woodInp = card ? card.querySelector('[data-od-f="wood"]') : null;
+      const applesInp = card ? card.querySelector('[data-od-f="apples"]') : null;
+      const split = orderRemainingSplit(o);
 
       const OD_PCT = { pct15: 0.15, pct30: 0.3, pct49: 0.49 };
       if (act === "allwood" || OD_PCT[act]) {
         delete convoyBlocked[id];
-        // 49 % (et non 50 %) : évite deux convois strictement identiques, pris pour des doublons
-        const nextWood = act === "allwood" ? rem : Math.max(1, Math.floor(rem * OD_PCT[act]));
-        convoyDrafts[id] = { wood: Math.min(nextWood, rem) };
-        if (woodInp) woodInp.value = String(Math.min(nextWood, rem));
+        let nextWood;
+        let nextApples;
+        if (act === "allwood") {
+          // Tout le reste, réparti selon la demande de pommes du receveur
+          nextWood = split.wood;
+          nextApples = split.apples;
+        } else {
+          // 49 % (et non 50 %) : évite deux convois strictement identiques, pris pour des doublons
+          const part = Math.max(1, Math.floor(rem * OD_PCT[act]));
+          nextApples = split.pct > 0 ? Math.min(split.apples, Math.round(part * split.pct / 100)) : 0;
+          nextWood = Math.max(0, Math.min(part - nextApples, rem - nextApples));
+        }
+        convoyDrafts[id] = { wood: nextWood, apples: nextApples };
+        if (woodInp) woodInp.value = String(nextWood);
+        if (applesInp) applesInp.value = String(nextApples);
         return;
       }
 
       if (act === "send" || act === "sendforce") {
         const dr = convoyDrafts[id] || {};
         const blocked = convoyBlocked[id];
-        const rawWood = woodInp ? woodInp.value : (dr.wood !== undefined ? dr.wood : (blocked ? blocked.wood : rem));
+        const rawWood = woodInp ? woodInp.value : (dr.wood !== undefined ? dr.wood : (blocked ? blocked.wood : split.wood));
+        const rawApples = applesInp ? applesInp.value : (dr.apples !== undefined ? dr.apples : split.apples);
         const res = prepareOrderDelivery({
           orderId: id,
           rawWood,
-          rawApples: 0,
+          rawApples,
           redirectToCommerce: true,
           force: act === "sendforce"
         });
@@ -11166,16 +11367,23 @@
     }
 
     if (target.matches("[data-od-f]")) {
+      const field = target.getAttribute("data-od-f");
       const id = target.getAttribute("data-od-id");
+      if (field === "applespct") {
+        applesPctDrafts[id] = Math.max(0, Math.min(100, clampNonNegativeInt(target.value)));
+        return;
+      }
       const o = convoyOrders.find((item) => item && String(item.id) === String(id));
       const rem = o ? orderRemaining(o) : 0;
       const card = target.closest("[data-od-card]");
-      // le bois ne peut pas dépasser le reste à livrer de l'ordre
-      const clamped = Math.min(clampNonNegativeInt(target.value), rem);
+      const otherInp = card ? card.querySelector(`[data-od-f="${field === "wood" ? "apples" : "wood"}"]`) : null;
+      const other = otherInp ? Math.min(clampNonNegativeInt(otherInp.value), rem) : 0;
+      // bois + pommes ne peuvent pas dépasser le reste à livrer de l'ordre
+      const clamped = Math.min(clampNonNegativeInt(target.value), Math.max(0, rem - other));
       if (String(clamped) !== String(target.value)) {
         target.value = String(clamped);
       }
-      convoyDrafts[id] = { wood: clamped };
+      convoyDrafts[id] = field === "wood" ? { wood: clamped, apples: other } : { wood: other, apples: clamped };
       delete convoyBlocked[id];
     }
   }
@@ -11661,7 +11869,7 @@
         html += `<tr class="${st === "late" ? "fmz-prod-ordlate " : ""}${mineG ? "fmz-prod-mine-give" : mineR ? "fmz-prod-mine-recv" : ""}">
           <td><span class="fmz-prod-name">${fmzProfileLink(playerDisplayName(o.from))}</span>${mineG ? '<span class="fmz-prod-role">à vous de livrer</span>' : ""}</td>
           <td><span class="fmz-prod-name">${fmzProfileLink(playerDisplayName(o.to))}</span>${mineR ? '<span class="fmz-prod-role">vous recevez</span>' : ""}</td>
-          <td>${formatNumber(o.amount)}</td>
+          <td>${formatNumber(o.amount)}${orderApplesPct(o) ? ` · 🍎 ${orderApplesPct(o)} %` : ""}</td>
           <td>${esc(prodTravelTxt(o.travelSec))}</td>
           <td>${esc(stateTxt)}</td>
           <td>${actions}</td>
