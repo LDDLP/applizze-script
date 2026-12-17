@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.11.1
+// @version      1.11.2
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.11.1";
+    return "1.10.3";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -1019,6 +1019,25 @@
       }
     }
     return out;
+  }
+
+  // Icônes du menu : SVG « trait » (couleur = celle du texte du bouton), à la place des emojis
+  const FMZ_ICON_PATHS = {
+    grid: '<rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/>',
+    user: '<path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
+    scroll: '<path d="M15 12h-5"/><path d="M15 8h-5"/><path d="M19 17V5a2 2 0 0 0-2-2H4"/><path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3"/>',
+    swords: '<polyline points="14.5 17.5 3 6 3 3 6 3 17.5 14.5"/><line x1="13" x2="19" y1="19" y2="13"/><line x1="16" x2="20" y1="16" y2="20"/><line x1="19" x2="21" y1="21" y2="19"/><polyline points="14.5 6.5 18 3 21 3 21 6 17.5 9.5"/><line x1="5" x2="9" y1="14" y2="18"/><line x1="7" x2="4" y1="17" y2="20"/><line x1="3" x2="5" y1="19" y2="21"/>',
+    truck: '<path d="M14 18V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v11a1 1 0 0 0 1 1h2"/><path d="M15 18H9"/><path d="M19 18h2a1 1 0 0 0 1-1v-3.65a1 1 0 0 0-.22-.624l-3.48-4.35A1 1 0 0 0 17.52 8H14"/><circle cx="17" cy="18" r="2"/><circle cx="7" cy="18" r="2"/>',
+    dome: '<path d="M3 21h18"/><path d="M4 21v-6h16v6"/><path d="M5 15a7 7 0 0 1 14 0"/><path d="M12 8V4"/><path d="M10.5 4h3"/><path d="M10 21v-3a2 2 0 0 1 4 0v3"/>',
+    target: '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/>',
+    calendar: '<path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/>'
+  };
+  function fmzIcon(name) {
+    return `<svg class="fmz-ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false">${FMZ_ICON_PATHS[name] || ""}</svg>`;
+  }
+  function fmzPill(n) {
+    const v = Number(n) || 0;
+    return `<span class="fmz-gb-pill${v ? "" : " zero"}">${n}</span>`;
   }
 
   function readPageTextWithoutOwnUi() {
@@ -8801,6 +8820,16 @@
       .fmz-gb-fab.alert .fmz-gb-pill{
         background:rgba(69,10,10,.9);border-color:rgba(252,165,165,.6);color:#fecaca;
       }
+      /* Icônes en trait + pastilles rondes rouges (style barre d'onglets) */
+      .fmz-ico{width:17px;height:17px;flex:0 0 auto;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+      .fmz-gb-fab > span:first-child{display:inline-flex;align-items:center;gap:5px}
+      .fmz-gb-fab.convoy:not(.active) .fmz-ico{color:#fbbf24}
+      .fmz-gb-fab.enemies:not(.active) .fmz-ico{color:#f87171}
+      .fmz-gb-dock .fmz-gb-fab .fmz-gb-pill{
+        min-width:19px;height:19px;padding:0 5px;display:inline-flex;align-items:center;justify-content:center;
+        border-radius:999px;background:#dc2626;border:0;color:#fff;font-size:11px;line-height:1;
+      }
+      .fmz-gb-dock .fmz-gb-fab .fmz-gb-pill.zero{background:rgba(71,85,105,.85);color:#cbd5e1}
       #fmz-gb-card, .fmz-gb-card{
         width:min(372px, calc(100vw - 24px));
         max-height:calc(100vh - 125px);
@@ -10728,12 +10757,12 @@
         <div class="fmz-gb-top-row">${buildAuthFabHtml()}${buildUpdateLinkHtml()}</div>
         <div class="fmz-gb-dock">
           <button id="fmz-gb-st-fab" class="fmz-gb-fab stats ${statsOpen ? "active" : ""}" type="button" title="Tableau de bord ${OWN_ALLIANCE_TAG}">
-            <span>📊 ${OWN_ALLIANCE_TAG}</span>
+            <span>${fmzIcon("grid")}${OWN_ALLIANCE_TAG}</span>
           </button>
           <button id="fmz-gb-pl-fab" class="fmz-gb-fab players ${playersOpen ? "active" : ""}" type="button" title="Fiche joueur (${esc(devUser)})">
-            <span>👤 Joueur</span>
+            <span>${fmzIcon("user")}Joueur</span>
           </button>
-          ${isScriptViewer() ? `<button id="fmz-gb-sv-fab" class="fmz-gb-fab players ${scriptOpen ? "active" : ""}" type="button" title="Versions du script (réservé à DEADKAT)"><span>🧩 Script${pendingAccess.length ? ` 🔔${pendingAccess.length}` : ""}</span></button>` : ""}
+          ${isScriptViewer() ? `<button id="fmz-gb-sv-fab" class="fmz-gb-fab players ${scriptOpen ? "active" : ""}" type="button" title="Versions du script (réservé à DEADKAT)"><span>${fmzIcon("scroll")}Script${pendingAccess.length ? ` 🔔${pendingAccess.length}` : ""}</span></button>` : ""}
         </div>
       `;
       swapCardHtml(
@@ -10854,24 +10883,24 @@
       const rootHtml = `
         ${cardHtml}
         <div class="fmz-gb-dock">
-          ${isScriptViewer() ? `<button id="fmz-gb-sch-fab" class="fmz-gb-fab players ${schedPanelOpen ? "active" : ""}" type="button" title="Attaque programmée (réservé à DEADKAT)"><span>📅</span></button>` : ""}
+          ${isScriptViewer() ? `<button id="fmz-gb-sch-fab" class="fmz-gb-fab players ${schedPanelOpen ? "active" : ""}" type="button" title="Attaque programmée (réservé à DEADKAT)"><span>${fmzIcon("calendar")}</span></button>` : ""}
           <button id="fmz-gb-en-fab" class="fmz-gb-fab enemies ${enemiesOpen ? "active" : ""} ${enemyAttackCount ? "hot" : ""}" type="button" title="Ennemis">
-            <span>🎯 Ennemis</span>
-            <span class="fmz-gb-pill">${enemyAttackCount}</span>
+            <span>${fmzIcon("target")}Ennemis</span>
+            ${fmzPill(enemyAttackCount)}
           </button>
         </div>
         <div class="fmz-gb-dock">
           <button id="fmz-gb-al-fab" class="fmz-gb-fab alliance ${allianceOpen ? "active" : ""} ${hasUrgentIncoming ? "alert" : ""}" type="button" title="Attaques alliance">
-            <span>🛡️ Attaques</span>
-            <span class="fmz-gb-pill">${allAllianceAttacks.length}</span>
+            <span>${fmzIcon("swords")}Attaques</span>
+            ${fmzPill(allAllianceAttacks.length)}
           </button>
           <button id="fmz-gb-cv-fab" class="fmz-gb-fab convoy ${convoyOpen ? "active" : ""}" type="button" title="Convois">
-            <span>🚚 Convois</span>
-            <span class="fmz-gb-pill">${openConvoyRequestsCount}</span>
+            <span>${fmzIcon("truck")}Convois</span>
+            ${fmzPill(openConvoyRequestsCount)}
           </button>
           <button id="fmz-gb-fab" class="fmz-gb-fab ${domeOpen ? "active" : ""}" type="button" title="Dôme">
-            <span>🏛️ Dôme</span>
-            <span class="fmz-gb-pill">${domeCount}</span>
+            <span>${fmzIcon("dome")}Dôme</span>
+            ${fmzPill(domeCount)}
           </button>
         </div>
       `;
