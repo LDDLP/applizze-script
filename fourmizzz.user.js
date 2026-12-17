@@ -12636,14 +12636,15 @@
       html.fmz-dkm .fmz-dkm-anc { background: transparent !important; background-image: none !important; box-shadow: none !important; border-color: transparent !important; }
       html.fmz-dkm body :where(p, span, div, li, label, font, b, strong, i, em, h1, h2, h3, h4, center, small):not(#fmz-mo-box *):not(#fmz-gb-root *):not(#fmz-gb-left-dock *):not(.fmz-inline *) { color: #e2e8f0; }
       html.fmz-dkm body a:not(#fmz-mo-box a):not(#fmz-gb-root a):not(#fmz-gb-left-dock a) { color: #7dd3fc; }
-      html.fmz-dkm table.fmz-dkm-t { border-collapse: separate !important; border-spacing: 0 6px !important; background: transparent !important; border: 0 !important; width: 100% !important; }
+      html.fmz-dkm table.fmz-dkm-t { border-collapse: separate !important; border-spacing: 0 3px !important; background: transparent !important; border: 0 !important; width: 100% !important; }
       html.fmz-dkm table.fmz-dkm-t tr { background: transparent !important; }
-      html.fmz-dkm table.fmz-dkm-t th { background: #0d1a31 !important; color: #8ea3c4 !important; border: 0 !important; font-size: 11px !important; font-weight: 700 !important; padding: 9px 6px !important; text-align: center; }
-      html.fmz-dkm table.fmz-dkm-t td { background: #0f1b31 !important; color: #e2e8f0 !important; border: 0 !important; border-top: 1px solid #1b2c4b !important; border-bottom: 1px solid #1b2c4b !important; padding: 10px 6px !important; font-size: 13px !important; text-align: center; font-variant-numeric: tabular-nums; vertical-align: middle; }
-      html.fmz-dkm table.fmz-dkm-t td:first-child { border-left: 1px solid #1b2c4b !important; border-radius: 12px 0 0 12px; }
-      html.fmz-dkm table.fmz-dkm-t td:last-child { border-right: 1px solid #1b2c4b !important; border-radius: 0 12px 12px 0; }
+      html.fmz-dkm table.fmz-dkm-t th { background: #0d1a31 !important; color: #8ea3c4 !important; border: 0 !important; font-size: 10px !important; font-weight: 700 !important; padding: 6px 3px !important; text-align: center; }
+      html.fmz-dkm table.fmz-dkm-t td { background: #0f1b31 !important; color: #e2e8f0 !important; border: 0 !important; border-top: 1px solid #1b2c4b !important; border-bottom: 1px solid #1b2c4b !important; padding: 4px 3px !important; font-size: 12px !important; line-height: 1.2 !important; text-align: center; font-variant-numeric: tabular-nums; vertical-align: middle; white-space: nowrap; }
+      html.fmz-dkm table.fmz-dkm-t td.fmz-dkm-rank { white-space: normal; font-size: 10.5px !important; line-height: 1.15 !important; }
+      html.fmz-dkm table.fmz-dkm-t td:first-child { border-left: 1px solid #1b2c4b !important; border-radius: 9px 0 0 9px; }
+      html.fmz-dkm table.fmz-dkm-t td:last-child { border-right: 1px solid #1b2c4b !important; border-radius: 0 9px 9px 0; }
       html.fmz-dkm table.fmz-dkm-t td a, html.fmz-dkm table.fmz-dkm-t td b, html.fmz-dkm table.fmz-dkm-t td strong { color: #f8fafc !important; font-weight: 700; text-decoration: none; }
-      html.fmz-dkm table.fmz-dkm-t td img { max-height: 22px; width: auto; }
+      html.fmz-dkm table.fmz-dkm-t td img { max-height: 17px !important; width: auto !important; vertical-align: middle; }
       html.fmz-dkm .fmz-dkm-addall { display: inline-block !important; margin: 10px 0 !important; padding: 9px 14px !important; border: 1px solid #22c55e !important; border-radius: 10px !important; background: rgba(6,95,70,.35) !important; color: #86efac !important; font-weight: 700; text-decoration: none !important; font-size: 13px; }
       html.fmz-dkm .fmz-dkm-addall::before { content: "+ "; }
       html.fmz-dkm #fmz-rank-legend { background: #0d1a31 !important; color: #cbd5e1 !important; border: 1px solid #1b2c4b; }
@@ -12670,7 +12671,14 @@
     const tables = Array.from(document.querySelectorAll("table")).filter(
       (tbl) => !(tbl.closest && tbl.closest(".fmz-inline, #fmz-gb-root, #fmz-gb-left-dock, #" + MO_BOX_ID)) && memberTableCols(tbl)
     );
-    tables.forEach((tbl) => tbl.classList.add("fmz-dkm-t"));
+    tables.forEach((tbl) => {
+      tbl.classList.add("fmz-dkm-t");
+      const cols = memberTableCols(tbl);
+      if (!cols) return;
+      Array.from(tbl.rows || []).forEach((r, i) => {
+        if (i > 0 && r.cells && r.cells[cols.rank]) r.cells[cols.rank].classList.add("fmz-dkm-rank");
+      });
+    });
     // Bouton « Ajouter tous les membres à ma liste d'amis »
     document.querySelectorAll("a, button, input[type=submit], input[type=button]").forEach((el) => {
       if (el.closest("#fmz-gb-root, #fmz-gb-left-dock, .fmz-inline, #" + MO_BOX_ID)) return;
