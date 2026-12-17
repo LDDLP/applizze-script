@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.12.4
+// @version      1.12.5
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.12.4";
+    return "1.12.5";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -2070,9 +2070,12 @@
         <b>📈 Stats alliance ${OWN_ALLIANCE_TAG}</b>
         <div class="fmz-gb-head-actions">
           <button id="fmz-gb-ap-reset" class="fmz-gb-btn" type="button" title="Remettre à zéro l'historique des stats (chassé, floods, attaques, convois)">🗑️</button>
-          <button id="fmz-gb-ap-back" class="fmz-gb-btn" type="button" title="Retour au tableau de bord">← Retour</button>
           <button id="fmz-gb-ap-close" class="fmz-gb-btn" type="button" title="Réduire">Réduire ▾</button>
         </div>
+      </div>
+      <div class="fmz-gb-status-bar">
+        ${renderSyncStatusHtml()}
+        <a class="fmz-gb-link" href="${esc(SHORTCUT_LINKS.membersUrl)}">📋 Membres ${OWN_ALLIANCE_TAG}</a>
       </div>
       <div class="fmz-gb-tabs fmz-ap-tabs">${tabsHtml}</div>`;
   }
@@ -5492,6 +5495,76 @@
       item("G", "Greniers") + item("P", "Passeurs") + item("C", "Chasseurs") + item("R", "Recrues") +
       (counts.other ? `<span>Sans tag ${counts.other}</span>` : "") +
       `<span style="margin-left:auto;color:#333">${total} membres</span>`;
+  }
+
+  // ===== Page Membres : bulle bleue (attaque possible) ou rouge (attaque échouée) devant chaque pseudo + légende =====
+  const MB_STYLE_ID = "fmz-mb-style";
+  let mbLastCalc = 0;
+  function applyMemberBubbles() {
+    if (!document.body || !isMembersPageView()) return;
+    if (!document.getElementById(MB_STYLE_ID)) {
+      const st = document.createElement("style");
+      st.id = MB_STYLE_ID;
+      st.textContent = `
+        .fmz-mb-dot{display:inline-block;width:12px;height:12px;border-radius:50%;margin-right:6px;vertical-align:middle;border:2px solid transparent;box-sizing:border-box}
+        .fmz-mb-dot.ok{background:#3b82f6;border-color:#93c5fd}
+        .fmz-mb-dot.no{background:#ef4444;border-color:#fca5a5}
+        .fmz-mb-dot.na{background:#64748b;border-color:#cbd5e1}
+        #fmz-mb-legend{display:flex;flex-direction:column;gap:4px;margin:6px 0 8px;padding:6px 10px;font-size:13px;line-height:1.4;background:rgba(0,0,0,.07);border-radius:8px}
+        #fmz-mb-legend div{display:flex;align-items:center;gap:8px}
+        #fmz-mb-legend .fmz-mb-dot{flex:none;margin:0}
+      `;
+      document.head.appendChild(st);
+    }
+    const tables = Array.from(document.querySelectorAll("table")).filter(
+      (tbl) => !(tbl.closest && (tbl.closest(".fmz-inline, #fmz-gb-root") || tbl.closest("#fmz-gb-left-dock"))) && memberTableCols(tbl)
+    );
+    if (!tables.length) return;
+
+    let lg = document.getElementById("fmz-mb-legend");
+    if (!lg) {
+      lg = document.createElement("div");
+      lg.id = "fmz-mb-legend";
+      lg.innerHTML =
+        '<div><span class="fmz-mb-dot ok"></span><span><b>Bulle bleue</b> = attaque possible</span></div>' +
+        '<div><span class="fmz-mb-dot no"></span><span><b>Bulle rouge</b> = attaque échouée <span style="opacity:.7">(hors 50–300 % maintenant ou à l\'arrivée)</span></span></div>';
+    }
+    const anchor = document.getElementById("fmz-rank-legend") || tables[0];
+    if (lg.parentNode !== anchor.parentNode || lg.nextSibling !== anchor) anchor.parentNode.insertBefore(lg, anchor);
+
+    const now = Date.now();
+    if (now - mbLastCalc < 5000 && document.querySelector("table .fmz-mb-dot")) return;
+    mbLastCalc = now;
+    const me = getDevUser();
+    const meKey = normalizePseudo(me);
+    for (const tbl of tables) {
+      const cols = memberTableCols(tbl);
+      const rows = Array.from(tbl.rows || []);
+      for (let i = 1; i < rows.length; i++) {
+        const cells = Array.from(rows[i].cells || []);
+        if (cells.length <= cols.pseudo) continue;
+        const cell = cells[cols.pseudo];
+        const rawPseudo = (cell.innerText || "").replace(/\s+/g, " ").trim();
+        if (!isCleanPlayerName(rawPseudo)) continue;
+        const isMe = normalizePseudo(rawPseudo) === meKey;
+        let cls = "na";
+        let title = isMe ? "Ton compte" : "Vérification impossible";
+        if (!isMe) {
+          try {
+            const ev = evaluateTargetAttackability(rawPseudo, me, now);
+            cls = ev.safeToAttack === true ? "ok" : (ev.safeToAttack === false ? "no" : "na");
+            title = ev.safeReason || title;
+          } catch (e) {}
+        }
+        let dot = cell.querySelector(".fmz-mb-dot");
+        if (!dot) {
+          dot = document.createElement("span");
+          cell.insertBefore(dot, cell.firstChild);
+        }
+        dot.className = "fmz-mb-dot " + cls;
+        dot.title = title;
+      }
+    }
   }
 
   let lastRanksSig = "";
@@ -10783,7 +10856,7 @@
 
       const statsCardHtml =
         statsOpen && !playersOpen
-          ? `<div id="fmz-gb-card" class="fmz-gb-card fmz-hud-enter">${allianceStatsPageOpen ? buildAllianceStatsPageHtml(devUser, now) : buildStatsBubbleHtml(devUser, now, collapsedMap)}</div>`
+          ? `<div id="fmz-gb-card" class="fmz-gb-card fmz-hud-enter">${buildAllianceStatsPageHtml(devUser, now)}</div>`
           : "";
 
       const scriptCardHtml = scriptOpen
@@ -11194,9 +11267,10 @@
 
     if (target.closest("#fmz-gb-st-fab")) {
       const next = !isStatsBubbleOpen();
-      allianceStatsPageOpen = false;
+      allianceStatsPageOpen = next; // l'onglet LDDLP ouvre directement les statistiques (plus de liste des membres)
       setStatsBubbleOpen(next);
       if (next) {
+        recordAllianceHistory(true);
         requestPresenceRefresh().then(() => renderGlobalBubble(true));
         setPlayersBubbleOpen(false);
         setGlobalBubbleOpen(false);
@@ -13965,6 +14039,7 @@
     scrapeAllianceMembersTdc();
     try { importEnemyTdcFromProfile(); } catch (e) {}
     applyMemberRanks();
+    try { applyMemberBubbles(); } catch (e) { console.warn("[fmz] bulles membres", e); }
     try { setupMembersOrdersBox(); } catch (e) {}
     try { applyMembersTheme(); } catch (e) { console.warn("[fmz] thème membres", e); }
     try { recordAllianceHistory(); } catch (e) {}
