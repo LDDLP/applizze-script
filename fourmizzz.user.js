@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.13.0
+// @version      1.13.1
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.13.0";
+    return "1.13.1";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -12771,63 +12771,146 @@
     return dipDeepest(list);
   }
 
-  function dipParsePacts(native) {
+  // Lecture indépendante du code HTML : on relève chaque texte visible avec sa position à l'écran, on regroupe par ligne,
+  // puis on repère les lignes « Pactes », « Nouveau Pacte » et les deux colonnes de guerre.
+  const DIP_GLYPH = /^[●•○◉⬤✥✛⠿≡✕✖×☒⊠\s]*$/;
+  const DIP_CROSS = /^[✕✖×☒⊠]$/;
+
+  function dipTexts(native) {
     const out = [];
-    native.querySelectorAll("tr").forEach((tr) => {
-      if (tr.querySelector("tr")) return; // lignes de mise en page imbriquées
-      const cells = Array.from(tr.children).filter((c) => /^t[dh]$/i.test(c.tagName));
-      if (cells.length < 3) return;
-      const txt = cells.map(dipText);
-      const all = txt.join(" ");
-      if (/nouveau pacte|guerre/i.test(all)) return;
-      const idx = txt.map((t, i) => (t ? i : -1)).filter((i) => i >= 0);
-      if (idx.length < 2) return;
-      let typeI = idx[idx.length - 1];
-      let nameI = idx[idx.length - 2];
-      const glyph = /^[●•○◉⬤✥✛⠿≡\s]+$/;
-      let name = txt[nameI];
-      let type = txt[typeI];
-      if (glyph.test(name)) { name = type; nameI = typeI; type = ""; } // pacte sans type renseigné
-      if (!name || glyph.test(name)) return;
-      let dot = "";
-      const dotCell = nameI > 0 ? cells[nameI - 1] : null;
-      if (dotCell) {
-        const dt = dipText(dotCell);
-        if (dotCell.innerHTML.trim() && !/^[✥✛⠿≡\s]*$/.test(dt) || dotCell.querySelector("img")) dot = dipSafeHtml(dotCell);
-        else {
-          const bg = getComputedStyle(dotCell).backgroundColor;
-          if (bg && bg !== "rgba(0, 0, 0, 0)" && bg !== "transparent") dot = `<span class="fmz-dkd-dotc" style="background:${esc(bg)}"></span>`;
-        }
-      }
-      out.push({ name, type, dot });
-    });
+    const w = document.createTreeWalker(native, NodeFilter.SHOW_TEXT);
+    let n;
+    while ((n = w.nextNode())) {
+      const text = String(n.nodeValue || "").replace(/\s+/g, " ").trim();
+      if (!text) continue;
+      const el = n.parentElement;
+      if (!el || el.closest(DIP_SKIP) || /^(SCRIPT|STYLE|NOSCRIPT|OPTION|TEXTAREA)$/i.test(el.tagName)) continue;
+      const range = document.createRange();
+      range.selectNodeContents(n);
+      const r = range.getBoundingClientRect();
+      if (!r.width || !r.height) continue;
+      out.push({ text, el, x: r.left, r: r.right, y: r.top + r.height / 2, h: r.height });
+    }
     return out;
   }
 
-  function dipParseWars(native, titleRe, otherRe) {
-    const els = Array.from(native.querySelectorAll("*")).filter((el) => titleRe.test(dipText(el)) && dipText(el).length < 90);
-    const title = dipDeepest(els);
-    if (!title) return [];
-    // plus grand bloc qui contient ce titre sans contenir l'autre
-    let box = title.parentElement || native;
-    while (box.parentElement && box !== native && !otherRe.test(dipText(box.parentElement))) box = box.parentElement;
-    const entries = [];
-    box.querySelectorAll("tr").forEach((tr) => {
-      if (tr.querySelector("tr")) return;
-      const t = dipText(tr);
-      if (!t || titleRe.test(t) || /d[ée]clarer la guerre/i.test(t)) return;
-      const cells = Array.from(tr.children).map(dipText).filter(Boolean);
-      const cancel = tr.querySelector("a, img, input, button, [onclick]");
-      entries.push({ text: dipJoinCells(cells), cancel: cancel || null });
+  function dipRows(items) {
+    const sorted = items.slice().sort((p, q) => p.y - q.y);
+    const rows = [];
+    sorted.forEach((it) => {
+      const last = rows[rows.length - 1];
+      if (last && Math.abs(it.y - last.y) <= Math.max(6, it.h * 0.6)) {
+        last.items.push(it);
+        last.y = last.items.reduce((sum, i) => sum + i.y, 0) / last.items.length;
+        last.h = Math.max(last.h, it.h);
+      } else rows.push({ y: it.y, h: it.h, items: [it] });
     });
-    if (!entries.length) {
-      const c = box.cloneNode(true);
-      c.querySelectorAll("br, div, p, li").forEach((n) => n.insertAdjacentText("afterend", "\n"));
-      c.textContent.split("\n").map((l) => l.replace(/\s+/g, " ").trim()).forEach((l) => {
-        if (l && !titleRe.test(l) && !/d[ée]clarer la guerre/i.test(l)) entries.push({ text: l, cancel: null });
+    rows.forEach((r) => r.items.sort((p, q) => p.x - q.x));
+    return rows;
+  }
+
+  function dipDot(native, row, nameIt) {
+    const glyph = row.items.find((it) => /^[●•○◉⬤]+$/.test(it.text) && it.x < nameIt.x);
+    if (glyph) return `<span class="fmz-dkd-dotc" style="background:${esc(getComputedStyle(glyph.el).color)}"></span>`;
+    let best = null;
+    let bestScore = -1;
+    native.querySelectorAll("img, span, i, div, td, b, font").forEach((el) => {
+      if (el.closest(DIP_SKIP)) return;
+      const r = el.getBoundingClientRect();
+      if (r.width < 8 || r.width > 30 || r.height < 8 || r.height > 30) return;
+      if (Math.abs(r.top + r.height / 2 - row.y) > Math.max(8, row.h)) return;
+      if (r.right > nameIt.x + 1) return;
+      const bg = getComputedStyle(el).backgroundColor;
+      const hasBg = !!bg && bg !== "rgba(0, 0, 0, 0)" && bg !== "transparent";
+      const isImg = el.tagName === "IMG";
+      if (!hasBg && !isImg) return;
+      const score = (hasBg ? 1000 : 0) + r.right; // fond coloré d'abord, puis l'élément le plus proche du nom
+      if (score > bestScore) { bestScore = score; best = { el, hasBg, bg, isImg }; }
+    });
+    if (!best) return "";
+    if (best.hasBg) return `<span class="fmz-dkd-dotc" style="background:${esc(best.bg)}"></span>`;
+    const src = best.el.getAttribute("src") || "";
+    return /^(https?:|\/|data:image)/i.test(src) ? `<img src="${esc(src)}" alt="">` : "";
+  }
+
+  function dipParse(native) {
+    const items = dipTexts(native);
+    if (!items.length) return null;
+    const rows = dipRows(items);
+    const rowText = (r) => r.items.map((i) => i.text).join(" ");
+    const iTitle = rows.findIndex((r) => /^pactes?$/i.test(rowText(r)));
+    const iNew = rows.findIndex((r) => /nouveau pacte/i.test(rowText(r)));
+    if (iNew < 0) return null;
+
+    const pacts = [];
+    for (let i = iTitle >= 0 ? iTitle + 1 : 0; i < iNew; i++) {
+      const row = rows[i];
+      if (/^diplomatie$/i.test(rowText(row))) continue;
+      const words = row.items.filter((it) => !DIP_GLYPH.test(it.text));
+      if (!words.length) continue;
+      const nameIt = words[0];
+      let href = "";
+      const a = nameIt.el.closest("a");
+      if (a && a.getAttribute("href")) {
+        try {
+          const u = new URL(a.getAttribute("href"), window.location.href);
+          if (u.origin === window.location.origin) href = u.pathname + u.search;
+        } catch (e) {}
+      }
+      pacts.push({
+        name: nameIt.text,
+        type: words.slice(1).map((w) => w.text).join(" "),
+        dot: dipDot(native, row, nameIt),
+        href
       });
     }
-    return entries;
+
+    const find = (re) => items.find((it) => re.test(it.text));
+    const tL = find(/vous [êe]tes en guerre avec/i);
+    const tR = find(/ils vous ont d[ée]clar/i);
+    const decl = find(/d[ée]clarer la guerre/i);
+    const newIt = find(/nouveau pacte/i);
+    const cx = (it) => (it.x + it.r) / 2;
+    const mid = tL && tR ? (cx(tL) + cx(tR)) / 2 : tL ? Infinity : -Infinity;
+
+    const collect = (title, left) => {
+      const out = [];
+      if (!title) return out;
+      rows.forEach((row) => {
+        if (row.y <= title.y + title.h * 0.6) return;
+        if (left && decl && row.y >= decl.y - decl.h * 0.6) return;
+        const side = row.items.filter((it) => (left ? cx(it) < mid : cx(it) >= mid) && it !== decl);
+        const words = side.filter((it) => !DIP_GLYPH.test(it.text));
+        if (!words.length) return;
+        let cancel = null;
+        if (left) {
+          const cross = side.find((it) => DIP_CROSS.test(it.text));
+          if (cross) cancel = cross.el;
+          else {
+            const lastR = words[words.length - 1].r;
+            let bestR = -1;
+            native.querySelectorAll("a, img, input, button, [onclick], span, i").forEach((el) => {
+              if (el.closest(DIP_SKIP)) return;
+              const r = el.getBoundingClientRect();
+              if (r.width < 8 || r.width > 40 || r.height < 8 || r.height > 40) return;
+              if (Math.abs(r.top + r.height / 2 - row.y) > Math.max(8, row.h)) return;
+              if (r.left < lastR - 2 || r.left + r.width / 2 >= mid) return;
+              if (r.right > bestR) { bestR = r.right; cancel = el; }
+            });
+          }
+        }
+        out.push({ text: dipJoinCells(words.map((w) => w.text)), cancel });
+      });
+      return out;
+    };
+
+    return {
+      pacts,
+      warsOut: collect(tL, true),
+      warsIn: collect(tR, false),
+      newPact: newIt ? newIt.el : null,
+      declare: decl ? decl.el : null
+    };
   }
 
   function ensureDipStyles() {
@@ -12847,6 +12930,7 @@
       #fmz-dkd-box .dot { flex: 0 0 auto; min-width: 16px; display: flex; align-items: center; justify-content: center; line-height: 1; }
       #fmz-dkd-box .dot img { height: 14px; width: auto; vertical-align: middle; }
       #fmz-dkd-box .fmz-dkd-dotc { display: inline-block; width: 14px; height: 14px; border-radius: 50%; }
+      #fmz-dkd-box a.nm { color: #f8fafc !important; text-decoration: none; }
       #fmz-dkd-box .nm { flex: 1 1 auto; min-width: 0; font-weight: 700; color: #f8fafc; overflow-wrap: anywhere; }
       #fmz-dkd-box .chip { flex: 0 0 auto; font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px; border: 1px solid #334155; background: #1e293b; color: #cbd5e1; white-space: nowrap; }
       #fmz-dkd-box .chip.b { background: rgba(37,99,235,.18); border-color: #2563eb; color: #93c5fd; }
@@ -12870,6 +12954,34 @@
     else dipData.native.style.setProperty("display", "none", "important");
   }
 
+  function dipRender(box) {
+    const d = dipData;
+    const sig = JSON.stringify([d.pacts, d.warsOut.map((w) => [w.text, !!w.cancel]), d.warsIn.map((w) => w.text), dipNativeOpen, !!d.newPact, !!d.declare]);
+    if (box.getAttribute("data-sig") === sig) return;
+    box.setAttribute("data-sig", sig);
+    const pactRows = d.pacts.map((p) => `<div class="row">
+        <span class="dot">${p.dot || ""}</span>${p.href ? `<a class="nm" href="${esc(p.href)}">${esc(p.name)}</a>` : `<span class="nm">${esc(p.name)}</span>`}
+        ${p.type ? `<span class="chip ${dipChipClass(p.type)}">${esc(p.type)}</span>` : ""}
+      </div>`).join("");
+    const outRows = d.warsOut.length
+      ? d.warsOut.map((w, i) => `<div class="row"><span class="dot">⚔️</span><span class="nm">${esc(w.text)}</span>${w.cancel ? `<button type="button" class="x" data-dip="cancel" data-i="${i}" title="Mettre fin à la guerre">✕</button>` : ""}</div>`).join("")
+      : `<div class="empty">Aucune guerre en cours.</div>`;
+    const inRows = d.warsIn.length
+      ? d.warsIn.map((w) => `<div class="row"><span class="dot">🛡️</span><span class="nm">${esc(w.text)}</span></div>`).join("")
+      : `<div class="empty">Personne ne nous a déclaré la guerre.</div>`;
+    const n = d.pacts.length, o = d.warsOut.length, i = d.warsIn.length;
+    box.innerHTML = `
+      <div class="h"><b>🤝 Diplomatie</b><span>${n} pacte${n > 1 ? "s" : ""} · ${o} guerre${o > 1 ? "s" : ""} déclarée${o > 1 ? "s" : ""} · ${i} contre nous</span></div>
+      <div class="card"><div class="ct">Pactes</div>${pactRows}</div>
+      <div class="acts">${d.newPact ? `<button type="button" class="ok" data-dip="newpact">＋ Nouveau pacte</button>` : ""}</div>
+      <div class="card war"><div class="ct">⚔️ Nous sommes en guerre avec</div>${outRows}</div>
+      <div class="card war"><div class="ct">🛡️ Ils nous ont déclaré la guerre</div>${inRows}</div>
+      <div class="acts">
+        ${d.declare ? `<button type="button" class="bad" data-dip="declare">🔥 Déclarer la guerre</button>` : ""}
+        <button type="button" data-dip="toggle">${dipNativeOpen ? "▲ Masquer la page d'origine" : "✏️ Page d'origine (réorganiser, modifier)"}</button>
+      </div>`;
+  }
+
   function setupDiplomacyView() {
     const box0 = document.getElementById(DIP_BOX_ID);
     if (!document.body || !isDiplomacyPage()) {
@@ -12877,24 +12989,24 @@
       document.documentElement.classList.remove("fmz-dkd");
       return;
     }
-    const native = dipData && dipData.native && document.body.contains(dipData.native) ? dipData.native : dipFindNative();
+    let native = dipData && dipData.native && document.body.contains(dipData.native) ? dipData.native : null;
+    if (!native) { dipData = null; native = dipFindNative(); }
     if (!native) return;
-    const pacts = dipParsePacts(native);
-    if (!pacts.length) { // lecture impossible : on laisse la page d'origine intacte
-      if (box0) box0.remove();
-      native.style.removeProperty("display");
-      return;
+    // Les positions à l'écran ne se lisent que page d'origine affichée : masquée, on garde la dernière lecture
+    const hidden = native.style.display === "none";
+    if (!(hidden && dipData && dipData.ok)) {
+      const parsed = dipParse(native);
+      if (!parsed || !parsed.pacts.length) { // lecture impossible : la page d'origine reste intacte
+        dipData = null;
+        if (box0) box0.remove();
+        native.style.removeProperty("display");
+        document.documentElement.classList.remove("fmz-dkd");
+        return;
+      }
+      dipData = Object.assign({ native, ok: true }, parsed);
     }
-    const warsOut = dipParseWars(native, /vous [êe]tes en guerre avec/i, /ils vous ont d[ée]clar[ée] la guerre/i);
-    const warsIn = dipParseWars(native, /ils vous ont d[ée]clar[ée] la guerre/i, /vous [êe]tes en guerre avec/i);
-    dipData = {
-      native, pacts, warsOut, warsIn,
-      newPact: dipFindControl(native, /nouveau pacte/i),
-      declare: dipFindControl(native, /d[ée]clarer la guerre/i)
-    };
     ensureDipStyles();
     document.documentElement.classList.add("fmz-dkd");
-    const sig = JSON.stringify([pacts, warsOut.map((w) => [w.text, !!w.cancel]), warsIn.map((w) => w.text), dipNativeOpen]);
     let box = document.getElementById(DIP_BOX_ID);
     if (!box) {
       box = document.createElement("div");
@@ -12903,29 +13015,7 @@
     }
     if (box.parentNode !== native.parentNode || box.nextSibling !== native) native.parentNode.insertBefore(box, native);
     dipApplyNativeVisibility();
-    if (box.getAttribute("data-sig") === sig) return;
-    box.setAttribute("data-sig", sig);
-
-    const pactRows = pacts.map((p) => `<div class="row">
-        <span class="dot">${p.dot || ""}</span><span class="nm">${esc(p.name)}</span>
-        ${p.type ? `<span class="chip ${dipChipClass(p.type)}">${esc(p.type)}</span>` : ""}
-      </div>`).join("");
-    const outRows = warsOut.length
-      ? warsOut.map((w, i) => `<div class="row"><span class="dot">⚔️</span><span class="nm">${esc(w.text)}</span>${w.cancel ? `<button type="button" class="x" data-dip="cancel" data-i="${i}" title="Mettre fin à la guerre">✕</button>` : ""}</div>`).join("")
-      : `<div class="empty">Aucune guerre en cours.</div>`;
-    const inRows = warsIn.length
-      ? warsIn.map((w) => `<div class="row"><span class="dot">🛡️</span><span class="nm">${esc(w.text)}</span></div>`).join("")
-      : `<div class="empty">Personne ne nous a déclaré la guerre.</div>`;
-    box.innerHTML = `
-      <div class="h"><b>🤝 Diplomatie</b><span>${pacts.length} pacte${pacts.length > 1 ? "s" : ""} · ${warsOut.length} guerre${warsOut.length > 1 ? "s" : ""} déclarée${warsOut.length > 1 ? "s" : ""} · ${warsIn.length} contre nous</span></div>
-      <div class="card"><div class="ct">Pactes</div>${pactRows}</div>
-      <div class="acts">${dipData.newPact ? `<button type="button" class="ok" data-dip="newpact">＋ Nouveau pacte</button>` : ""}</div>
-      <div class="card war"><div class="ct">⚔️ Nous sommes en guerre avec</div>${outRows}</div>
-      <div class="card war"><div class="ct">🛡️ Ils nous ont déclaré la guerre</div>${inRows}</div>
-      <div class="acts">
-        ${dipData.declare ? `<button type="button" class="bad" data-dip="declare">🔥 Déclarer la guerre</button>` : ""}
-        <button type="button" data-dip="toggle">${dipNativeOpen ? "▲ Masquer la page d'origine" : "✏️ Page d'origine (réorganiser, modifier)"}</button>
-      </div>`;
+    dipRender(box);
   }
 
   function dipHandleClick(e) {
@@ -12979,8 +13069,8 @@
     st.textContent = `
       html.fmz-dkm, html.fmz-dkm body { background: #070f1f !important; background-image: none !important; color: #e2e8f0; }
       html.fmz-dkm .fmz-dkm-anc { background: transparent !important; background-image: none !important; box-shadow: none !important; border-color: transparent !important; }
-      html.fmz-dkm body :where(p, span, div, li, label, font, b, strong, i, em, h1, h2, h3, h4, center, small):not(#fmz-mo-box *):not(#fmz-gb-root *):not(#fmz-gb-left-dock *):not(.fmz-inline *) { color: #e2e8f0; }
-      html.fmz-dkm body a:not(#fmz-mo-box a):not(#fmz-gb-root a):not(#fmz-gb-left-dock a) { color: #7dd3fc; }
+      html.fmz-dkm body :where(p, span, div, li, label, font, b, strong, i, em, h1, h2, h3, h4, center, small):not(#fmz-mo-box *):not(#fmz-gb-root *):not(#fmz-gb-left-dock *):not(.fmz-inline *):not(#fmz-dkd-box *) { color: #e2e8f0; }
+      html.fmz-dkm body a:not(#fmz-mo-box a):not(#fmz-gb-root a):not(#fmz-gb-left-dock a):not(#fmz-dkd-box a) { color: #7dd3fc; }
       html.fmz-dkm table.fmz-dkm-t { border-collapse: separate !important; border-spacing: 0 3px !important; background: transparent !important; border: 0 !important; width: 100% !important; }
       html.fmz-dkm table.fmz-dkm-t tr { background: transparent !important; }
       html.fmz-dkm table.fmz-dkm-t th { background: #0d1a31 !important; color: #8ea3c4 !important; border: 0 !important; font-size: 10px !important; font-weight: 700 !important; padding: 6px 3px !important; text-align: center; }
@@ -13033,7 +13123,9 @@
     const now = Date.now();
     if (now - dkmLastScan < 4000) return;
     dkmLastScan = now;
-    const all = document.body.querySelectorAll("div, td, th, table, center, section, main, header, footer, ul, li, p, form, fieldset");
+    const all = document.body.querySelectorAll(isDiplomacyPage()
+      ? "div, td, th, tr, tbody, table, span, a, b, font, center, section, main, ul, li, p, form, fieldset"
+      : "div, td, th, table, center, section, main, header, footer, ul, li, p, form, fieldset");
     let n = 0;
     for (const el of all) {
       if (++n > 1500) break;
