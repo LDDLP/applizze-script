@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.14.0
+// @version      1.14.1
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.14.0";
+    return "1.14.1";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -4248,6 +4248,29 @@
     }
   }
 
+  // Réinitialisation directe du mot de passe d'un joueur par DEADKAT (admin).
+  // Le Worker exige une session admin pour accepter cet appel (POST /api/auth/users) :
+  // voir worker.js, qui réécrit le hash+sel du membre visé si un mot de passe est fourni.
+  async function resetPasswordFor(pseudo) {
+    if (!isScriptViewer() || !pseudo) return;
+    const base = workerBaseUrl();
+    const token = getStoredToken();
+    if (!base || !token) return;
+    const newPass = window.prompt(`Nouveau mot de passe pour ${pseudo} (4 caractères minimum) :`, "");
+    if (newPass === null) return; // annulé
+    if (newPass.length < 4) {
+      showImportedToast("Mot de passe trop court (4 caractères minimum).");
+      return;
+    }
+    if (!window.confirm(`Confirmer la réinitialisation du mot de passe de ${pseudo} ?`)) return;
+    const res = await httpJsonRequest("POST", `${base}/api/auth/users`, { pseudo, password: newPass }, token);
+    if (res.ok) {
+      showImportedToast(`🔑 Mot de passe de ${pseudo} réinitialisé.`);
+    } else {
+      showImportedToast(`Erreur : ${(res.data && res.data.error) || res.error || "échec"}`);
+    }
+  }
+
   async function setAccessFor(pseudo, access) {
     const base = workerBaseUrl();
     const token = getStoredToken();
@@ -4279,12 +4302,16 @@
       `<button class="fmz-gb-btn" type="button" data-acc-set="${a}" data-acc-user="${esc(u.pseudo)}" style="margin-right:6px;margin-top:4px">${t}</button>`;
     const html = rows
       .map((u) => {
-        const actions =
+        const resetBtn =
           u.access === "pending"
+            ? ""
+            : `<button class="fmz-gb-btn" type="button" data-pwd-reset="${esc(u.pseudo)}" style="margin-right:6px;margin-top:4px">🔑 Réinitialiser le mot de passe</button>`;
+        const actions =
+          (u.access === "pending"
             ? btn(u, "membre", "✅ Membre") + btn(u, "recrue", "👁 Recrue") + btn(u, "refuser", "❌ Refuser")
             : u.access === "recrue"
               ? btn(u, "membre", "→ Membre")
-              : btn(u, "recrue", "→ Recrue");
+              : btn(u, "recrue", "→ Recrue")) + resetBtn;
         return `
           <div class="fmz-gb-row">
             <div class="fmz-gb-row-top">
@@ -11113,6 +11140,12 @@
     if (accBtn) {
       if (!isScriptViewer()) return;
       setAccessFor(accBtn.getAttribute("data-acc-user") || "", accBtn.getAttribute("data-acc-set") || "");
+      return;
+    }
+    const pwdBtn = target.closest("[data-pwd-reset]");
+    if (pwdBtn) {
+      if (!isScriptViewer()) return;
+      resetPasswordFor(pwdBtn.getAttribute("data-pwd-reset") || "");
       return;
     }
     if (target.closest("#fmz-gb-sv-close")) {
