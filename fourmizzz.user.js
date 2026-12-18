@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.13.4
+// @version      1.13.5
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.13.4";
+    return "1.13.5";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -8905,9 +8905,9 @@
       }
       .fmz-gb-dock .fmz-gb-fab .fmz-gb-pill.zero{background:rgba(71,85,105,.85);color:#cbd5e1}
 
-      /* ===== Barre d'onglets du bas (6 onglets : icône au-dessus du libellé, pastille rouge, onglet actif en cyan) ===== */
-      :root{--fmz-lw:40%}
-      :root:has(#fmz-gb-sv-fab){--fmz-lw:50%}
+      /* ===== Barre d'onglets du bas (6 ou 7 onglets : icône au-dessus du libellé, pastille rouge, onglet actif en cyan) ===== */
+      :root{--fmz-lw:33.333%}
+      :root:has(#fmz-gb-sv-fab){--fmz-lw:42.857%}
       body{padding-bottom:72px !important}
       #fmz-gb-left-dock{left:0 !important;bottom:0 !important;width:var(--fmz-lw);gap:0 !important}
       #fmz-gb-root{right:0 !important;bottom:0 !important;width:calc(100% - var(--fmz-lw));gap:0 !important}
@@ -8940,6 +8940,13 @@
       }
       #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab.convoy:not(.active){color:#fbbf24}
       #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab.alert{color:#fca5a5;background:rgba(127,29,29,.35) !important}
+      #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab.enemies:not(.active){color:#f87171}
+      #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab.enemies.hot .fmz-gb-pill{background:#dc2626;border:0;color:#fff}
+      @media (max-width:430px){
+        #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-gb-fab, #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab,
+        #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-gb-fab > span:first-child, #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab > span:first-child{font-size:10px}
+        #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-ico, #fmz-gb-root > .fmz-gb-dock:last-child .fmz-ico{width:22px;height:22px}
+      }
       #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-gb-pill, #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-pill{
         position:absolute;top:3px;left:calc(50% + 6px);
       }
@@ -10995,17 +11002,15 @@
       lastRootSig = rootSig;
       const rootHtml = `
         ${cardHtml}
-        <div class="fmz-gb-dock">
-          ${isScriptViewer() ? `<button id="fmz-gb-sch-fab" class="fmz-gb-fab players ${schedPanelOpen ? "active" : ""}" type="button" title="Attaque programmée (réservé à DEADKAT)"><span>${fmzIcon("calendar")}</span></button>` : ""}
-          <button id="fmz-gb-en-fab" class="fmz-gb-fab enemies ${enemiesOpen ? "active" : ""} ${enemyAttackCount ? "hot" : ""}" type="button" title="Ennemis">
-            <span>${fmzIcon("target")}Ennemis</span>
-            ${fmzPill(enemyAttackCount)}
-          </button>
-        </div>
+        ${isScriptViewer() ? `<div class="fmz-gb-dock"><button id="fmz-gb-sch-fab" class="fmz-gb-fab players ${schedPanelOpen ? "active" : ""}" type="button" title="Attaque programmée (réservé à DEADKAT)"><span>${fmzIcon("calendar")}</span></button></div>` : ""}
         <div class="fmz-gb-dock">
           <button id="fmz-gb-al-fab" class="fmz-gb-fab alliance ${allianceOpen ? "active" : ""} ${hasUrgentIncoming ? "alert" : ""}" type="button" title="Attaques alliance">
             <span>${fmzIcon("swords")}Attaques</span>
             ${fmzPill(allAllianceAttacks.length)}
+          </button>
+          <button id="fmz-gb-en-fab" class="fmz-gb-fab enemies ${enemiesOpen ? "active" : ""} ${enemyAttackCount ? "hot" : ""}" type="button" title="Ennemis">
+            <span>${fmzIcon("target")}Ennemis</span>
+            ${fmzPill(enemyAttackCount)}
           </button>
           <button id="fmz-gb-cv-fab" class="fmz-gb-fab convoy ${convoyOpen ? "active" : ""}" type="button" title="Convois">
             <span>${fmzIcon("truck")}Convois</span>
