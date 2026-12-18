@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.14.4
+// @version      1.14.5
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.14.4";
+    return "1.14.5";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -1036,6 +1036,10 @@
   };
   function fmzIcon(name) {
     return `<svg class="fmz-ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false">${FMZ_ICON_PATHS[name] || ""}</svg>`;
+  }
+  // Petit bouton Discord, réutilisé dans l'en-tête de tous les menus.
+  function discordHeadBtnHtml() {
+    return `<a class="fmz-gb-btn fmz-gb-disc-btn" href="${esc(SHORTCUT_LINKS.discordUrl)}" target="_blank" rel="noopener noreferrer" title="Discord ${OWN_ALLIANCE_TAG}">${fmzIcon("discord")}</a>`;
   }
   function fmzPill(n) {
     const v = Number(n) || 0;
@@ -2070,6 +2074,7 @@
       <div class="fmz-gb-head">
         <b>📈 Stats alliance ${OWN_ALLIANCE_TAG}</b>
         <div class="fmz-gb-head-actions">
+          ${discordHeadBtnHtml()}
           <button id="fmz-gb-ap-reset" class="fmz-gb-btn" type="button" title="Remettre à zéro l'historique des stats (chassé, floods, attaques, convois)">🗑️</button>
           <button id="fmz-gb-ap-close" class="fmz-gb-btn" type="button" title="Réduire">Réduire ▾</button>
         </div>
@@ -4743,6 +4748,7 @@
       <div class="fmz-gb-head">
         <b>🧩 Versions du script</b>
         <div class="fmz-gb-head-actions">
+          ${discordHeadBtnHtml()}
           <button id="fmz-gb-sv-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
           <button id="fmz-gb-sv-close" class="fmz-gb-btn" type="button" title="Fermer">✕ Fermer</button>
         </div>
@@ -8984,7 +8990,6 @@
       #fmz-gb-al-fab{--c:#22d3ee;--rgb:34,211,238}
       #fmz-gb-en-fab{--c:#f87171;--rgb:248,113,113}
       #fmz-gb-cv-fab{--c:#fbbf24;--rgb:251,191,36}
-      #fmz-gb-disc-fab{--c:#5865f2;--rgb:88,101,242}
       #fmz-gb-fab{--c:#f472b6;--rgb:244,114,182}
       #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-gb-fab:not(.active), #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab:not(.active){color:rgba(var(--rgb,148,163,184),.78)}
       #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-gb-fab:not(.active) .fmz-ico, #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab:not(.active) .fmz-ico{color:inherit}
@@ -9091,6 +9096,9 @@
         transition:background-color .12s ease,border-color .12s ease,color .12s ease;
       }
       .fmz-gb-btn:hover{background:rgba(51,65,85,.98) !important;border-color:#38bdf8}
+      .fmz-gb-disc-btn{display:inline-flex;align-items:center;justify-content:center;color:#8891f5 !important;border-color:rgba(88,101,242,.45)}
+      .fmz-gb-disc-btn:hover{border-color:#5865f2 !important;color:#aab0ff !important}
+      .fmz-gb-disc-btn .fmz-ico{width:15px;height:15px}
       .fmz-gb-btn.primary{
         background:#047857 !important;
         border-color:#34d399;color:#ecfdf5 !important;
@@ -9616,6 +9624,7 @@
       <div class="fmz-gb-head">
         <b>📊 Tableau de bord ${OWN_ALLIANCE_TAG} · ${esc(devUser)}</b>
         <div class="fmz-gb-head-actions">
+          ${discordHeadBtnHtml()}
           <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
           <button id="fmz-gb-st-close" class="fmz-gb-btn" type="button" title="Réduire">Réduire ▾</button>
         </div>
@@ -9837,6 +9846,7 @@
       <div class="fmz-gb-head">
         <b>🎯 Ennemis</b>
         <div class="fmz-gb-head-actions">
+          ${discordHeadBtnHtml()}
           <button id="fmz-gb-en-close" class="fmz-gb-btn" type="button" title="Réduire">Réduire ▾</button>
         </div>
       </div>`;
@@ -9967,6 +9977,7 @@
       <div class="fmz-gb-head">
         <b>🛡️ Alliance · Attaques</b>
         <div class="fmz-gb-head-actions">
+          ${discordHeadBtnHtml()}
           <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
           <button id="fmz-gb-al-close" class="fmz-gb-btn" type="button" title="Réduire">Réduire ▾</button>
         </div>
@@ -10164,6 +10175,7 @@
       <div class="fmz-gb-head">
         <b>🚚 Convois · ${esc(devUser)}</b>
         <div class="fmz-gb-head-actions">
+          ${discordHeadBtnHtml()}
           <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
           <button id="fmz-gb-cv-close" class="fmz-gb-btn" type="button" title="Réduire">Réduire ▾</button>
         </div>
@@ -10432,6 +10444,7 @@
       <div class="fmz-gb-head">
         <b>👤 Page joueur · ${pnHtml(displayName)}</b>
         <div class="fmz-gb-head-actions">
+          ${discordHeadBtnHtml()}
           <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
           <button id="fmz-gb-pl-close" class="fmz-gb-btn" type="button" title="Fermer la fiche joueur">✕ Fermer</button>
         </div>
@@ -11010,6 +11023,7 @@
             <div class="fmz-gb-head">
               <b>🏛️ Dôme · ${esc(devUser)}</b>
               <div class="fmz-gb-head-actions">
+                ${discordHeadBtnHtml()}
                 <button id="fmz-gb-account-btn" class="fmz-gb-btn" type="button" title="Compte : connexion, inscription, déconnexion">🔐 Compte</button>
                 <button id="fmz-gb-refresh" class="fmz-gb-btn" type="button" title="Rafraîchir maintenant">🔄</button>
                 <button id="fmz-gb-close" class="fmz-gb-btn" type="button" title="Réduire">Réduire ▾</button>
@@ -11085,9 +11099,6 @@
             <span>${fmzIcon("dome")}Dôme</span>
             ${fmzPill(domeCount)}
           </button>
-          <a id="fmz-gb-disc-fab" class="fmz-gb-fab discord" href="${esc(SHORTCUT_LINKS.discordUrl)}" target="_blank" rel="noopener noreferrer" title="Discord ${OWN_ALLIANCE_TAG}">
-            <span>${fmzIcon("discord")}Discord</span>
-          </a>
         </div>
       `;
       swapCardHtml(root, ["rt", domeOpen ? 1 : 0, allianceOpen ? 1 : 0, convoyOpen ? 1 : 0, enemiesOpen ? 1 : 0, playersOpen ? 1 : 0].join("|"), rootHtml);
