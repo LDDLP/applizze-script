@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.14.1
+// @version      1.14.2
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.14.1";
+    return "1.14.2";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -12822,9 +12822,12 @@
     return (0.299 * m[1] + 0.587 * m[2] + 0.114 * m[3]) > 150;
   }
 
+  // Habillage sombre de la page Membres désactivé : on garde la page aux couleurs d'origine du jeu.
+  const DKM_THEME_ENABLED = false;
+
   function applyMembersTheme() {
     const root = document.documentElement;
-    if (!document.body || !isMembersPageView() || !isOwnMembersUrl()) {
+    if (!DKM_THEME_ENABLED || !document.body || !isMembersPageView() || !isOwnMembersUrl()) {
       if (root.classList.contains("fmz-dkm")) root.classList.remove("fmz-dkm");
       return;
     }
