@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.12.5
+// @version      1.12.6
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.12.5";
+    return "1.12.6";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -12688,7 +12688,32 @@
     inlineCard("fmz-inline-player", anchor, renderPlayersPageHtml(getDevUser(), Date.now()), "");
   }
 
+  // Page Membres du site : retire la légende des pastilles (Actif / Inactif 3 jours / Inactif 10 jours / En vacances / Banni / Colonisé).
+  // On cherche le plus petit bloc qui contient les six libellés (le titre « Les membres de l'Alliance » et le tableau restent).
+  function hideMembersLegend() {
+    if (!PATH.includes("alliance.php") || !document.body) return;
+    const t = (el) => String(el.textContent || "").replace(/\s+/g, " ").toLowerCase();
+    const isLegend = (txt) =>
+      txt.length <= 260 &&
+      /\bactif\b/.test(txt) &&
+      /inactif\s*\(?\s*3\s*jours/.test(txt) &&
+      /inactif\s*\(?\s*10\s*jours/.test(txt) &&
+      /vacances/.test(txt) &&
+      /banni/.test(txt) &&
+      /colonis/.test(txt);
+    const hits = Array.from(document.body.querySelectorAll("div, table, ul, section, aside, p, span, td, dl"))
+      .filter((el) => !el.closest(".fmz-inline, #fmz-gb-root, #fmz-gb-left-dock, #fmz-sch-panel, #fmz-sch-banner, #fmz-pl-menu"))
+      .filter((el) => el.getAttribute("data-fmz-legend") !== "1" && isLegend(t(el)));
+    hits.forEach((el) => {
+      // le plus profond uniquement : aucun enfant ne doit déjà contenir toute la légende
+      if (Array.from(el.children).some((c) => isLegend(t(c)))) return;
+      el.style.setProperty("display", "none", "important");
+      el.setAttribute("data-fmz-legend", "1");
+    });
+  }
+
   function refreshInlineCards() {
+    try { hideMembersLegend(); } catch (e) { console.warn("[fmz] légende membres", e); }
     try { setupCommerceOrdersBox(); } catch (e) { console.warn("[fmz] cadran convois", e); }
     try { setupAllyProfileCard(); } catch (e) { console.warn("[fmz] cadran joueur", e); }
     try { runPendingProfileAction(); } catch (e) { console.warn("[fmz] action profil", e); }
