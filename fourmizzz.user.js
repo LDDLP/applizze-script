@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.13.9
+// @version      1.14.0
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.13.9";
+    return "1.14.0";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -1061,12 +1061,12 @@
   function isPublicBuilding(name) { return PUBLIC_BUILDING_FOLDS.includes(foldName(name)); }
   // Technologies : visibles uniquement par DEADKAT (et par le joueur lui-même). La VA reste partagée à part.
   function canSeeTechnologies(ownerPseudo) {
-    return normalizePseudo(ownerPseudo) === normalizePseudo(getDevUser()) || CONVOY_ADMINS.includes(normalizePseudo(getDevUser()));
+    return (hasStoredDevUser() && normalizePseudo(ownerPseudo) === normalizePseudo(getDevUser())) || isConvoyAdmin();
   }
   function filterBuildingsForViewer(buildings, ownerPseudo) {
     const src = buildings && typeof buildings === "object" ? buildings : {};
-    const isOwner = normalizePseudo(ownerPseudo) === normalizePseudo(getDevUser());
-    if (isOwner || CONVOY_ADMINS.includes(normalizePseudo(getDevUser()))) return { ...src };
+    const isOwner = hasStoredDevUser() && normalizePseudo(ownerPseudo) === normalizePseudo(getDevUser());
+    if (isOwner || isConvoyAdmin()) return { ...src };
     const out = {};
     for (const [k, v] of Object.entries(src)) if (isPublicBuilding(k)) out[k] = v;
     return out;
@@ -2715,7 +2715,7 @@
   }
 
   function isEnemyAdmin() {
-    return samePseudo(getDevUser(), DEFAULT_DEV_USER);
+    return isDeadkatSession();
   }
 
   // ---------- Import du TDC d'un ennemi quand un joueur consulte sa page profil ----------
@@ -4199,8 +4199,13 @@
   let scriptPanelOpen = false;
   let scriptVersionsRev = 0;
   const SCRIPT_VIEWER_KEY = "deadkat";
+  // Vrai seulement si DEADKAT est réellement connecté : pseudo enregistré ET jeton valide.
+  // (Sans pseudo enregistré, getDevUser() renvoie « DEADKAT » par défaut : un joueur non connecté passait pour DEADKAT.)
+  function isDeadkatSession() {
+    return hasStoredDevUser() && normalizePseudo(getDevUser()) === SCRIPT_VIEWER_KEY && !!getStoredToken();
+  }
   function isScriptViewer() {
-    return normalizePseudo(getDevUser()) === SCRIPT_VIEWER_KEY;
+    return isDeadkatSession();
   }
   // ---- Statuts d'accès (DEADKAT) : inscriptions à valider, passage recrue / membre ----
   let pendingAccess = [];
@@ -5603,14 +5608,7 @@
           counts.other++;
         }
 
-        // Plus de couleurs rouge / orange / vert sur la page Membres : on retire tout style appliqué
-        const cell = cells[cols.pseudo];
-        const targets = [cell].concat(Array.from(cell.querySelectorAll("a,b,strong,span,font")));
-        targets.forEach((el) => {
-          el.style.removeProperty("color");
-          el.style.removeProperty("font-weight");
-          el.style.removeProperty("text-shadow");
-        });
+        // Les couleurs d'origine du jeu (rouge / orange / vert) des pseudos sont conservées : on ne touche plus à leur style
       }
     }
 
@@ -8474,7 +8472,7 @@
   // ---------- Administration ----------
   const CONVOY_ADMINS = ["deadkat"];
   function isConvoyAdmin() {
-    return CONVOY_ADMINS.includes(normalizePseudo(getDevUser()));
+    return hasStoredDevUser() && !!getStoredToken() && CONVOY_ADMINS.includes(normalizePseudo(getDevUser()));
   }
 
   // ---------- File d'attente des livraisons d'ordres ----------
@@ -12763,16 +12761,18 @@
     st.textContent = `
       html.fmz-dkm, html.fmz-dkm body { background: #070f1f !important; background-image: none !important; color: #e2e8f0; }
       html.fmz-dkm .fmz-dkm-anc { background: transparent !important; background-image: none !important; box-shadow: none !important; border-color: transparent !important; }
-      html.fmz-dkm body :where(p, span, div, li, label, font, b, strong, i, em, h1, h2, h3, h4, center, small):not(#fmz-mo-box *):not(#fmz-gb-root *):not(#fmz-gb-left-dock *):not(.fmz-inline *) { color: #e2e8f0; }
-      html.fmz-dkm body a:not(#fmz-mo-box a):not(#fmz-gb-root a):not(#fmz-gb-left-dock a) { color: #7dd3fc; }
+      html.fmz-dkm body :where(p, span, div, li, label, font, b, strong, i, em, h1, h2, h3, h4, center, small):not(#fmz-mo-box *):not(#fmz-gb-root *):not(#fmz-gb-left-dock *):not(.fmz-inline *):not(.fmz-dkm-pc *) { color: #e2e8f0; }
+      html.fmz-dkm body a:not(#fmz-mo-box a):not(#fmz-gb-root a):not(#fmz-gb-left-dock a):not(.fmz-dkm-pc a) { color: #7dd3fc; }
       html.fmz-dkm table.fmz-dkm-t { border-collapse: separate !important; border-spacing: 0 3px !important; background: transparent !important; border: 0 !important; width: 100% !important; }
       html.fmz-dkm table.fmz-dkm-t tr { background: transparent !important; }
       html.fmz-dkm table.fmz-dkm-t th { background: #0d1a31 !important; color: #8ea3c4 !important; border: 0 !important; font-size: 10px !important; font-weight: 700 !important; padding: 6px 3px !important; text-align: center; }
-      html.fmz-dkm table.fmz-dkm-t td { background: #0f1b31 !important; color: #e2e8f0 !important; border: 0 !important; border-top: 1px solid #1b2c4b !important; border-bottom: 1px solid #1b2c4b !important; padding: 4px 3px !important; font-size: 12px !important; line-height: 1.2 !important; text-align: center; font-variant-numeric: tabular-nums; vertical-align: middle; white-space: nowrap; }
+      html.fmz-dkm table.fmz-dkm-t td:not(.fmz-dkm-pc) { color: #e2e8f0 !important; }
+      html.fmz-dkm table.fmz-dkm-t td { background: #0f1b31 !important; border: 0 !important; border-top: 1px solid #1b2c4b !important; border-bottom: 1px solid #1b2c4b !important; padding: 4px 3px !important; font-size: 12px !important; line-height: 1.2 !important; text-align: center; font-variant-numeric: tabular-nums; vertical-align: middle; white-space: nowrap; }
       html.fmz-dkm table.fmz-dkm-t td.fmz-dkm-rank { white-space: normal; font-size: 10.5px !important; line-height: 1.15 !important; }
       html.fmz-dkm table.fmz-dkm-t td:first-child { border-left: 1px solid #1b2c4b !important; border-radius: 9px 0 0 9px; }
       html.fmz-dkm table.fmz-dkm-t td:last-child { border-right: 1px solid #1b2c4b !important; border-radius: 0 9px 9px 0; }
-      html.fmz-dkm table.fmz-dkm-t td a, html.fmz-dkm table.fmz-dkm-t td b, html.fmz-dkm table.fmz-dkm-t td strong { color: #f8fafc !important; font-weight: 700; text-decoration: none; }
+      html.fmz-dkm table.fmz-dkm-t td:not(.fmz-dkm-pc) a, html.fmz-dkm table.fmz-dkm-t td:not(.fmz-dkm-pc) b, html.fmz-dkm table.fmz-dkm-t td:not(.fmz-dkm-pc) strong { color: #f8fafc !important; font-weight: 700; text-decoration: none; }
+      html.fmz-dkm table.fmz-dkm-t td.fmz-dkm-pc a { text-decoration: none; }
       html.fmz-dkm table.fmz-dkm-t td img { max-height: 17px !important; width: auto !important; vertical-align: middle; }
       html.fmz-dkm .fmz-dkm-addall { display: inline-block !important; margin: 10px 0 !important; padding: 9px 14px !important; border: 1px solid #22c55e !important; border-radius: 10px !important; background: rgba(6,95,70,.35) !important; color: #86efac !important; font-weight: 700; text-decoration: none !important; font-size: 13px; }
       html.fmz-dkm .fmz-dkm-addall::before { content: "+ "; }
@@ -12806,6 +12806,7 @@
       if (!cols) return;
       Array.from(tbl.rows || []).forEach((r, i) => {
         if (i > 0 && r.cells && r.cells[cols.rank]) r.cells[cols.rank].classList.add("fmz-dkm-rank");
+        if (i > 0 && r.cells && r.cells[cols.pseudo]) r.cells[cols.pseudo].classList.add("fmz-dkm-pc");
       });
     });
     // Bouton « Ajouter tous les membres à ma liste d'amis »
