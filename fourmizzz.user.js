@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.14.2
+// @version      1.14.4
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.14.2";
+    return "1.14.4";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -50,7 +50,7 @@
   const OWN_ALLIANCE_TAG = "LDDLP";
 
   const SHORTCUT_LINKS = {
-    discordUrl: "https://discord.com/app",
+    discordUrl: "https://discord.gg/PSYDTDbUd",
     siteUrl: "https://applizzz.pages.dev/",
     membersUrl: "https://s5.fourmizzz.fr/alliance.php?Membres",
     scriptUpdateUrl: "https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js"
@@ -1031,7 +1031,8 @@
     dome: '<path d="M3 21h18"/><path d="M4 21v-6h16v6"/><path d="M5 15a7 7 0 0 1 14 0"/><path d="M12 8V4"/><path d="M10.5 4h3"/><path d="M10 21v-3a2 2 0 0 1 4 0v3"/>',
     target: '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/>',
     clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
-    calendar: '<path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/>'
+    calendar: '<path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/>',
+    discord: '<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/>'
   };
   function fmzIcon(name) {
     return `<svg class="fmz-ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false">${FMZ_ICON_PATHS[name] || ""}</svg>`;
@@ -8983,6 +8984,7 @@
       #fmz-gb-al-fab{--c:#22d3ee;--rgb:34,211,238}
       #fmz-gb-en-fab{--c:#f87171;--rgb:248,113,113}
       #fmz-gb-cv-fab{--c:#fbbf24;--rgb:251,191,36}
+      #fmz-gb-disc-fab{--c:#5865f2;--rgb:88,101,242}
       #fmz-gb-fab{--c:#f472b6;--rgb:244,114,182}
       #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-gb-fab:not(.active), #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab:not(.active){color:rgba(var(--rgb,148,163,184),.78)}
       #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-gb-fab:not(.active) .fmz-ico, #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab:not(.active) .fmz-ico{color:inherit}
@@ -9171,6 +9173,19 @@
       .fmz-gb-row.targeted-me{border-left:2px solid #f87171;padding-left:7px}
       .fmz-gb-row.will-fail{background:rgba(245,158,11,.14);border-left:2px solid #fbbf24;padding:6px 7px;border-radius:8px}
       .fmz-gb-row:first-of-type{border-top:none;padding-top:2px}
+      /* Cartes d'ordres de convois (onglet Convois) : mieux séparées entre elles, et plus compactes à l'intérieur */
+      .fmz-gb-row[data-od-card]{
+        background:rgba(15,23,42,.55);border:1px solid rgba(148,163,184,.16);
+        border-radius:10px;padding:7px 9px;margin:0 0 7px 0;
+      }
+      .fmz-gb-row[data-od-card]:last-child{margin-bottom:0}
+      .fmz-gb-row[data-od-card].late{border-left:3px solid #f87171;background:rgba(248,113,113,.1);padding-left:8px}
+      .fmz-gb-row[data-od-card] .fmz-gb-tdc{margin-top:1px}
+      .fmz-gb-row[data-od-card] .fmz-gb-prog{margin-top:4px}
+      .fmz-gb-row[data-od-card] .fmz-gb-sub{margin-top:1px;white-space:normal}
+      .fmz-gb-row[data-od-card] .fmz-gb-lbl{margin-top:4px;margin-bottom:0}
+      .fmz-gb-row[data-od-card] .fmz-gb-inp{padding:4px 7px;margin-top:1px}
+      .fmz-gb-row[data-od-card] .fmz-gb-actions{margin-top:5px;gap:5px}
       .fmz-gb-row-top{display:flex;justify-content:space-between;align-items:center;gap:6px}
       .fmz-gb-cd{white-space:nowrap;font-weight:700;font-size:11px;color:#67e8f9}
       .fmz-gb-cd.critical{
@@ -11070,6 +11085,9 @@
             <span>${fmzIcon("dome")}Dôme</span>
             ${fmzPill(domeCount)}
           </button>
+          <a id="fmz-gb-disc-fab" class="fmz-gb-fab discord" href="${esc(SHORTCUT_LINKS.discordUrl)}" target="_blank" rel="noopener noreferrer" title="Discord ${OWN_ALLIANCE_TAG}">
+            <span>${fmzIcon("discord")}Discord</span>
+          </a>
         </div>
       `;
       swapCardHtml(root, ["rt", domeOpen ? 1 : 0, allianceOpen ? 1 : 0, convoyOpen ? 1 : 0, enemiesOpen ? 1 : 0, playersOpen ? 1 : 0].join("|"), rootHtml);
