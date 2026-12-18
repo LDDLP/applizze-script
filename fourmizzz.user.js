@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.12.6
+// @version      1.13.0
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.12.6";
+    return "1.13.0";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -12712,7 +12712,253 @@
     });
   }
 
+  // ===== Page Diplomatie : tableau de bord sombre (même style que la page Membres) =====
+  // La page d'origine est lue (pactes, guerres) puis masquée derrière un bouton « Page d'origine ». Les boutons d'action
+  // (nouveau pacte, déclarer la guerre, fin de guerre) cliquent les vrais contrôles du site : rien n'est envoyé par le script.
+  const DIP_BOX_ID = "fmz-dkd-box";
+  const DIP_STYLE_ID = "fmz-dkd-style";
+  const DIP_SKIP = "#fmz-dkd-box, #fmz-gb-root, #fmz-gb-left-dock, .fmz-inline, #fmz-sch-panel, #fmz-sch-banner, #fmz-pl-menu";
+  let dipNativeOpen = false;
+  let dipData = null;
+
+  function isDiplomacyPage() {
+    return PATH.includes("alliance.php") && /diplomatie/i.test(window.location.search);
+  }
+  function dipText(el) {
+    return String((el && el.textContent) || "").replace(/\s+/g, " ").trim();
+  }
+  function dipDeepest(list) {
+    return list.find((el) => !Array.from(el.children).some((c) => list.includes(c))) || null;
+  }
+  // HTML d'une cellule sans aucun gestionnaire d'événement ni lien (on ne rejoue jamais le code du site)
+  function dipSafeHtml(cell) {
+    const c = cell.cloneNode(true);
+    c.querySelectorAll("font[color]").forEach((f) => { f.style.color = f.getAttribute("color"); });
+    [c, ...c.querySelectorAll("*")].forEach((el) => {
+      Array.from(el.attributes).forEach((a) => {
+        if (/^on/i.test(a.name) || a.name === "href" || a.name === "id" || a.name === "name") el.removeAttribute(a.name);
+      });
+    });
+    return c.innerHTML.trim();
+  }
+  function dipChipClass(type) {
+    const t = String(type || "").toLowerCase();
+    if (/entraide|alli[ée]|fusion/.test(t)) return "g";
+    if (/\bava\b/.test(t)) return "v";
+    if (/\bpna\b|^pna/.test(t)) return "b";
+    if (/guerre|ennemi/.test(t)) return "r";
+    return "n";
+  }
+  function dipJoinCells(texts) {
+    const out = [];
+    texts.forEach((t) => { if (t && out[out.length - 1] !== t) out.push(t); });
+    return out.join(" ");
+  }
+  function dipFindNative() {
+    const cand = Array.from(document.body.querySelectorAll("div, table, td, center, form, section, main"))
+      .filter((el) => !el.closest(DIP_SKIP))
+      .filter((el) => {
+        const t = dipText(el);
+        return t.length < 4000 && /\bpactes\b/i.test(t) && /nouveau pacte/i.test(t) && /guerre/i.test(t);
+      });
+    const el = dipDeepest(cand);
+    // on ne glisse jamais notre bloc entre des cellules : si le bloc trouvé est une cellule/ligne, on prend son tableau
+    return el && /^(TD|TH|TR|TBODY)$/i.test(el.tagName) ? el.closest("table") || el : el;
+  }
+  function dipFindControl(native, re) {
+    const list = Array.from(native.querySelectorAll("a, button, input, span, div, td, tr, b"))
+      .filter((el) => re.test(String(el.value || "") || dipText(el)) && dipText(el).length < 40);
+    return dipDeepest(list);
+  }
+
+  function dipParsePacts(native) {
+    const out = [];
+    native.querySelectorAll("tr").forEach((tr) => {
+      if (tr.querySelector("tr")) return; // lignes de mise en page imbriquées
+      const cells = Array.from(tr.children).filter((c) => /^t[dh]$/i.test(c.tagName));
+      if (cells.length < 3) return;
+      const txt = cells.map(dipText);
+      const all = txt.join(" ");
+      if (/nouveau pacte|guerre/i.test(all)) return;
+      const idx = txt.map((t, i) => (t ? i : -1)).filter((i) => i >= 0);
+      if (idx.length < 2) return;
+      let typeI = idx[idx.length - 1];
+      let nameI = idx[idx.length - 2];
+      const glyph = /^[●•○◉⬤✥✛⠿≡\s]+$/;
+      let name = txt[nameI];
+      let type = txt[typeI];
+      if (glyph.test(name)) { name = type; nameI = typeI; type = ""; } // pacte sans type renseigné
+      if (!name || glyph.test(name)) return;
+      let dot = "";
+      const dotCell = nameI > 0 ? cells[nameI - 1] : null;
+      if (dotCell) {
+        const dt = dipText(dotCell);
+        if (dotCell.innerHTML.trim() && !/^[✥✛⠿≡\s]*$/.test(dt) || dotCell.querySelector("img")) dot = dipSafeHtml(dotCell);
+        else {
+          const bg = getComputedStyle(dotCell).backgroundColor;
+          if (bg && bg !== "rgba(0, 0, 0, 0)" && bg !== "transparent") dot = `<span class="fmz-dkd-dotc" style="background:${esc(bg)}"></span>`;
+        }
+      }
+      out.push({ name, type, dot });
+    });
+    return out;
+  }
+
+  function dipParseWars(native, titleRe, otherRe) {
+    const els = Array.from(native.querySelectorAll("*")).filter((el) => titleRe.test(dipText(el)) && dipText(el).length < 90);
+    const title = dipDeepest(els);
+    if (!title) return [];
+    // plus grand bloc qui contient ce titre sans contenir l'autre
+    let box = title.parentElement || native;
+    while (box.parentElement && box !== native && !otherRe.test(dipText(box.parentElement))) box = box.parentElement;
+    const entries = [];
+    box.querySelectorAll("tr").forEach((tr) => {
+      if (tr.querySelector("tr")) return;
+      const t = dipText(tr);
+      if (!t || titleRe.test(t) || /d[ée]clarer la guerre/i.test(t)) return;
+      const cells = Array.from(tr.children).map(dipText).filter(Boolean);
+      const cancel = tr.querySelector("a, img, input, button, [onclick]");
+      entries.push({ text: dipJoinCells(cells), cancel: cancel || null });
+    });
+    if (!entries.length) {
+      const c = box.cloneNode(true);
+      c.querySelectorAll("br, div, p, li").forEach((n) => n.insertAdjacentText("afterend", "\n"));
+      c.textContent.split("\n").map((l) => l.replace(/\s+/g, " ").trim()).forEach((l) => {
+        if (l && !titleRe.test(l) && !/d[ée]clarer la guerre/i.test(l)) entries.push({ text: l, cancel: null });
+      });
+    }
+    return entries;
+  }
+
+  function ensureDipStyles() {
+    if (document.getElementById(DIP_STYLE_ID)) return;
+    const st = document.createElement("style");
+    st.id = DIP_STYLE_ID;
+    st.textContent = `
+      html.fmz-dkd, html.fmz-dkd body { overflow-x: hidden !important; }
+      #fmz-dkd-box { box-sizing: border-box; width: 100%; max-width: 100%; padding: 12px 10px 14px; color: #e2e8f0; font: 14px/1.35 -apple-system, "Segoe UI", Roboto, sans-serif; }
+      #fmz-dkd-box * { box-sizing: border-box; }
+      #fmz-dkd-box .h { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; margin: 2px 2px 10px; }
+      #fmz-dkd-box .h b { font-size: 20px; color: #f8fafc; }
+      #fmz-dkd-box .h span { font-size: 12px; color: #8ea3c4; }
+      #fmz-dkd-box .card { background: #0d1a31; border: 1px solid #1b2c4b; border-radius: 14px; padding: 8px 8px 6px; margin-bottom: 12px; }
+      #fmz-dkd-box .ct { font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: #8ea3c4; padding: 4px 6px 8px; }
+      #fmz-dkd-box .row { display: flex; align-items: center; gap: 10px; background: #0f1b31; border: 1px solid #1b2c4b; border-radius: 10px; padding: 9px 10px; margin-bottom: 5px; }
+      #fmz-dkd-box .dot { flex: 0 0 auto; min-width: 16px; display: flex; align-items: center; justify-content: center; line-height: 1; }
+      #fmz-dkd-box .dot img { height: 14px; width: auto; vertical-align: middle; }
+      #fmz-dkd-box .fmz-dkd-dotc { display: inline-block; width: 14px; height: 14px; border-radius: 50%; }
+      #fmz-dkd-box .nm { flex: 1 1 auto; min-width: 0; font-weight: 700; color: #f8fafc; overflow-wrap: anywhere; }
+      #fmz-dkd-box .chip { flex: 0 0 auto; font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px; border: 1px solid #334155; background: #1e293b; color: #cbd5e1; white-space: nowrap; }
+      #fmz-dkd-box .chip.b { background: rgba(37,99,235,.18); border-color: #2563eb; color: #93c5fd; }
+      #fmz-dkd-box .chip.g { background: rgba(22,163,74,.18); border-color: #16a34a; color: #86efac; }
+      #fmz-dkd-box .chip.v { background: rgba(124,58,237,.2); border-color: #7c3aed; color: #c4b5fd; }
+      #fmz-dkd-box .chip.r { background: rgba(220,38,38,.2); border-color: #dc2626; color: #fca5a5; }
+      #fmz-dkd-box .war .row { border-color: #7f1d1d; background: #1a0f1a; }
+      #fmz-dkd-box .empty { color: #8ea3c4; font-size: 13px; padding: 6px 8px 10px; }
+      #fmz-dkd-box button { font: inherit; cursor: pointer; border-radius: 10px; padding: 10px 14px; border: 1px solid #334155; background: #111c33; color: #e2e8f0; }
+      #fmz-dkd-box button.ok { border-color: #22c55e; background: rgba(6,95,70,.35); color: #86efac; font-weight: 700; }
+      #fmz-dkd-box button.bad { border-color: #ef4444; background: rgba(127,29,29,.35); color: #fca5a5; font-weight: 700; }
+      #fmz-dkd-box button.x { padding: 6px 10px; border-color: #7f1d1d; color: #fca5a5; flex: 0 0 auto; }
+      #fmz-dkd-box .acts { display: flex; flex-wrap: wrap; gap: 8px; margin: 2px 0 14px; }
+    `;
+    document.head.appendChild(st);
+  }
+
+  function dipApplyNativeVisibility() {
+    if (!dipData || !dipData.native) return;
+    if (dipNativeOpen) dipData.native.style.removeProperty("display");
+    else dipData.native.style.setProperty("display", "none", "important");
+  }
+
+  function setupDiplomacyView() {
+    const box0 = document.getElementById(DIP_BOX_ID);
+    if (!document.body || !isDiplomacyPage()) {
+      if (box0) box0.remove();
+      document.documentElement.classList.remove("fmz-dkd");
+      return;
+    }
+    const native = dipData && dipData.native && document.body.contains(dipData.native) ? dipData.native : dipFindNative();
+    if (!native) return;
+    const pacts = dipParsePacts(native);
+    if (!pacts.length) { // lecture impossible : on laisse la page d'origine intacte
+      if (box0) box0.remove();
+      native.style.removeProperty("display");
+      return;
+    }
+    const warsOut = dipParseWars(native, /vous [êe]tes en guerre avec/i, /ils vous ont d[ée]clar[ée] la guerre/i);
+    const warsIn = dipParseWars(native, /ils vous ont d[ée]clar[ée] la guerre/i, /vous [êe]tes en guerre avec/i);
+    dipData = {
+      native, pacts, warsOut, warsIn,
+      newPact: dipFindControl(native, /nouveau pacte/i),
+      declare: dipFindControl(native, /d[ée]clarer la guerre/i)
+    };
+    ensureDipStyles();
+    document.documentElement.classList.add("fmz-dkd");
+    const sig = JSON.stringify([pacts, warsOut.map((w) => [w.text, !!w.cancel]), warsIn.map((w) => w.text), dipNativeOpen]);
+    let box = document.getElementById(DIP_BOX_ID);
+    if (!box) {
+      box = document.createElement("div");
+      box.id = DIP_BOX_ID;
+      box.addEventListener("click", dipHandleClick);
+    }
+    if (box.parentNode !== native.parentNode || box.nextSibling !== native) native.parentNode.insertBefore(box, native);
+    dipApplyNativeVisibility();
+    if (box.getAttribute("data-sig") === sig) return;
+    box.setAttribute("data-sig", sig);
+
+    const pactRows = pacts.map((p) => `<div class="row">
+        <span class="dot">${p.dot || ""}</span><span class="nm">${esc(p.name)}</span>
+        ${p.type ? `<span class="chip ${dipChipClass(p.type)}">${esc(p.type)}</span>` : ""}
+      </div>`).join("");
+    const outRows = warsOut.length
+      ? warsOut.map((w, i) => `<div class="row"><span class="dot">⚔️</span><span class="nm">${esc(w.text)}</span>${w.cancel ? `<button type="button" class="x" data-dip="cancel" data-i="${i}" title="Mettre fin à la guerre">✕</button>` : ""}</div>`).join("")
+      : `<div class="empty">Aucune guerre en cours.</div>`;
+    const inRows = warsIn.length
+      ? warsIn.map((w) => `<div class="row"><span class="dot">🛡️</span><span class="nm">${esc(w.text)}</span></div>`).join("")
+      : `<div class="empty">Personne ne nous a déclaré la guerre.</div>`;
+    box.innerHTML = `
+      <div class="h"><b>🤝 Diplomatie</b><span>${pacts.length} pacte${pacts.length > 1 ? "s" : ""} · ${warsOut.length} guerre${warsOut.length > 1 ? "s" : ""} déclarée${warsOut.length > 1 ? "s" : ""} · ${warsIn.length} contre nous</span></div>
+      <div class="card"><div class="ct">Pactes</div>${pactRows}</div>
+      <div class="acts">${dipData.newPact ? `<button type="button" class="ok" data-dip="newpact">＋ Nouveau pacte</button>` : ""}</div>
+      <div class="card war"><div class="ct">⚔️ Nous sommes en guerre avec</div>${outRows}</div>
+      <div class="card war"><div class="ct">🛡️ Ils nous ont déclaré la guerre</div>${inRows}</div>
+      <div class="acts">
+        ${dipData.declare ? `<button type="button" class="bad" data-dip="declare">🔥 Déclarer la guerre</button>` : ""}
+        <button type="button" data-dip="toggle">${dipNativeOpen ? "▲ Masquer la page d'origine" : "✏️ Page d'origine (réorganiser, modifier)"}</button>
+      </div>`;
+  }
+
+  function dipHandleClick(e) {
+    const b = e.target.closest && e.target.closest("[data-dip]");
+    if (!b || !dipData) return;
+    const act = b.getAttribute("data-dip");
+    const reveal = () => {
+      dipNativeOpen = true;
+      dipApplyNativeVisibility();
+      const box = document.getElementById(DIP_BOX_ID);
+      if (box) box.removeAttribute("data-sig");
+      setTimeout(() => { try { dipData.native.scrollIntoView({ behavior: "smooth", block: "start" }); } catch (err) {} }, 60);
+    };
+    if (act === "toggle") {
+      dipNativeOpen = !dipNativeOpen;
+      dipApplyNativeVisibility();
+      const box = document.getElementById(DIP_BOX_ID);
+      if (box) box.removeAttribute("data-sig");
+      setupDiplomacyView();
+      return;
+    }
+    if (act === "newpact" && dipData.newPact) { reveal(); dipData.newPact.click(); return; }
+    if (act === "declare" && dipData.declare) { reveal(); dipData.declare.click(); return; }
+    if (act === "cancel") {
+      const w = dipData.warsOut[Number(b.getAttribute("data-i"))];
+      if (!w || !w.cancel) return;
+      if (!window.confirm("Mettre fin à la guerre : " + w.text + " ?")) return;
+      w.cancel.click();
+    }
+  }
+
   function refreshInlineCards() {
+    try { setupDiplomacyView(); } catch (e) { console.warn("[fmz] diplomatie", e); }
     try { hideMembersLegend(); } catch (e) { console.warn("[fmz] légende membres", e); }
     try { setupCommerceOrdersBox(); } catch (e) { console.warn("[fmz] cadran convois", e); }
     try { setupAllyProfileCard(); } catch (e) { console.warn("[fmz] cadran joueur", e); }
@@ -12761,7 +13007,7 @@
 
   function applyMembersTheme() {
     const root = document.documentElement;
-    if (!document.body || !isMembersPageView() || !isOwnMembersUrl()) {
+    if (!document.body || (!isDiplomacyPage() && (!isMembersPageView() || !isOwnMembersUrl()))) {
       if (root.classList.contains("fmz-dkm")) root.classList.remove("fmz-dkm");
       return;
     }
