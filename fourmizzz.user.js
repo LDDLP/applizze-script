@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.13.5
+// @version      1.13.6
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.13.5";
+    return "1.13.6";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -9386,7 +9386,13 @@
         if (card.classList.contains("fmz-player-page")) {
           // Fiche joueur : ancrée en haut, on la descend sous l'en-tête et on garde son bas au même endroit
           top = Math.max(64, topEdge);
-          maxH = Math.max(160, Math.floor(vh - top - 62));
+          // Le bas de la fiche s'arrête au-dessus de la barre d'onglets, mesurée en vrai (hauteur variable selon l'écran)
+          let barTop = vh - 62;
+          document.querySelectorAll("#fmz-gb-root > .fmz-gb-dock:last-child, #fmz-gb-left-dock > .fmz-gb-dock:last-child").forEach((b) => {
+            const bt = b.getBoundingClientRect().top;
+            if (bt > 0 && bt < barTop) barTop = bt;
+          });
+          maxH = Math.max(160, Math.floor(barTop - top - 8));
         } else {
           // Autres panneaux : ancrés en bas (leur bas ne dépend pas de leur hauteur), on limite la hauteur jusqu'à l'en-tête
           const r = card.getBoundingClientRect();
