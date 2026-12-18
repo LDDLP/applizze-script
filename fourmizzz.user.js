@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.13.6
+// @version      1.13.7
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.13.6";
+    return "1.13.7";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -8905,13 +8905,13 @@
       }
       .fmz-gb-dock .fmz-gb-fab .fmz-gb-pill.zero{background:rgba(71,85,105,.85);color:#cbd5e1}
 
-      /* ===== Barre d'onglets du bas (6 ou 7 onglets : icône au-dessus du libellé, pastille rouge, onglet actif en cyan) ===== */
+      /* ===== Barre d'onglets du bas (6 ou 7 onglets : icône au-dessus du libellé, pastille rouge, une couleur par onglet) ===== */
       :root{--fmz-lw:33.333%}
       :root:has(#fmz-gb-sv-fab){--fmz-lw:42.857%}
-      body{padding-bottom:72px !important}
+      body{padding-bottom:64px !important}
       #fmz-gb-left-dock{left:0 !important;bottom:0 !important;width:var(--fmz-lw);gap:0 !important}
       #fmz-gb-root{right:0 !important;bottom:0 !important;width:calc(100% - var(--fmz-lw));gap:0 !important}
-      #fmz-armee-badge-wrap{bottom:84px !important}
+      #fmz-armee-badge-wrap{bottom:76px !important}
       #fmz-gb-left-dock > #fmz-gb-card{margin:0 0 8px 8px}
       #fmz-gb-root > #fmz-gb-card{margin:0 8px 8px 0}
       #fmz-gb-left-dock > .fmz-gb-top-row{margin:0 0 6px 8px}
@@ -8950,6 +8950,25 @@
       #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-gb-pill, #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-pill{
         position:absolute;top:3px;left:calc(50% + 6px);
       }
+
+      /* Couleur par onglet de la barre du bas */
+      #fmz-gb-st-fab{--c:#60a5fa;--rgb:96,165,250}
+      #fmz-gb-pl-fab{--c:#4ade80;--rgb:74,222,128}
+      #fmz-gb-sv-fab{--c:#a78bfa;--rgb:167,139,250}
+      #fmz-gb-al-fab{--c:#22d3ee;--rgb:34,211,238}
+      #fmz-gb-en-fab{--c:#f87171;--rgb:248,113,113}
+      #fmz-gb-cv-fab{--c:#fbbf24;--rgb:251,191,36}
+      #fmz-gb-fab{--c:#f472b6;--rgb:244,114,182}
+      #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-gb-fab:not(.active), #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab:not(.active){color:rgba(var(--rgb,148,163,184),.78)}
+      #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-gb-fab:not(.active) .fmz-ico, #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab:not(.active) .fmz-ico{color:inherit}
+      #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-gb-fab, #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab{min-height:54px;padding:6px 2px 4px;transition:background .18s,color .18s}
+      #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-gb-fab .fmz-ico, #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab .fmz-ico{transition:transform .18s}
+      #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-gb-fab.active, #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab.active{color:var(--c,#22d3ee) !important;background:linear-gradient(180deg,rgba(var(--rgb,34,211,238),.20),rgba(var(--rgb,34,211,238),.05)) !important}
+      #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-gb-fab.active .fmz-ico, #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab.active .fmz-ico{transform:scale(1.14);filter:drop-shadow(0 0 5px rgba(var(--rgb,34,211,238),.55))}
+      #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-gb-fab.active::before, #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab.active::before{background:var(--c,#22d3ee);box-shadow:0 0 8px rgba(var(--rgb,34,211,238),.7)}
+      #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-gb-fab.alert:not(.active), #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-fab.alert:not(.active){color:#fca5a5}
+      #fmz-gb-left-dock > .fmz-gb-dock:last-child .fmz-gb-pill, #fmz-gb-root > .fmz-gb-dock:last-child .fmz-gb-pill{border:1.5px solid rgba(8,14,28,.98) !important;box-sizing:content-box;top:1px !important}
+      #fmz-gb-left-dock > .fmz-gb-dock:last-child, #fmz-gb-root > .fmz-gb-dock:last-child{padding-bottom:min(env(safe-area-inset-bottom,0px),10px) !important}
       #fmz-gb-card, .fmz-gb-card{
         width:min(372px, calc(100vw - 24px));
         max-height:calc(100vh - 125px);
