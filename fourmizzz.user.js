@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.14.5
+// @version      1.14.6
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.14.5";
+    return "1.14.6";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -4283,13 +4283,15 @@
     if (!base || !token || !pseudo) return;
     if (access === "refuser" && !window.confirm(`Refuser et supprimer le compte de ${pseudo} ?`)) return;
     const res = await httpJsonRequest("POST", `${base}/api/auth/access`, { pseudo, access }, token);
+    pendingAccess = pendingAccess.filter((p) => normalizePseudo(p.pseudo) !== normalizePseudo(pseudo));
     if (res.ok) {
-      pendingAccess = pendingAccess.filter((p) => normalizePseudo(p.pseudo) !== normalizePseudo(pseudo));
       showImportedToast(access === "refuser" ? `${pseudo} refusé` : `${pseudo} : ${access === "membre" ? "membre" : "recrue"}`);
-      await loadAccessUsers();
     } else {
-      showImportedToast(`Erreur : ${res.error || "échec"}`);
+      showImportedToast(`Erreur : ${(res.data && res.data.error) || res.error || "échec"}`);
     }
+    // Même en cas d'erreur, l'entrée « en attente » a pu être nettoyée côté serveur (compte fantôme) :
+    // on recharge toujours la liste pour refléter l'état réel.
+    await loadAccessUsers();
     scriptVersionsRev++;
     renderGlobalBubble(true);
   }
