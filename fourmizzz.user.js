@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.14.6
+// @version      1.14.7
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.14.6";
+    return "1.14.7";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -6089,7 +6089,10 @@
       const wood = readCommerceField(/Mat[ée]riaux\s+donn/i);
       const workers = readCommerceField(/Ouvri[èe]res\s+requises/i);
       const total = apples + wood;
-      if (workers > 0 && total >= 20000) {
+      // Seuil abaissé (20 000 → 2 000) : beaucoup de convois (petits réassorts) restaient sous l'ancien seuil et
+      // ne calibraient jamais le ratio, surtout pour un joueur qui ne visite pas la page Construction (seule autre
+      // source du ratio) — ce qui empêchait tout calcul automatique d'ouvrières pour ces convois.
+      if (workers > 0 && total >= 2000) {
         localStorage.setItem(CARRY_KEY, JSON.stringify({ ratio: total / workers, total, at: Date.now() }));
         const byAphid = ownAphidRatio();
         if (byAphid > 0 && Math.abs(byAphid - total / workers) / byAphid > 0.01) {
@@ -7553,40 +7556,52 @@
     } catch (e) {}
   }
 
-  function queuePendingConvoyMatch(payload) {
-    if (!payload || !payload.orderId) return;
+  // Liste (et non plus une seule entrée) : si on prépare plusieurs livraisons avant que la précédente soit
+  // détectée sur la page Commerce, un localStorage.setItem UNIQUE écrasait l'entrée précédente, qui ne pouvait
+  // alors plus jamais être rattachée au bon ordre — c'est ce qui laissait certains ordres « en cours » à tort.
+  function readPendingConvoyMatches() {
     try {
-      localStorage.setItem(
-        STORAGE_KEYS.pendingConvoyMatch,
-        JSON.stringify({
-          orderId: String(payload.orderId),
-          recipient: String(payload.recipient || ""),
-          wood: clampNonNegativeInt(payload.wood),
-          apples: clampNonNegativeInt(payload.apples),
-          createdAt: Date.now(),
-          expiresAt: Date.now() + 10 * 60 * 1000
-        })
-      );
+      const raw = JSON.parse(localStorage.getItem(STORAGE_KEYS.pendingConvoyMatch) || "[]");
+      const now = Date.now();
+      return (Array.isArray(raw) ? raw : []).filter((it) => it && Number(it.expiresAt || 0) > now);
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function writePendingConvoyMatches(list) {
+    try {
+      localStorage.setItem(STORAGE_KEYS.pendingConvoyMatch, JSON.stringify(list.slice(-20)));
     } catch (e) {}
   }
 
+  function queuePendingConvoyMatch(payload) {
+    if (!payload || !payload.orderId) return;
+    const list = readPendingConvoyMatches();
+    list.push({
+      orderId: String(payload.orderId),
+      recipient: String(payload.recipient || ""),
+      wood: clampNonNegativeInt(payload.wood),
+      apples: clampNonNegativeInt(payload.apples),
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 10 * 60 * 1000
+    });
+    writePendingConvoyMatches(list);
+  }
+
   function consumePendingConvoyMatch(recipientNorm) {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEYS.pendingConvoyMatch) || "";
-      if (!raw) return null;
-      const item = JSON.parse(raw);
-      if (!item || Number(item.expiresAt || 0) < Date.now()) {
-        localStorage.removeItem(STORAGE_KEYS.pendingConvoyMatch);
-        return null;
-      }
-      if (recipientNorm && normalizePseudo(item.recipient) !== recipientNorm) {
-        return null;
-      }
-      localStorage.removeItem(STORAGE_KEYS.pendingConvoyMatch);
-      return item;
-    } catch (e) {
+    const list = readPendingConvoyMatches();
+    if (!list.length) return null;
+    // La plus ancienne entrée encore valide pour ce destinataire : on respecte l'ordre de préparation.
+    const idx = list.findIndex((it) => !recipientNorm || normalizePseudo(it.recipient) === recipientNorm);
+    if (idx < 0) {
+      writePendingConvoyMatches(list);
       return null;
     }
+    const item = list[idx];
+    list.splice(idx, 1);
+    writePendingConvoyMatches(list);
+    return item;
   }
 
   function fillCommerceFormFields({ recipient, apples, wood }) {
