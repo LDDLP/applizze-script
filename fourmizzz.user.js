@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.14.7
+// @version      1.14.8
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -267,7 +267,7 @@
   const ALLIANCE_CFG_KEY = "fmz_alliance_cfg_v1";
   const COORD_TRY_KEY = "fmz_coord_try_v1";
   const COORD_TRY_EVERY_MS = 6 * 60 * 60 * 1000;
-  let allianceCfg = { colonies: null, coords: {}, shares: null, enemies: [] };
+  let allianceCfg = { colonies: null, coords: {}, shares: null, partners: null, enemies: [] };
   // Ennemis ajoutés à la main par DEADKAT : [{ name, x, y, addedAt, addedBy }]
   function sanitizeEnemies(raw) {
     const out = [];
@@ -310,6 +310,29 @@
     }
     return Object.keys(out).length ? out : null;
   }
+  // Partenaires (Sage + bubu711) : Q = TDC leur appartenant (cm²), pct = part de la production du TDC pris qui leur revient
+  // (0 à 1, 0,7 par défaut), split = répartition manuelle de cette part { pseudo: fraction } (absent = au prorata du TDC).
+  // null = fonction désactivée : le calcul d'alliance reste celui d'avant.
+  function sanitizePartners(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const Q = Math.floor(Number(raw.Q));
+    if (!Number.isFinite(Q) || Q <= 0 || Q > 1e13) return null;
+    let pct = raw.pct === null || raw.pct === undefined || raw.pct === "" ? 0.7 : Number(raw.pct);
+    if (!Number.isFinite(pct) || pct < 0 || pct > 1) pct = 0.7;
+    const out = { Q, pct: Math.round(pct * 10000) / 10000 };
+    if (raw.split && typeof raw.split === "object") {
+      const sp = {};
+      Object.keys(raw.split).slice(0, 10).forEach((k) => {
+        const key = normalizePseudo(k);
+        const v = raw.split[k];
+        if (!key || v === null || v === undefined || v === "") return;
+        const n = Number(v);
+        if (Number.isFinite(n) && n >= 0 && n <= 1) sp[key] = Math.round(n * 10000) / 10000;
+      });
+      if (Object.keys(sp).length) out.split = sp;
+    }
+    return out;
+  }
   let coordImportBusy = false;
   let coordImportTimer = null;
   reloadAllianceCfgFromStorage(); // lecture initiale (la fonction est définie juste en dessous)
@@ -323,6 +346,7 @@
           colonies: Array.isArray(rawCfg.colonies) ? rawCfg.colonies : null,
           coords: rawCfg.coords && typeof rawCfg.coords === "object" ? rawCfg.coords : {},
           shares: sanitizeShares(rawCfg.shares),
+          partners: sanitizePartners(rawCfg.partners),
           enemies: sanitizeEnemies(rawCfg.enemies)
         };
       }
@@ -331,13 +355,14 @@
 
   function applyRemoteAllianceCfg(data) {
     if (!data || typeof data !== "object") return false;
-    if (!("colonies" in data) && !("coords" in data) && !("shares" in data) && !("enemies" in data)) return false;
+    if (!("colonies" in data) && !("coords" in data) && !("shares" in data) && !("partners" in data) && !("enemies" in data)) return false;
     const colonies = "colonies" in data ? (Array.isArray(data.colonies) ? data.colonies : null) : allianceCfg.colonies;
     const coords = "coords" in data ? (data.coords && typeof data.coords === "object" ? data.coords : {}) : allianceCfg.coords;
     const shares = "shares" in data ? sanitizeShares(data.shares) : allianceCfg.shares;
+    const partners = "partners" in data ? sanitizePartners(data.partners) : (allianceCfg.partners || null);
     const enemies = "enemies" in data ? sanitizeEnemies(data.enemies) : (allianceCfg.enemies || []);
-    if (JSON.stringify([colonies, coords, shares, enemies]) === JSON.stringify([allianceCfg.colonies, allianceCfg.coords, allianceCfg.shares, allianceCfg.enemies])) return false;
-    allianceCfg = { colonies, coords, shares, enemies };
+    if (JSON.stringify([colonies, coords, shares, partners, enemies]) === JSON.stringify([allianceCfg.colonies, allianceCfg.coords, allianceCfg.shares, allianceCfg.partners || null, allianceCfg.enemies])) return false;
+    allianceCfg = { colonies, coords, shares, partners, enemies };
     try { localStorage.setItem(ALLIANCE_CFG_KEY, JSON.stringify(allianceCfg)); } catch (e) {}
     return true;
   }
@@ -350,6 +375,7 @@
     if (res && res.ok && res.data) applyRemoteAllianceCfg(Object.assign(
       { colonies: res.data.colonies, coords: res.data.coords },
       "shares" in res.data ? { shares: res.data.shares } : {},
+      "partners" in res.data ? { partners: res.data.partners } : {},
       "enemies" in res.data ? { enemies: res.data.enemies } : {}
     ));
     return res;
@@ -489,7 +515,7 @@
         ? allianceCfg.colonies.filter((c) => c && keys.has(normalizePseudo(c.colony)) && keys.has(normalizePseudo(c.parent)))
         : null;
       if (Object.keys(keepCoords).length !== Object.keys(coords).length || (colonies && colonies.length !== allianceCfg.colonies.length)) {
-        allianceCfg = { colonies, coords: keepCoords, shares: allianceCfg.shares, enemies: allianceCfg.enemies };
+        allianceCfg = { colonies, coords: keepCoords, shares: allianceCfg.shares, partners: allianceCfg.partners || null, enemies: allianceCfg.enemies };
         try { localStorage.setItem(ALLIANCE_CFG_KEY, JSON.stringify(allianceCfg)); } catch (e) {}
       }
 
@@ -4526,6 +4552,7 @@
       if ("colonies" in data) cfgData.colonies = data.colonies;
       if ("coords" in data) cfgData.coords = data.coords;
       if ("shares" in data) cfgData.shares = data.shares;
+      if ("partners" in data) cfgData.partners = data.partners;
       if ("enemies" in data) cfgData.enemies = data.enemies;
       applyRemoteAllianceCfg(cfgData);
     } catch (e) {}
@@ -11820,6 +11847,43 @@
   function getProdColonies() {
     return Array.isArray(allianceCfg.colonies) ? allianceCfg.colonies : PROD_COLONIES;
   }
+  // Partenaires : Sage et bubu711 sortent du tableau principal quand DEADKAT saisit la quantité de TDC qui leur appartient.
+  // TDC pris = quantité saisie − (TDC moyen 24 h de Sage + de bubu711) ; production = TDC pris × 48 ;
+  // 70 % (réglable) leur reviennent, le reste profite à l'alliance. Sans quantité saisie, rien ne change.
+  const PROD_PARTNER_KEYS = ["sage", "bubu711"];
+  function getProdPartnersCfg() {
+    const c = allianceCfg.partners;
+    return c && Number(c.Q) > 0 ? c : null;
+  }
+  // rowsP : lignes des partenaires (avgTdc = TDC moyen 24 h) ; missing : partenaires dont le TDC est inconnu
+  function computePartnersData(PT, rowsP, missing) {
+    if (!PT) return null;
+    const ownTdc = rowsP.reduce((t, r) => t + r.avgTdc, 0);
+    const rawTaken = PT.Q - ownTdc;
+    const taken = Math.max(0, rawTaken);
+    const prod = taken * PROD_MULT_24H;
+    const total = prod * PT.pct;
+    const split = PT.split || {};
+    const man = rowsP.filter((r) => split[r.key] !== undefined);
+    const auto = rowsP.filter((r) => split[r.key] === undefined);
+    const manualSum = man.reduce((t, r) => t + split[r.key], 0);
+    const shareOf = {};
+    man.forEach((r) => { shareOf[r.key] = split[r.key]; });
+    const left = Math.max(0, 1 - manualSum);
+    const w = auto.reduce((t, r) => t + r.avgTdc, 0);
+    auto.forEach((r) => { shareOf[r.key] = left * (w > 0 ? r.avgTdc / w : 1 / auto.length); });
+    const tot = Object.keys(shareOf).reduce((t, k) => t + shareOf[k], 0);
+    const items = rowsP.map((r) => {
+      const share = tot > 0 ? shareOf[r.key] / tot : 1 / rowsP.length;
+      return { key: r.key, name: r.name, tdc: r.tdc, avgTdc: r.avgTdc, share, manual: split[r.key] !== undefined, amount: total * share, isLive: r.isLive };
+    });
+    return {
+      Q: PT.Q, pct: PT.pct, ownTdc, rawTaken, taken, prod,
+      toPartners: items.length ? total : 0,
+      toAlliance: items.length ? prod - total : prod,
+      items, missing: missing || []
+    };
+  }
   const PROD_OPEN_KEY = "fmz_prod_box_open_v1";
   const PROD_BOX_ID = "fmz-prod-box";
   let prodLastSig = "";
@@ -11942,6 +12006,19 @@
       }
     });
 
+    // Partenaires : sortis du tableau principal (ils ne comptent ni dans la moyenne ni dans le nombre de joueurs)
+    const PT = getProdPartnersCfg();
+    const partnerRows = [];
+    const partnerMissing = [];
+    if (PT) {
+      for (let i = rows.length - 1; i >= 0; i--) {
+        if (PROD_PARTNER_KEYS.includes(rows[i].key)) partnerRows.unshift(rows.splice(i, 1)[0]);
+      }
+      for (let i = unknown.length - 1; i >= 0; i--) {
+        if (PROD_PARTNER_KEYS.includes(normalizePseudo(unknown[i]))) partnerMissing.unshift(unknown.splice(i, 1)[0]);
+      }
+    }
+
     // Colonies : reversement du pourcentage de la colonie vers son parent (le total de l'alliance ne change pas)
     const byKey = {};
     rows.forEach((r) => { byKey[r.key] = r; r.tributeOut = 0; r.tributeIn = 0; r.parentName = ""; r.colonyNames = []; });
@@ -11967,6 +12044,10 @@
     const totalAvgTdc = rows.reduce((t, r) => t + r.avgTdc, 0);
     const partialHist = rows.filter((r) => r.coverMs < 23.5 * 3600 * 1000).length;
     const avg24 = N ? total24 / N : 0;
+    // Partenaires : leurs 70 % sont prélevés sur la production des membres avant de calculer la part de chacun.
+    const partners = computePartnersData(PT, partnerRows, partnerMissing);
+    const partnersOut = partners ? partners.toPartners : 0;
+    const shareBase = N ? Math.max(0, total24 - partnersOut) / N : 0; // moyenne réellement partagée entre les membres
     // Part due (en fraction de la moyenne) :
     //  - un joueur dont DEADKAT a fixé le pourcentage garde ce pourcentage ;
     //  - sinon une recrue a la part recrue (30 % par défaut) ;
@@ -11978,7 +12059,7 @@
     const isEq = (r) => SH.players[r.key] === "=";
     const manualOf = (r) => (SH.players[r.key] !== undefined && !isEq(r) ? Number(SH.players[r.key]) : null);
     const isFixed = (r) => manualOf(r) !== null || isEq(r) || r.role === "R";
-    const eqCoef = (r) => (avg24 ? (r.avgTdc * PROD_MULT_24H - r.tributeOut + r.tributeIn) / avg24 : 1);
+    const eqCoef = (r) => (shareBase ? (r.avgTdc * PROD_MULT_24H - r.tributeOut + r.tributeIn) / shareBase : 1);
     const fixedCoef = (r) => (isEq(r) ? eqCoef(r) : manualOf(r) !== null ? manualOf(r) : (O > 0 ? SH.R : 1));
     const recrueShare = O > 0 ? SH.R : 1;
     const fixedSum = rows.filter(isFixed).reduce((t, r) => t + fixedCoef(r), 0);
@@ -11998,7 +12079,7 @@
       r.manual = manualOf(r) !== null || isEq(r);
       r.eq = isEq(r);
       r.shareCoef = isFixed(r) ? fixedCoef(r) : unit * prodRoleWeight(r.role);
-      r.due = avg24 * r.shareCoef;
+      r.due = shareBase * r.shareCoef;
       r.flow = r.net - r.due; // > 0 : doit donner, < 0 : doit recevoir
       r.state = r.net > avg24 ? "up" : r.net < avg24 ? "down" : "eq";
       r.lateGive = lateOrders.filter((o) => normalizePseudo(o.from) === r.key).reduce((t, o) => t + orderRemaining(o), 0);
@@ -12010,7 +12091,7 @@
 
     const ats = rows.filter((r) => !r.isLive && r.at > 0).map((r) => r.at);
     return {
-      rows, unknown, N, R, O, total24, totalTdc, totalAvgTdc, partialHist, avg24, otherShare, roleCoef, recrueShare, shareGap, colonyLinks,
+      rows, unknown, N, R, O, total24, totalTdc, totalAvgTdc, partialHist, avg24, partners, shareBase, otherShare, roleCoef, recrueShare, shareGap, colonyLinks,
       oldestAt: ats.length ? Math.min.apply(null, ats) : 0,
       now
     };
@@ -12035,6 +12116,12 @@
       const f = Math.round(r.flow);
       if (f > 0) givers.push({ key: r.key, name: r.name, left: f });
       else if (f < 0) receivers.push({ key: r.key, name: r.name, need: -f });
+    });
+
+    // Partenaires : montant fixe à recevoir (leur part de la production du TDC pris)
+    ((d.partners && d.partners.items) || []).forEach((p) => {
+      const a = Math.round(p.amount);
+      if (a > 0) receivers.push({ key: p.key, name: p.name, need: a });
     });
 
     const pairs = [];
@@ -12299,6 +12386,51 @@
     document.head.appendChild(st);
   }
 
+  // Carte « Partenaires » : détail du calcul (visible par tous, vide tant que DEADKAT n'a pas saisi la quantité)
+  function buildProdPartnersHtml(d) {
+    const P = d.partners;
+    if (!P) return "";
+    const now = d.now;
+    const pctTxt = (v) => String(Math.round(v * 1000) / 10).replace(".", ",");
+    const names = P.items.map((i) => esc(i.name)).join(" & ") || PROD_PARTNER_KEYS.map(esc).join(" & ");
+    let h = `<div class="fmz-prod-orders"><div class="fmz-prod-h">🤝 Partenaires — ${names}</div>`;
+    h += `<div class="fmz-prod-chips">
+      <span class="fmz-prod-chip">TDC leur appartenant : <b>${formatNumber(P.Q)}</b></span>
+      <span class="fmz-prod-chip">Leur TDC (moy. 24 h) : <b>${formatNumber(Math.round(P.ownTdc))}</b></span>
+      <span class="fmz-prod-chip">TDC pris : <b>${formatNumber(Math.round(P.taken))}</b></span>
+      <span class="fmz-prod-chip">Production ×48 : <b>${formatNumber(Math.round(P.prod))}</b></span>
+      <span class="fmz-prod-chip">Pour eux (${pctTxt(P.pct)} %) : <b>${formatNumber(Math.round(P.toPartners))}</b></span>
+      <span class="fmz-prod-chip">Pour l'alliance (${pctTxt(1 - P.pct)} %) : <b>${formatNumber(Math.round(P.toAlliance))}</b></span>
+    </div>`;
+    if (P.rawTaken < 0) {
+      h += `<div class="fmz-prod-warn">Leur TDC (${formatNumber(Math.round(P.ownTdc))}) dépasse la quantité saisie (${formatNumber(P.Q)}) : aucun TDC n'est pris, rien à livrer. Vérifie la quantité saisie.</div>`;
+    }
+    if (P.missing.length) {
+      h += `<div class="fmz-prod-warn">TDC encore inconnu : ${P.missing.map(esc).join(", ")}. Ouvre la page Membres pour l'ajouter : tant qu'il manque, le TDC pris est surestimé.</div>`;
+    }
+    if (P.items.length) {
+      h += `<div class="fmz-prod-wrap"><table class="fmz-prod-t fmz-prod-ot"><thead><tr>
+        <th>Joueur</th><th>TDC actuel</th><th>TDC moyen<br>(24 h)</th><th>Part de<br>leurs ${pctTxt(P.pct)} %</th><th>À recevoir<br>(24 h)</th><th>Reste (ordres<br>en cours)</th>
+        </tr></thead><tbody>`;
+      P.items.forEach((it) => {
+        const rest = convoyOrders
+          .filter((o) => o && o.status !== "done" && normalizePseudo(o.to) === it.key)
+          .reduce((t, o) => t + orderRemaining(o), 0);
+        h += `<tr>
+          <td><span class="fmz-prod-name">${fmzProfileLink(it.name)}${it.isLive ? " ✅" : ""}</span></td>
+          <td>${formatNumber(it.tdc)}</td>
+          <td>${formatNumber(Math.round(it.avgTdc))}</td>
+          <td>${pctTxt(it.share)} %${it.manual ? " ✏️" : ""}</td>
+          <td class="fmz-prod-v"><span class="fmz-prod-recv">${formatNumber(Math.round(it.amount))}</span></td>
+          <td>${rest > 0 ? formatNumber(rest) : "—"}</td>
+        </tr>`;
+      });
+      h += `</tbody></table></div>`;
+    }
+    h += `<div class="fmz-prod-note">TDC pris = quantité saisie − TDC moyen 24 h des partenaires (0 minimum), puis ×48. Leur part est prélevée sur la production des membres : elle est livrée par ceux qui donnent, avec les ordres de convois ci-dessous. Le reste est partagé selon les règles habituelles. ✏️ = répartition fixée à la main, sinon au prorata de leur TDC.</div></div>`;
+    return h;
+  }
+
   // Pseudo cliquable → page du joueur sur Fourmizzz
   function fmzProfileLink(name) {
     const n = String(name || "");
@@ -12349,6 +12481,21 @@
         <span style="opacity:.7">(${esc(autoTxt)})</span></div>`;
     });
     h += `</div><div class="fmz-prod-adm-row"><button type="button" data-prod-cfg="sh-save">Enregistrer les pourcentages</button> <button type="button" data-prod-cfg="sh-reset">Tout en automatique</button></div>`;
+    // Partenaires (Sage + bubu711) : quantité de TDC leur appartenant, part qui leur revient, répartition entre eux
+    const PTc = allianceCfg.partners || null;
+    const ptSplit = (PTc && PTc.split) || {};
+    h += `<div class="fmz-prod-adm-sub">🤝 Partenaires (${PROD_PARTNER_KEYS.map((k) => esc(nameOf(k))).join(" & ")})</div>`;
+    h += `<div class="fmz-prod-adm-empty">Quantité de TDC qui leur appartient. Le script en déduit leur TDC, multiplie par 48, et leur verse le pourcentage ci-dessous (le reste va à l'alliance). Quantité vide = fonction désactivée : ils redeviennent des joueurs normaux.</div>`;
+    h += `<div class="fmz-prod-adm-row"><span class="fmz-prod-adm-t">TDC leur appartenant</span>
+      <input type="text" inputmode="numeric" class="fmz-adm-pq" value="${PTc ? esc(String(PTc.Q)) : ""}" placeholder="ex. 1000000" style="width:120px"> cm²</div>`;
+    h += `<div class="fmz-prod-adm-row"><span class="fmz-prod-adm-t">Part pour eux</span>
+      <input type="number" class="fmz-adm-ppct" min="0" max="100" step="0.5" value="${PTc ? String(Math.round(PTc.pct * 1000) / 10) : "70"}"> %</div>`;
+    PROD_PARTNER_KEYS.forEach((k) => {
+      const v = ptSplit[k] !== undefined ? String(Math.round(Number(ptSplit[k]) * 1000) / 10) : "";
+      h += `<div class="fmz-prod-adm-row"><span class="fmz-prod-adm-t"><b>${esc(nameOf(k))}</b></span>
+        <input type="text" inputmode="decimal" class="fmz-adm-psplit" data-key="${esc(k)}" value="${esc(v)}" placeholder="auto" title="Vide = au prorata du TDC" style="width:72px"> % <span style="opacity:.7">de leur part (vide = au prorata du TDC)</span></div>`;
+    });
+    h += `<div class="fmz-prod-adm-row"><button type="button" data-prod-cfg="pt-save">Enregistrer les partenaires</button> <button type="button" data-prod-cfg="pt-off">Désactiver</button></div>`;
     const missing = names.filter((n) => !getPlayerCoordinates(n));
     if (missing.length) {
       h += `<div class="fmz-prod-adm-sub">📍 Coordonnées manquantes (l'import automatique n'a pas pu les lire)</div>`;
@@ -12369,7 +12516,7 @@
     setupProductionShareBox();
     const res = await postAllianceConfig(body);
     if (res && res.ok && res.data && (needKey || "coords") in res.data) prodCfgMsg = okMsg;
-    else if (res && res.ok) prodCfgMsg = needKey === "shares" ? "⚠️ Enregistré sur ton navigateur seulement : le Worker n'est pas à jour (op setShares), les autres joueurs ne verront pas ces pourcentages." : "⚠️ Le Worker n'est pas à jour : déploie le nouveau worker.js.";
+    else if (res && res.ok) prodCfgMsg = needKey === "shares" ? "⚠️ Enregistré sur ton navigateur seulement : le Worker n'est pas à jour (op setShares), les autres joueurs ne verront pas ces pourcentages." : needKey === "partners" ? "⚠️ Enregistré sur ton navigateur seulement : le Worker n'est pas à jour (op setPartners), les autres joueurs ne verront pas les partenaires." : "⚠️ Le Worker n'est pas à jour : déploie le nouveau worker.js.";
     else prodCfgMsg = "⚠️ " + ((res && res.error) || "Échec de l'enregistrement.");
     prodLastSig = "";
     setupProductionShareBox();
@@ -12387,6 +12534,35 @@
       return inp && inp.value !== "" && v >= 0 && v <= 90 ? v / 100 : null;
     };
     const idx = Number(el.getAttribute("data-i"));
+    if (act === "pt-save" || act === "pt-off") {
+      let partners = null;
+      if (act === "pt-save") {
+        const box = el.closest ? el.closest(".fmz-prod-adm") : null;
+        const num = (sel) => String((box && box.querySelector(sel) ? box.querySelector(sel).value : "") || "").replace(/[\s\u00a0\u202f]/g, "").replace(",", ".");
+        const qTxt = num(".fmz-adm-pq");
+        const q = qTxt === "" ? NaN : Math.floor(Number(qTxt));
+        if (!Number.isFinite(q) || q <= 0) return warn("Quantité de TDC invalide (nombre positif attendu).");
+        const pTxt = num(".fmz-adm-ppct");
+        const pv = pTxt === "" ? 70 : Number(pTxt);
+        if (!Number.isFinite(pv) || pv < 0 || pv > 100) return warn("Part pour les partenaires invalide (entre 0 et 100).");
+        const split = {};
+        let bad = "";
+        box && box.querySelectorAll(".fmz-adm-psplit").forEach((inp) => {
+          const t = String(inp.value || "").trim().replace(",", ".");
+          if (t === "") return;
+          const v = Number(t);
+          const k = inp.getAttribute("data-key");
+          if (!Number.isFinite(v) || v < 0 || v > 100) bad = k;
+          else if (k) split[k] = v / 100;
+        });
+        if (bad) return warn("Pourcentage invalide pour " + bad + " (entre 0 et 100).");
+        partners = sanitizePartners({ Q: q, pct: pv / 100, split });
+      }
+      allianceCfg = { colonies: allianceCfg.colonies, coords: allianceCfg.coords, shares: allianceCfg.shares, partners, enemies: allianceCfg.enemies || [] };
+      try { localStorage.setItem(ALLIANCE_CFG_KEY, JSON.stringify(allianceCfg)); } catch (e) {}
+      prodCfgSend({ op: "setPartners", partners }, act === "pt-off" ? "✅ Partenaires désactivés : Sage et bubu711 redeviennent des joueurs normaux." : "✅ Partenaires enregistrés (visibles par tous à la prochaine synchro).", "partners");
+      return;
+    }
     if (act === "sh-save" || act === "sh-reset") {
       let shares = null;
       if (act === "sh-save") {
@@ -12416,7 +12592,7 @@
         shares = sanitizeShares(raw);
       }
       // Appliqué tout de suite sur ce navigateur, puis envoyé au Worker pour les autres joueurs
-      allianceCfg = { colonies: allianceCfg.colonies, coords: allianceCfg.coords, shares, enemies: allianceCfg.enemies || [] };
+      allianceCfg = { colonies: allianceCfg.colonies, coords: allianceCfg.coords, shares, partners: allianceCfg.partners || null, enemies: allianceCfg.enemies || [] };
       try { localStorage.setItem(ALLIANCE_CFG_KEY, JSON.stringify(allianceCfg)); } catch (e) {}
       prodCfgSend({ op: "setShares", shares }, act === "sh-reset" ? "✅ Tous les joueurs repassent en calcul automatique." : "✅ Pourcentages enregistrés (visibles par tous à la prochaine synchro).", "shares");
       return;
@@ -12468,6 +12644,7 @@
       <span class="fmz-prod-chip">Joueurs : <b>${d.N}</b></span>
       <span class="fmz-prod-chip">TDC total : <b>${formatNumber(d.totalTdc)}</b></span>
       <span class="fmz-prod-chip">Moyenne ×48 (24 h) : <b>${formatNumber(Math.round(d.avg24))}</b></span>
+      ${d.partners ? `<span class="fmz-prod-chip">Moyenne à partager (après partenaires) : <b>${formatNumber(Math.round(d.shareBase))}</b></span>` : ""}
     </div>`;
     html += `<div class="fmz-prod-legend"><span>🟩 Au-dessus de la moyenne</span><span>🟥 En dessous de la moyenne</span></div>`;
 
@@ -12509,15 +12686,16 @@
       </tr>`;
     });
 
-    html += `<tr class="fmz-prod-sum"><td>Total (${d.N} joueurs)</td><td>${formatNumber(d.totalTdc)}</td><td>${formatNumber(Math.round(d.totalAvgTdc))}</td><td>${formatNumber(Math.round(d.total24))}</td><td>Σ = 0</td><td>${formatNumber(Math.round(d.total24))}</td><td>—</td><td>${formatNumber(Math.round(d.total24))}</td><td>Σ = 0</td></tr>`;
+    html += `<tr class="fmz-prod-sum"><td>Total (${d.N} joueurs)</td><td>${formatNumber(d.totalTdc)}</td><td>${formatNumber(Math.round(d.totalAvgTdc))}</td><td>${formatNumber(Math.round(d.total24))}</td><td>Σ = 0</td><td>${formatNumber(Math.round(d.total24))}</td><td>—</td><td>${formatNumber(Math.round(d.total24 - (d.partners ? d.partners.toPartners : 0)))}</td><td>${d.partners ? "Σ = +" + formatNumber(Math.round(d.partners.toPartners)) + " (partenaires)" : "Σ = 0"}</td></tr>`;
     html += `<tr class="fmz-prod-sum"><td>Moyenne</td><td>${formatNumber(Math.round(d.totalTdc / d.N))}</td><td>${formatNumber(Math.round(d.totalAvgTdc / d.N))}</td><td>${formatNumber(Math.round(d.avg24))}</td><td>—</td><td>${formatNumber(Math.round(d.avg24))}</td><td>—</td><td>—</td><td>—</td></tr>`;
     html += `</tbody></table></div>`;
 
     html += `<div class="fmz-prod-note">Tout est calculé sur 24 h : production = TDC moyen des 24 dernières heures (pondéré par la durée de chaque valeur) × 48, plafonné au nombre d'ouvrières quand il est connu (👷) · Moyenne = total ÷ nombre de joueurs.${d.partialHist ? `<br>Historique du TDC incomplet pour ${d.partialHist} joueur(s) : avant le premier relevé, leur TDC connu est supposé constant. Il se complète tout seul au fil des relevés.` : ""}<br>
       Part due : une recrue a droit à ${pctRec} % de la moyenne. ✏️ = pourcentage fixé à la main par DEADKAT. Les autres se partagent automatiquement le reste : un passeur a droit à ${pctOther} % de la moyenne, un chasseur à ${(d.roleCoef.C * 100).toFixed(1).replace(".", ",")} %, un grenier à ${(d.roleCoef.G * 100).toFixed(1).replace(".", ",")} %.${Math.abs(d.shareGap) > 0.005 ? `<br><b style="color:#fbbf24">⚠️ Les parts fixées ne totalisent pas 100 % de la moyenne (écart ${d.shareGap > 0 ? "+" : "−"}${Math.abs(d.shareGap).toFixed(2).replace(".", ",")} part) : le total des partages n'est pas nul. Baisse des pourcentages fixés ou laisse plus de joueurs en automatique.</b>` : ""}<br>
       Colonies : une colonie reverse ${d.colonyLinks.length ? "" : "(aucune détectée) "}une part de sa production à son parent${d.colonyLinks.length ? " (" + d.colonyLinks.map((c) => esc(c.colony) + " → " + esc(c.parent) + " " + prodFmtPct(c.pct * 100, false)).join(", ") + ")" : ""} ; le total de l'alliance ne change pas, seule la production nette de chacun change.<br>
-      Partage = production nette 24 h − part due : positif, le joueur donne ; négatif, il reçoit.${d.oldestAt ? `<br>Lecture la plus ancienne : ${esc(prodFmtAge(d.now - d.oldestAt))}. ✅ = TDC lu en direct sur cette page.` : ""}</div>`;
+      Partage = production nette 24 h − part due : positif, le joueur donne ; négatif, il reçoit.${d.partners ? `<br>Partenaires : leur part (${formatNumber(Math.round(d.partners.toPartners))}) est retirée de la production avant de calculer la moyenne à partager ; elle est livrée par les joueurs qui donnent (voir la carte « Partenaires » ci-dessous).` : ""}${d.oldestAt ? `<br>Lecture la plus ancienne : ${esc(prodFmtAge(d.now - d.oldestAt))}. ✅ = TDC lu en direct sur cette page.` : ""}</div>`;
 
+    html += buildProdPartnersHtml(d);
     html += buildProdAdminHtml(d);
     html += buildProdOrdersHtml(d);
 
@@ -12570,7 +12748,7 @@
     try { open = localStorage.getItem(PROD_OPEN_KEY) === "1"; } catch (e) {}
     const d = open ? collectProductionData() : null;
     const sig = open
-      ? JSON.stringify([3, prodOrdersMsg, convoyOrdersSig(d.now), Math.floor(Date.now() / 60000), d.rows.map((r) => [r.key, r.tdc, r.role]), d.unknown, getProdColonies(), allianceCfg.coords, allianceCfg.shares, prodCfgMsg, isConvoyAdmin()])
+      ? JSON.stringify([3, prodOrdersMsg, convoyOrdersSig(d.now), Math.floor(Date.now() / 60000), d.rows.map((r) => [r.key, r.tdc, r.role]), d.unknown, getProdColonies(), allianceCfg.coords, allianceCfg.shares, allianceCfg.partners, prodCfgMsg, isConvoyAdmin()])
       : "closed";
     if (sig === prodLastSig && wrap.firstChild) return;
     // Ne pas effacer un pourcentage en cours de saisie : on redessine dès que le champ perd le focus
