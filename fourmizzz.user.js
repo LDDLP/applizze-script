@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.15.0
+// @version      1.15.1
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.15.0";
+    return "1.14.7";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -11135,8 +11135,9 @@
             <span>${fmzIcon("target")}Ennemis</span>
             ${fmzPill(enemyAttackCount)}
           </button>
-          <button id="fmz-gb-pos-fab" class="fmz-gb-fab" type="button" title="Position">
-          <span>📍 Position</span>
+          <button id="fmz-gb-pos-fab" class="fmz-gb-fab position ${document.getElementById("fmz-pos-page") ? "active" : ""}" type="button" title="Position">
+          <span><svg class="fmz-ico" viewBox="0 0 24 24" fill="none" stroke="#c084fc" stroke-width="2" aria-hidden="true"><path d="M12 21s-7-6.2-7-11a7 7 0 0 1 14 0c0 4.800-7 11-7 11z"/><circle cx="12" cy="10" r="2.5"/></svg>Position</span>
+          ${fmzPill((readMembersAuth() || { names: [] }).names.length)}
         </button>
         <button id="fmz-gb-cv-fab" class="fmz-gb-fab convoy ${convoyOpen ? "active" : ""}" type="button" title="Convois">
             <span>${fmzIcon("truck")}Convois</span>
@@ -14526,23 +14527,58 @@
   function posMapHtml(list) {
     const pts = list.filter((p) => p.c);
     if (!pts.length) return "Aucune position connue.";
-    const xs = pts.map((p) => p.c.x), ys = pts.map((p) => p.c.y);
-    const x0 = Math.min(...xs) - 8, y0 = Math.min(...ys) - 8, w = Math.max(...xs) - x0 + 8, h = Math.max(...ys) - y0 + 8;
-    const k = Math.max(w, h) / 100;
     const hops = posHops(list);
-    const color = (g) => g === "C" ? "#f97316" : g[0] === "P" ? "#38bdf8" : g[0] === "G" ? "#facc15" : "#64748b";
-    let svg = `<svg viewBox="${x0} ${y0} ${w} ${h}" style="width:100%;background:#0f172a;border-radius:8px"><defs><marker id="fmz-pos-arr" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10z" fill="#4ade80"/></marker></defs>`;
-    hops.forEach((o) => { svg += `<line x1="${o.from.c.x}" y1="${o.from.c.y}" x2="${o.to.c.x}" y2="${o.to.c.y}" stroke="#4ade80" stroke-width="${0.4 * k}" marker-end="url(#fmz-pos-arr)"/>`; });
-    pts.forEach((p) => { svg += `<circle cx="${p.c.x}" cy="${p.c.y}" r="${1.3 * k}" fill="${color(p.grade)}"/><text x="${p.c.x}" y="${p.c.y - 2 * k}" font-size="${2.6 * k}" fill="#fff" text-anchor="middle">${esc(p.name)}${p.grade ? " " + p.grade : ""}</text>`; });
-    const rows = hops.map((o) => `<div>${esc(o.from.name)} (${o.from.grade}) → ${esc(o.to.name)} (${o.to.grade}) · ${o.t ? formatDuration(o.t.seconds) : "?"}</div>`).join("");
-    return svg + "</svg>" + (rows || "<div>Attribuez des grades pour voir les déplacements.</div>");
+    if (posState.follow === undefined) posState.follow = (hops[0] && hops[0].from.key) || "";
+    const path = [];
+    for (let k = posState.follow, h; k && (h = hops.find((o) => o.from.key === k)) && path.length < 30; k = h.to.key) path.push(h);
+    const shown = posState.follow ? path : hops;
+    const inPath = new Set();
+    path.forEach((o) => inPath.add(o.from.key).add(o.to.key));
+    const W = 360, H = 440;
+    const xs = pts.map((p) => p.c.x), ys = pts.map((p) => p.c.y);
+    const px = (p) => 28 + (p.c.x - Math.min(...xs)) / (Math.max(...xs) - Math.min(...xs) || 1) * (W - 56);
+    const py = (p) => 20 + (p.c.y - Math.min(...ys)) / (Math.max(...ys) - Math.min(...ys) || 1) * (H - 40);
+    const color = (g) => g === "C" ? "#fb923c" : g[0] === "P" ? "#38bdf8" : g[0] === "G" ? "#facc15" : "#64748b";
+    let svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;display:block;background:#0b1220;border-radius:10px"><defs><marker id="fmz-pos-arr" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0L10 5L0 10z" fill="#4ade80"/></marker></defs>`;
+    shown.forEach((o) => {
+      const x1 = px(o.from), y1 = py(o.from), dx = px(o.to) - x1, dy = py(o.to) - y1, d = Math.hypot(dx, dy) || 1, r = Math.min(9, d / 3) / d;
+      svg += `<line x1="${x1 + dx * r}" y1="${y1 + dy * r}" x2="${x1 + dx * (1 - r)}" y2="${y1 + dy * (1 - r)}" stroke="#4ade80" stroke-width="${posState.follow ? 2.500 : 1}" opacity="${posState.follow ? 1 : 0.45}" marker-end="url(#fmz-pos-arr)"/>`;
+    });
+    const boxes = pts.map((p) => [px(p) - 7, py(p) - 7, 14, 14]);
+    const free = (b) => b[0] >= 0 && b[0] + b[2] <= W && b[1] >= 0 && b[1] + b[3] <= H && !boxes.some((q) => b[0] < q[0] + q[2] && q[0] < b[0] + b[2] && b[1] < q[1] + q[3] && q[1] < b[1] + b[3]);
+    let labels = "";
+    pts.slice().sort((a, b) => inPath.has(b.key) - inPath.has(a.key)).forEach((p) => {
+      const x = px(p), y = py(p), on = !posState.follow || inPath.has(p.key);
+      svg += `<circle cx="${x}" cy="${y}" r="${on ? 6 : 4}" fill="${color(p.grade)}" opacity="${on ? 1 : 0.35}" data-pos-follow="${esc(p.key)}"/>`;
+      if (!on) return; // les autres joueurs restent en points discrets
+      const t = p.name.length > 11 ? p.name.slice(0, 10) + "…" : p.name, w = t.length * 6;
+      const spots = [[x - w / 2, y - 20], [x - w / 2, y + 8], [x + 9, y - 6], [x - w - 9, y - 6], [x - w / 2, y - 33], [x - w / 2, y + 21]];
+      const at = spots.find((c) => free([c[0], c[1], w, 12])) || spots[0];
+      boxes.push([at[0], at[1], w, 12]);
+      labels += `<text x="${at[0] + w / 2}" y="${at[1] + 10}" font-size="11" fill="#fff" stroke="#0b1220" stroke-width="3" paint-order="stroke" text-anchor="middle">${esc(t)}</text>`;
+    });
+    if (posState.follow) path.forEach((o, i) => {
+      const x = (px(o.from) + px(o.to)) / 2, y = (py(o.from) + py(o.to)) / 2;
+      svg += `<circle cx="${x}" cy="${y}" r="8" fill="#166534"/><text x="${x}" y="${y + 4}" font-size="10" fill="#fff" text-anchor="middle">${i + 1}</text>`;
+    });
+    const total = path.reduce((t, o) => t + (o.t ? o.t.seconds : 0), 0);
+    const pick = `Suivre le TDC de <select data-pos-trip="follow"><option value="">Tout le monde</option>${pts.map((p) => `<option value="${esc(p.key)}" ${p.key === posState.follow ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select>`;
+    const legend = ["C:Chasseurs", "P:Passeurs", "G:Greniers"].map((l) => `<span style="color:${color(l[0])}">● ${l.slice(2)}</span>`).join(" &nbsp; ");
+    const steps = !posState.follow ? "<p>Touchez un joueur pour suivre son TDC.</p>"
+      : path.length ? path.map((o, i) => `<div style="padding:4px 0">${i + 1}. <b>${esc(o.from.name)}</b> ${o.from.grade} → <b>${esc(o.to.name)}</b> ${o.to.grade} · ${o.t ? formatDuration(o.t.seconds) : "?"}</div>`).join("") + `<p>Total des trajets : <b>${formatDuration(total)}</b></p>`
+      : "<p>Aucun déplacement : donnez-lui un grade.</p>";
+    return `<p>${pick}</p><p>${legend}</p>${svg}${labels}</svg>${steps}`;
   }
+
   function renderPositionPage() {
     let el = document.getElementById("fmz-pos-page");
     if (!el) {
       el = document.createElement("div");
       el.id = "fmz-pos-page";
-      el.style.cssText = "position:fixed;inset:0;z-index:2147483647;overflow:auto;background:#111827;color:#e5e7eb;padding:12px;font:13px/1.5 sans-serif";
+      el.className = "fmz-gb-card";
+      const dock = document.querySelector("#fmz-gb-root > .fmz-gb-dock:last-child");
+      const bottom = dock ? Math.max(0, window.innerHeight - dock.getBoundingClientRect().top) : 70;
+      el.style.cssText = `position:fixed;left:8px;right:8px;bottom:${bottom + 6}px;max-width:520px;margin-left:auto;max-height:calc(100vh - ${bottom + 70}px);overflow:auto;z-index:10001;font:12px/1.5 system-ui,sans-serif;color:#e2e8f0`;
       el.addEventListener("change", onPositionChange);
       document.body.appendChild(el);
     }
@@ -14551,10 +14587,10 @@
     const rows = list.map((p) => `<tr><td>${esc(p.name)}${p.enemy ? " 🎯" : ""}</td><td>${p.c ? p.c.x + ", " + p.c.y : "?"}</td>
       <td><input type="number" min="0" max="100" data-pos-va="${esc(p.key)}" value="${p.va != null ? p.va : ""}" ${p.known != null ? "disabled" : ""} style="width:48px"></td>
       <td><select data-pos-grade="${esc(p.key)}">${["", ...POS_GRADES].map((g) => `<option value="${g}" ${g === p.grade ? "selected" : ""}>${g || "—"}</option>`).join("")}</select></td></tr>`).join("");
-    el.innerHTML = `<button type="button" data-pos-close style="float:right">Fermer ✕</button><h3>📍 Position</h3>
+    el.innerHTML = `<div class="fmz-gb-head"><b>📍 Position</b><div class="fmz-gb-head-actions">${discordHeadBtnHtml()}<button type="button" class="fmz-gb-btn" data-pos-close>Réduire ▾</button></div></div>
       <h4>Calculer un trajet</h4>TDC de <select data-pos-trip="from">${opts(posState.from)}</select> vers <select data-pos-trip="to">${opts(posState.to)}</select><p>${posTripHtml(list)}</p>
-      <h4>Joueurs</h4><table style="width:100%;border-collapse:collapse;text-align:left"><tr><th>Pseudo</th><th>x, y</th><th>VA</th><th>Grade test</th></tr>${rows}</table>
-      <h4>Carte de test</h4><button type="button" data-pos-reset>Reprendre les grades réels</button>${posMapHtml(list)}`;
+      <h4>Carte de test</h4><button type="button" class="fmz-gb-btn" data-pos-reset>Reprendre les grades réels</button>${posMapHtml(list)}
+      <h4>Joueurs</h4><table style="width:100%;border-collapse:collapse;text-align:left"><tr><th>Pseudo</th><th>x, y</th><th>VA</th><th>Grade test</th></tr>${rows}</table>`;
     el.scrollTop = scroll;
   }
   function onPositionChange(e) {
@@ -14572,9 +14608,25 @@
   document.addEventListener("click", (e) => {
     const t = e.target && e.target.closest ? e.target : null;
     if (!t) return;
-    if (t.closest("#fmz-gb-pos-fab")) { e.preventDefault(); e.stopPropagation(); renderPositionPage(); }
-    else if (t.closest("[data-pos-close]")) document.getElementById("fmz-pos-page").remove();
+    const close = () => {
+      const el = document.getElementById("fmz-pos-page");
+      if (el) el.remove();
+      const fab = document.getElementById("fmz-gb-pos-fab");
+      if (fab) fab.classList.remove("active");
+    };
+    const dot = t.closest("[data-pos-follow]");
+    if (t.closest("#fmz-gb-pos-fab")) {
+      e.preventDefault(); e.stopPropagation();
+      if (document.getElementById("fmz-pos-page")) return close();
+      [setEnemiesBubbleOpen, setPlayersBubbleOpen, setStatsBubbleOpen, setGlobalBubbleOpen, setConvoyBubbleOpen, setAllianceBubbleOpen].forEach((f) => f(false));
+      renderGlobalBubble(true);
+      renderPositionPage();
+      const fab = document.getElementById("fmz-gb-pos-fab");
+      if (fab) fab.classList.add("active");
+    }
+    else if (t.closest("[data-pos-close]") || t.closest("#fmz-gb-root .fmz-gb-dock .fmz-gb-fab")) close();
     else if (t.closest("[data-pos-reset]")) { posState.grades = {}; renderPositionPage(); }
+    else if (dot) { posState.follow = dot.getAttribute("data-pos-follow"); renderPositionPage(); }
   }, true);
 
   boot();
