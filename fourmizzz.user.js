@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.15.3
+// @version      1.16.0
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.15.3";
+    return "1.14.7";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -14528,10 +14528,11 @@
     const pts = list.filter((p) => p.c);
     if (!pts.length) return "Aucune position connue.";
     const hops = posHops(list);
-    if (posState.follow === undefined) posState.follow = (hops[0] && hops[0].from.key) || "";
+    if (posState.follow === undefined) posState.follow = "";
+    const hunters = pts.filter((p) => p.grade === "C");
     const path = [];
     for (let k = posState.follow, h; k && (h = hops.find((o) => o.from.key === k)) && path.length < 30; k = h.to.key) path.push(h);
-    const shown = posState.follow ? path : hops;
+    const shown = posState.follow ? path : [...new Set(hunters.flatMap((h) => posRoute(hops, h.key)))];
     const inPath = new Set();
     path.forEach((o) => inPath.add(o.from.key).add(o.to.key));
     const W = 360, H = 440;
@@ -14542,7 +14543,7 @@
     let svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;display:block;background:#0b1220;border-radius:10px"><defs><marker id="fmz-pos-arr" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0L10 5L0 10z" fill="#4ade80"/></marker></defs>`;
     shown.forEach((o) => {
       const x1 = px(o.from), y1 = py(o.from), dx = px(o.to) - x1, dy = py(o.to) - y1, d = Math.hypot(dx, dy) || 1, r = Math.min(9, d / 3) / d;
-      svg += `<line x1="${x1 + dx * r}" y1="${y1 + dy * r}" x2="${x1 + dx * (1 - r)}" y2="${y1 + dy * (1 - r)}" stroke="#4ade80" stroke-width="${posState.follow ? 2.500 : 1}" opacity="${posState.follow ? 1 : 0.45}" marker-end="url(#fmz-pos-arr)"/>`;
+      svg += `<line x1="${x1 + dx * r}" y1="${y1 + dy * r}" x2="${x1 + dx * (1 - r)}" y2="${y1 + dy * (1 - r)}" stroke="#4ade80" stroke-width="${posState.follow ? 2.5 : 1.5}" opacity="${posState.follow ? 1 : 0.8}" marker-end="url(#fmz-pos-arr)"/>`;
     });
     const boxes = pts.map((p) => [px(p) - 7, py(p) - 7, 14, 14]);
     const free = (b) => b[0] >= 0 && b[0] + b[2] <= W && b[1] >= 0 && b[1] + b[3] <= H && !boxes.some((q) => b[0] < q[0] + q[2] && q[0] < b[0] + b[2] && b[1] < q[1] + q[3] && q[1] < b[1] + b[3]);
@@ -14562,65 +14563,97 @@
       svg += `<circle cx="${x}" cy="${y}" r="8" fill="#166534"/><text x="${x}" y="${y + 4}" font-size="10" fill="#fff" text-anchor="middle">${i + 1}</text>`;
     });
     const total = path.reduce((t, o) => t + (o.t ? o.t.seconds : 0), 0);
-    const pick = `Suivre le TDC de <select data-pos-trip="follow"><option value="">Tout le monde</option>${pts.map((p) => `<option value="${esc(p.key)}" ${p.key === posState.follow ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select>`;
+    const pick = `<span class="fmz-gb-lbl">Suivre le TDC de</span><select class="fmz-gb-inp" data-pos-trip="follow"><option value="">Tous les chasseurs</option>${pts.map((p) => `<option value="${esc(p.key)}" ${p.key === posState.follow ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select>`;
     const legend = ["C:Chasseurs", "P:Passeurs", "G:Greniers"].map((l) => `<span style="color:${color(l[0])}">● ${l.slice(2)}</span>`).join(" &nbsp; ");
-    const steps = !posState.follow ? "<p>Touchez un joueur pour suivre son TDC.</p>"
-      : path.length ? path.map((o, i) => `<div style="padding:4px 0">${i + 1}. <b>${esc(o.from.name)}</b> ${o.from.grade} → <b>${esc(o.to.name)}</b> ${o.to.grade} · ${o.t ? formatDuration(o.t.seconds) : "?"}</div>`).join("") + `<p>Total des trajets : <b>${formatDuration(total)}</b></p>`
+    const steps = !posState.follow ? hunters.map((h) => { const r = posRoute(hops, h.key); return `<div class="fmz-gb-row"><div class="fmz-gb-row-top"><b>${esc(h.name)}</b><span class="fmz-gb-cd">${formatDuration(posTotal(r))}</span></div><div class="fmz-gb-sub" style="white-space:normal">${esc([h.name, ...r.map((o) => o.to.name)].join(" → "))}</div></div>`; }).join("")
+      : path.length ? path.map((o, i) => `<div class="fmz-gb-row">${i + 1}. <b>${esc(o.from.name)}</b> ${o.from.grade} → <b>${esc(o.to.name)}</b> ${o.to.grade} · ${o.t ? formatDuration(o.t.seconds) : "?"}</div>`).join("") + `<p>Total des trajets : <b>${formatDuration(total)}</b></p>`
       : "<p>Aucun déplacement : donnez-lui un grade.</p>";
-    return `<p>${pick}</p><p>${legend}</p>${svg}${labels}</svg>${steps}`;
+    return `<div>${pick}</div><div class="fmz-gb-hint" style="margin-top:6px">${legend}</div>${svg}${labels}</svg>${steps}`;
   }
 
-  // Garde chasseurs et greniers, cherche l'ordre des passeurs au total de trajet le plus court (calcul exact).
+  // Trajet complet du TDC d'un joueur en suivant les grades.
+  function posRoute(hops, key) {
+    const path = [];
+    for (let k = key, h; (h = hops.find((o) => o.from.key === k)) && path.length < 30; k = h.to.key) path.push(h);
+    return path;
+  }
+  const posTotal = (path) => path.reduce((t, o) => t + (o.t ? o.t.seconds : 0), 0);
+
+  // Répartit les passeurs par rang (plusieurs au même rang possible) : total le plus court pour TOUS les chasseurs,
+  // chaque passeur devant recevoir le TDC de quelqu'un. Recherche par recuit simulé (hasard à graine fixe).
+  function posSolve(hunters, pass, ends, tail) {
+    const n = pass.length, dist = (a, b) => Math.hypot(a.c.x - b.c.x, a.c.y - b.c.y);
+    const sec = (a, b) => { const t = posTravel(a, b); return t ? t.seconds : 1e12; };
+    const H = n + ends.length, nodes = [...pass, ...ends, ...hunters], all = [...pass, ...ends];
+    const D = nodes.map((a) => all.map((b) => dist(a, b))), T = nodes.map((a) => all.map((b) => sec(a, b)));
+    const endIdx = ends.map((_, i) => n + i);
+    const near = (i, group) => group.reduce((best, j) => (D[i][j] < D[i][best] ? j : best), group[0]);
+    const cost = (lv) => {
+      const groups = [];
+      lv.forEach((l, i) => (groups[l] = groups[l] || []).push(i));
+      const next = [], used = new Set();
+      hunters.forEach((_, h) => { next[H + h] = near(H + h, groups[0]); used.add(next[H + h]); });
+      for (let l = 0; l < groups.length; l++) for (const i of groups[l]) {
+        const g = l + 1 < groups.length ? groups[l + 1] : endIdx;
+        if (g.length) { next[i] = near(i, g); used.add(next[i]); }
+      }
+      if (pass.some((_, i) => !used.has(i))) return Infinity; // un passeur ne recevrait rien
+      let sum = 0;
+      hunters.forEach((_, h) => {
+        let i = H + h;
+        while (next[i] !== undefined) { sum += T[i][next[i]]; i = next[i]; }
+        if (i >= n && i < n + ends.length) sum += tail[i - n];
+      });
+      return sum;
+    };
+    const pack = (lv) => { const used = [...new Set(lv)].sort((a, b) => a - b); return lv.map((l) => used.indexOf(l)); };
+    let seed = 7;
+    const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    // Départ : une file unique, du plus proche au plus proche à partir du premier chasseur
+    const start = [], left = new Set(pass.map((_, i) => i));
+    for (let at = H, l = 0; left.size; l++) { at = near(at, [...left]); left.delete(at); start[at] = l; }
+    let best = start, bestCost = cost(start);
+    for (let r = 0; r < 8; r++) {
+      let cur = best, c = bestCost, temp = bestCost * 0.08;
+      for (let k = 0; k < 20000; k++, temp *= 0.9995) {
+        const lv = cur.slice(), i = Math.floor(rnd() * n), move = rnd();
+        if (move < 0.4) lv[i] = lv[Math.floor(rnd() * n)];
+        else if (move < 0.6) lv[i] = Math.floor(rnd() * (n + 1)) - 0.5;
+        else { const j = Math.floor(rnd() * n); [lv[i], lv[j]] = [lv[j], lv[i]]; }
+        const next = pack(lv), v = cost(next);
+        if (v < c || (v < Infinity && rnd() < Math.exp((c - v) / temp))) { cur = next; c = v; }
+        if (c < bestCost) { best = cur; bestCost = c; }
+      }
+    }
+    return best;
+  }
+
   function posOptimize() {
     const list = posPlayers();
     const hunters = list.filter((p) => p.c && p.grade === "C");
-    const start = hunters.find((p) => p.key === posState.follow) || hunters[0];
     const all = list.filter((p) => /^P\d/.test(p.grade));
     const pass = all.filter((p) => p.c), n = pass.length;
-    if (!start || !n) return "Il faut au moins un chasseur et un passeur avec une position connue.";
-    if (n > 11) return `${n} passeurs pour 11 grades (P11 à P1) : retirez-en avant d'optimiser.`;
+    if (!hunters.length || !n) return "Il faut au moins un chasseur et un passeur avec une position connue.";
+    if (n > 11) return `${n} passeurs : l'optimisation est limitée à 11.`;
     let ends = [];
     for (const g of POS_GRADES.filter((x) => x[0] === "G")) {
       ends = list.filter((p) => p.c && p.grade === g);
       if (ends.length) break;
     }
-    const sec = (a, b) => { const t = posTravel(a, b); return t ? t.seconds : 1e12; };
-    const dist = (a, b) => Math.hypot(a.c.x - b.c.x, a.c.y - b.c.y);
-    const last = (p) => ends.length ? sec(p, ends.slice().sort((a, b) => dist(p, a) - dist(p, b))[0]) : 0;
-    // Programmation dynamique : best[ensemble de passeurs visités][dernier passeur]
-    const best = Array.from({ length: 1 << n }, () => Array(n).fill(Infinity));
-    const prev = Array.from({ length: 1 << n }, () => Array(n).fill(-1));
-    pass.forEach((p, i) => { best[1 << i][i] = sec(start, p); });
-    for (let m = 1; m < 1 << n; m++) for (let i = 0; i < n; i++) {
-      if (best[m][i] === Infinity) continue;
-      for (let j = 0; j < n; j++) {
-        if (m & (1 << j)) continue;
-        const v = best[m][i] + sec(pass[i], pass[j]), k = m | (1 << j);
-        if (v < best[k][j]) { best[k][j] = v; prev[k][j] = i; }
-      }
-    }
-    const full = (1 << n) - 1;
-    let i = 0;
-    for (let j = 1; j < n; j++) if (best[full][j] + last(pass[j]) < best[full][i] + last(pass[i])) i = j;
-    const order = [];
-    for (let m = full; i >= 0;) { order.unshift(pass[i]); const p = prev[m][i]; m ^= 1 << i; i = p; }
-    const total = () => {
-      const hops = posHops(posPlayers());
-      let sum = 0;
-      for (let k = start.key, h, c = 0; (h = hops.find((o) => o.from.key === k)) && c < 30; k = h.to.key, c++) sum += h.t ? h.t.seconds : 0;
-      return sum;
-    };
-    const before = total();
-    // On réutilise les numéros actuels ; en cas de doublon, on renumérote de Pn à P1.
-    let grades = POS_GRADES.filter((g) => pass.some((p) => p.grade === g));
-    if (grades.length !== n) grades = POS_GRADES.slice(POS_GRADES.indexOf("P1") - n + 1, POS_GRADES.indexOf("P1") + 1);
-    order.forEach((p, k) => { posState.grades[p.key] = grades[k]; });
-    posState.follow = start.key;
-    const noVa = [...order, ...ends].filter((p) => p.va == null).map((p) => p.name);
+    const beforeHops = posHops(list);
+    const tail = ends.map((p) => posTotal(posRoute(beforeHops, p.key)));
+    const before = hunters.map((h) => posTotal(posRoute(beforeHops, h.key)));
+    const lv = posSolve(hunters, pass, ends, tail), levels = Math.max(...lv) + 1;
+    pass.forEach((p, i) => { posState.grades[p.key] = "P" + (levels - lv[i]); });
+    posState.follow = "";
+    const afterHops = posHops(posPlayers());
+    const rows = hunters.map((h, i) => `<div class="fmz-gb-row"><div class="fmz-gb-row-top"><b>${esc(h.name)}</b><span>${formatDuration(before[i])} → <b class="fmz-gb-cd">${formatDuration(posTotal(posRoute(afterHops, h.key)))}</b></span></div></div>`).join("");
+    const ranks = Array.from({ length: levels }, (_, l) => `<div class="fmz-gb-row"><b>P${levels - l}</b> : ${esc(pass.filter((_, i) => lv[i] === l).map((p) => p.name).join(", "))}</div>`).join("");
+    const noVa = [...pass, ...ends].filter((p) => p.va == null).map((p) => p.name);
     const lost = all.filter((p) => !p.c).map((p) => p.name);
-    return `Chaîne optimisée depuis <b>${esc(start.name)}</b> : ${formatDuration(before)} → <b>${formatDuration(total())}</b> (${n} passeurs). Test seulement, les grades du jeu ne changent pas.`
-      + (noVa.length ? `<br>VA inconnue, comptée à 0 : ${esc(noVa.join(", "))}.` : "")
-      + (lost.length ? `<br>Position inconnue, non inclus : ${esc(lost.join(", "))}.` : "");
+    return `${rows}<div class="fmz-gb-lbl">Rangs proposés (test, le jeu ne change pas)</div>${ranks}`
+      + (noVa.length ? `<div class="fmz-gb-hint">VA inconnue, comptée à 0 : ${esc(noVa.join(", "))}.</div>` : "")
+      + (lost.length ? `<div class="fmz-gb-hint">Position inconnue, non inclus : ${esc(lost.join(", "))}.</div>` : "");
   }
 
   function renderPositionPage() {
@@ -14638,12 +14671,14 @@
     const scroll = el.scrollTop, list = posPlayers();
     const opts = (sel) => `<option value="">—</option>` + list.map((p) => `<option value="${esc(p.key)}" ${p.key === sel ? "selected" : ""}>${esc(p.name)}</option>`).join("");
     const rows = list.map((p) => `<tr><td>${esc(p.name)}${p.enemy ? " 🎯" : ""}</td><td>${p.c ? p.c.x + ", " + p.c.y : "?"}</td>
-      <td><input type="number" min="0" max="100" data-pos-va="${esc(p.key)}" value="${p.va != null ? p.va : ""}" ${p.known != null ? "disabled" : ""} style="width:48px"></td>
-      <td><select data-pos-grade="${esc(p.key)}">${["", ...POS_GRADES].map((g) => `<option value="${g}" ${g === p.grade ? "selected" : ""}>${g || "—"}</option>`).join("")}</select></td></tr>`).join("");
-    el.innerHTML = `<style>#fmz-pos-page .fmz-gb-head-actions{gap:10px;align-items:stretch}#fmz-pos-page .fmz-pos-actions{display:flex;flex-wrap:wrap;gap:10px;margin:8px 0 12px}#fmz-pos-page .fmz-pos-actions button,#fmz-pos-page .fmz-gb-head-actions button{min-height:36px;margin:0}</style><div class="fmz-gb-head"><b>📍 Position</b><div class="fmz-gb-head-actions">${discordHeadBtnHtml()}<button type="button" class="fmz-gb-btn" data-pos-close>Réduire ▾</button></div></div>
-      <h4>Calculer un trajet</h4>TDC de <select data-pos-trip="from">${opts(posState.from)}</select> vers <select data-pos-trip="to">${opts(posState.to)}</select><p>${posTripHtml(list)}</p>
-      <h4>Carte de test</h4><div class="fmz-pos-actions"><button type="button" class="fmz-gb-btn" data-pos-optimize>Optimiser la chaîne TDC</button><button type="button" class="fmz-gb-btn" data-pos-reset>Reprendre les grades réels</button></div>${posState.note ? `<p>${posState.note}</p>` : ""}${posMapHtml(list)}
-      <h4>Joueurs</h4><table style="width:100%;border-collapse:collapse;text-align:left"><tr><th>Pseudo</th><th>x, y</th><th>VA</th><th>Grade test</th></tr>${rows}</table>`;
+      <td><input type="number" min="0" max="100" class="fmz-gb-inp" data-pos-va="${esc(p.key)}" value="${p.va != null ? p.va : ""}" ${p.known != null ? "disabled" : ""} style="width:56px"></td>
+      <td><select class="fmz-gb-inp" data-pos-grade="${esc(p.key)}">${["", ...POS_GRADES].map((g) => `<option value="${g}" ${g === p.grade ? "selected" : ""}>${g || "—"}</option>`).join("")}</select></td></tr>`).join("");
+    const sec = (title, body, cls) => `<div class="fmz-gb-sec ${cls}"><div class="fmz-gb-sec-title" style="cursor:default;margin-bottom:6px">${title}</div>${body}</div>`;
+    el.innerHTML = `<style>#fmz-pos-page *{box-sizing:border-box}#fmz-pos-page .fmz-pos-two{display:flex;gap:8px}#fmz-pos-page .fmz-pos-two>*{flex:1;min-width:0}#fmz-pos-page .fmz-pos-two button{min-height:36px}#fmz-pos-page td,#fmz-pos-page th{padding:3px 4px;border-top:1px solid rgba(148,163,184,.12)}</style><div class="fmz-gb-head"><b>📍 Position</b><div class="fmz-gb-head-actions">${discordHeadBtnHtml()}<button type="button" class="fmz-gb-btn" data-pos-close>Réduire ▾</button></div></div>`
+      + sec("🧭 Calculer un trajet", `<div class="fmz-pos-two"><label class="fmz-gb-lbl">TDC de<select class="fmz-gb-inp" data-pos-trip="from">${opts(posState.from)}</select></label><label class="fmz-gb-lbl">vers<select class="fmz-gb-inp" data-pos-trip="to">${opts(posState.to)}</select></label></div><div class="fmz-gb-sub" style="margin-top:6px;white-space:normal">${posTripHtml(list)}</div>`, "out")
+      + sec("⚡ Optimisation", `<div class="fmz-pos-two"><button type="button" class="fmz-gb-btn primary" data-pos-optimize>Optimiser la chaîne TDC</button><button type="button" class="fmz-gb-btn" data-pos-reset>Grades réels</button></div>${posState.note || ""}`, "in")
+      + sec("🗺️ Carte de test", posMapHtml(list), "hunt")
+      + sec("👥 Joueurs", `<table style="width:100%;border-collapse:collapse;text-align:left"><tr><th>Pseudo</th><th>x, y</th><th>VA</th><th>Grade test</th></tr>${rows}</table>`, "");
     el.scrollTop = scroll;
   }
   function onPositionChange(e) {
