@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.16.0
+// @version      1.16.1
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.16.0";
+    return "1.14.7";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -1074,7 +1074,7 @@
 
   function readPageTextWithoutOwnUi() {
     const hidden = [];
-    document.querySelectorAll("#fmz-gb-root, #fmz-gb-left-dock, #fmz-armee-badge-wrap, #fmz-celebration-layer").forEach((el) => {
+    document.querySelectorAll("#fmz-gb-root, #fmz-gb-left-dock, #fmz-armee-badge-wrap, #fmz-celebration-layer, .fmz-bld-prev, .fmz-bld-arrow").forEach((el) => {
       hidden.push([el, el.style.visibility]);
       el.style.visibility = "hidden";
     });
@@ -14320,6 +14320,256 @@
 
   let commerceCalibBound = false;
 
+  // ===== Page Construction / Laboratoire : petite flèche « 5 prochains niveaux et leur prix » =====
+  // Chaque niveau coûte 2 × le précédent (coût du niveau n = c1 × 2^(n−1)), sauf la Champignonnière (table ci-dessous).
+  // Le jeu affiche le prix du niveau suivant celui déjà atteint ou en construction : niveau T+1, T étant le niveau visé.
+  const BLD_PREV_COUNT = 5;
+  const BLD_RES_LABEL = { ouv: "👷 Ouvrières", nou: "🍎 Nourriture", mat: "🪵 Matériaux" };
+  const BLD_RES_ORDER = ["ouv", "nou", "mat"];
+  // Coût du niveau 1 de chaque élément dont la base est connue (table Toolzzz, recoupée avec les prix affichés en jeu)
+  const BLD_COST_BASE = {
+    "Entrepôt de Matériaux": { mat: 600 },
+    "Entrepôt de Nourriture": { mat: 600 },
+    "Couveuse": { mat: 600 },
+    "Solarium": { mat: 2000 },
+    "Laboratoire": { mat: 1400 },
+    "Salle d'analyse": { mat: 1400 },
+    "Salle de combat": { mat: 300 },
+    "Caserne": { mat: 800 },
+    "Dôme": { mat: 3500 },
+    "Loge Impériale": { mat: 5000 },
+    "Technique de ponte": { nou: 120, mat: 120 },
+    "Architecture": { nou: 100, mat: 200 },
+    "Armes": { ouv: 80, nou: 300, mat: 200 },
+    "Bouclier Thoracique": { ouv: 80, nou: 200, mat: 300 },
+    "Communication avec les animaux": { ouv: 80, nou: 200, mat: 500 },
+    "Vitesse de chasse": { ouv: 50, nou: 4000, mat: 2500 }
+  };
+  // Base inconnue : on part du prix lu sur la page (ressources dans l'ordre affiché par le jeu) et on double à chaque niveau
+  const BLD_COST_ANCHOR_RES = {
+    "Etable à cochenilles": ["mat"],
+    "Etable à pucerons": ["mat"],
+    "Vitesse d'attaque": ["nou", "mat"],
+    "Génétique": ["ouv", "nou", "mat"],
+    "Acide": ["ouv", "nou", "mat"],
+    "Poison": ["ouv", "nou", "mat"]
+  };
+  const BLD_APPROX = ["Vitesse de chasse"];
+  // Champignonnière : matériaux pour passer du niveau n−1 au niveau n (index = n, niveaux 1 à 50)
+  const BLD_CHAMPI_COST = [0, 90, 167, 308, 570, 1054, 1950, 3608, 6675, 12349, 22845, 42263, 78186, 144645, 267593,
+    495047, 915838, 1694299, 3134454, 5798740, 10727669, 19846187, 36715446, 67923575, 125658613, 232468435,
+    430066604, 795623217, 1471902952, 2723020461, 5037587853, 9319537529, 17241144428, 31896117192, 59007816806,
+    109164461090, 201954253017, 373615368082, 691188430952, 1278698597261, 2365592404933, 4376345949127,
+    8096240005884, 14978044010886, 27709381420139, 51262355627257, 94835357910425, 175445412134287,
+    324574012448431, 600461923029597, 1110854557604754];
+
+  // Coût (par ressource) pour passer au niveau n d'un élément dont la base est connue ; null sinon
+  function bldCostAt(name, n) {
+    if (!Number.isFinite(n) || n < 1) return null;
+    if (name === "Champignonnière") return BLD_CHAMPI_COST[n] ? { mat: BLD_CHAMPI_COST[n] } : null;
+    const base = BLD_COST_BASE[name];
+    if (!base) return null;
+    const out = {};
+    Object.keys(base).forEach((r) => { out[r] = base[r] * Math.pow(2, n - 1); });
+    return out;
+  }
+
+  // Nombres du type coût dans un texte (« 36 715 445 », « 157286400 »), dans l'ordre de lecture
+  function bldParseCostNumbers(text) {
+    const out = [];
+    const re = /\d{1,3}(?:[\s\u00a0\u202f]\d{3})+|\d{3,}/g;
+    let m;
+    while ((m = re.exec(String(text || "")))) {
+      const v = parseInt(m[0].replace(/[\s\u00a0\u202f]/g, ""), 10);
+      if (Number.isFinite(v)) out.push(v);
+    }
+    return out;
+  }
+
+  // Détermine comment calculer les prix d'un élément : { res, at(n), approx, note } ou { error }
+  // T = niveau visé (atteint ou en construction) ; nums = nombres lus dans le bloc de l'élément sur la page
+  function bldResolveCosts(name, T, nums) {
+    const next = T + 1;
+    const big = (nums || []).filter((v) => v >= 100);
+    const first = bldCostAt(name, next);
+    if (first) {
+      const res = BLD_RES_ORDER.filter((r) => first[r] != null);
+      const matches = res.every((r) => big.some((v) => Math.abs(v - first[r]) <= Math.max(2, first[r] * 0.001)));
+      if (matches || !big.length) {
+        return { res, at: (n) => bldCostAt(name, n), approx: BLD_APPROX.includes(name), note: "" };
+      }
+      if (big.length >= res.length) {
+        const vals = big.slice(-res.length);
+        const anchor = {};
+        res.forEach((r, i) => { anchor[r] = vals[i]; });
+        return {
+          res,
+          at: (n) => { const o = {}; res.forEach((r) => { o[r] = anchor[r] * Math.pow(2, n - next); }); return o; },
+          approx: true,
+          note: "Le prix lu sur la page ne correspond pas à la table : estimation à partir du prix affiché."
+        };
+      }
+      return { res, at: (n) => bldCostAt(name, n), approx: true, note: "Prix non vérifié avec la page." };
+    }
+    const aRes = BLD_COST_ANCHOR_RES[name];
+    if (!aRes) return { error: "Prix non disponible pour cet élément." };
+    if (big.length < aRes.length) return { error: "Prix non lisible sur la page (élément bloqué ?)." };
+    const vals = big.slice(-aRes.length);
+    const anchor = {};
+    aRes.forEach((r, i) => { anchor[r] = vals[i]; });
+    return {
+      res: aRes,
+      at: (n) => { const o = {}; aRes.forEach((r) => { o[r] = anchor[r] * Math.pow(2, n - next); }); return o; },
+      approx: true,
+      note: aRes.length > 1
+        ? "Estimation : prix du jeu doublé à chaque niveau (ressources dans l'ordre affiché par la page)."
+        : "Estimation : prix du jeu doublé à chaque niveau."
+    };
+  }
+
+  function bldFmtNum(v) {
+    if (!Number.isFinite(v)) return "?";
+    if (v >= 1e15) return v.toExponential(2).replace(".", ",").replace("e+", " e");
+    return formatNumber(Math.round(v));
+  }
+
+  function bldBuildPanelHtml(name, L, tgtLevel, nums) {
+    const T = tgtLevel != null ? tgtLevel : L;
+    const r = bldResolveCosts(name, T, nums);
+    const title = `<div class="fmz-bld-title">5 prochains niveaux · ${esc(name)}</div>`;
+    if (r.error) return `${title}<div class="fmz-bld-note">${esc(r.error)}</div>`;
+    const first = T + 1;
+    const rows = [];
+    for (let n = first; n < first + BLD_PREV_COUNT; n++) {
+      const c = r.at(n);
+      if (!c) break;
+      rows.push({ n, c });
+    }
+    if (!rows.length) return `${title}<div class="fmz-bld-note">Niveau maximum connu atteint.</div>`;
+    const sum = {};
+    r.res.forEach((k) => { sum[k] = rows.reduce((t, x) => t + (x.c[k] || 0), 0); });
+    let h = title;
+    h += `<div class="fmz-bld-scroll"><table class="fmz-bld-t"><thead><tr><th>Niv.</th>${r.res.map((k) => `<th>${BLD_RES_LABEL[k]}</th>`).join("")}</tr></thead><tbody>`;
+    rows.forEach((x) => {
+      h += `<tr><td>${x.n}</td>${r.res.map((k) => `<td>${r.approx ? "≈ " : ""}${bldFmtNum(x.c[k])}</td>`).join("")}</tr>`;
+    });
+    h += `<tr class="fmz-bld-sum"><td>Total</td>${r.res.map((k) => `<td>${r.approx ? "≈ " : ""}${bldFmtNum(sum[k])}</td>`).join("")}</tr>`;
+    h += `</tbody></table></div>`;
+    h += `<div class="fmz-bld-note">${tgtLevel != null ? `En construction : niveau ${L} → ${tgtLevel}. ` : ""}Le jeu affiche le prix du niveau ${first}.${r.note ? " " + esc(r.note) : ""}</div>`;
+    return h;
+  }
+
+  function ensureBldPrevStyles() {
+    if (document.getElementById("fmz-bld-style")) return;
+    const st = document.createElement("style");
+    st.id = "fmz-bld-style";
+    st.textContent = `
+      button.fmz-bld-arrow { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 20px; margin: 0 0 0 6px; padding: 0; vertical-align: middle; border: 1px solid #8a6d1c; border-radius: 6px; background: #ecd9a0; color: #5a3b00; cursor: pointer; font-size: 13px; line-height: 1; }
+      button.fmz-bld-arrow::before { content: "▾"; transition: transform .15s; }
+      button.fmz-bld-arrow[aria-expanded="true"]::before { transform: rotate(180deg); }
+      div.fmz-bld-prev { display: none; margin: 8px 0 4px; padding: 8px 10px; border: 1px solid #b08d3c; border-radius: 8px; background: #fff8e1; color: #3b2a0a; font-size: 12px; line-height: 1.4; font-style: normal; font-weight: 400; text-align: left; }
+      div.fmz-bld-prev.fmz-bld-open { display: block; }
+      div.fmz-bld-prev .fmz-bld-title { font-weight: 700; margin-bottom: 6px; }
+      div.fmz-bld-prev .fmz-bld-scroll { overflow-x: auto; max-width: 100%; }
+      div.fmz-bld-prev table.fmz-bld-t { border-collapse: collapse; width: 100%; }
+      div.fmz-bld-prev table.fmz-bld-t th, div.fmz-bld-prev table.fmz-bld-t td { padding: 3px 6px; border-bottom: 1px solid #e3cf95; text-align: right; white-space: nowrap; background: transparent; }
+      div.fmz-bld-prev table.fmz-bld-t th:first-child, div.fmz-bld-prev table.fmz-bld-t td:first-child { text-align: left; }
+      div.fmz-bld-prev table.fmz-bld-t th { font-weight: 700; color: #5a3b00; }
+      div.fmz-bld-prev tr.fmz-bld-sum td { font-weight: 700; border-top: 2px solid #b08d3c; border-bottom: 0; }
+      div.fmz-bld-prev .fmz-bld-note { margin-top: 6px; font-size: 11px; opacity: .8; }
+    `;
+    (document.head || document.documentElement).appendChild(st);
+  }
+
+  // Texte d'un élément sans l'aperçu que le script y a ajouté
+  function bldCleanText(el) {
+    const clone = el.cloneNode(true);
+    clone.querySelectorAll(".fmz-bld-prev, .fmz-bld-arrow, script, style").forEach((n) => n.remove());
+    // Les balises deviennent des espaces : deux cellules voisines ne fusionnent pas leurs nombres
+    return String(clone.innerHTML || "")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/&nbsp;|&#160;/gi, " ")
+      .replace(/&gt;/gi, ">")
+      .replace(/&lt;/gi, "<")
+      .replace(/&amp;/gi, "&")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  let lastBldPrevScan = 0;
+  function setupLevelCostPreview() {
+    if (!(IS_CONSTRUCTION || IS_LABORATOIRE) || !document.body) return;
+    const list = IS_LABORATOIRE ? LAB_NAMES : BUILDING_NAMES;
+    const done = document.querySelectorAll("[data-fmz-bld]").length;
+    const now = Date.now();
+    if (done >= list.length) return;
+    if (done > 0 && now - lastBldPrevScan < 1500) return;
+    lastBldPrevScan = now;
+    ensureBldPrevStyles();
+    const folds = list.map((n) => [foldName(n), n]);
+    const cands = document.querySelectorAll("a, b, i, em, strong, span, font, u, h1, h2, h3, h4, h5, p, td, th, li, div");
+    const found = [];
+    cands.forEach((el) => {
+      if (el.closest("#fmz-gb-root, #fmz-gb-left-dock, #fmz-prod-box, .fmz-bld-prev") || el.hasAttribute("data-fmz-bld")) return;
+      if (el.childElementCount > 3) return;
+      const raw = el.textContent || "";
+      if (raw.length > 90) return;
+      const t = foldName(raw);
+      const hit = folds.find(([f]) => t === f || t.startsWith(f + " niveau"));
+      if (hit) found.push({ el, name: hit[1] });
+    });
+    // On garde l'élément le plus profond pour chaque nom (le lien ou le span qui porte le nom)
+    const kept = found.filter((x) => !found.some((y) => y !== x && y.name === x.name && x.el.contains(y.el)));
+    const seen = new Set();
+    kept.forEach(({ el, name }) => {
+      if (seen.has(name) || document.querySelector(`[data-fmz-bld="${name.replace(/"/g, "")}"]`)) return;
+      // Bloc de l'élément : le plus grand ancêtre qui ne contient qu'une seule mention « niveau N »
+      let container = null;
+      let cur = el;
+      for (let i = 0; i < 8 && cur && cur.parentElement; i++) {
+        cur = cur.parentElement;
+        if (cur === document.body) break;
+        const count = (bldCleanText(cur).match(/niveau\s+\d+/gi) || []).length;
+        if (count === 1) container = cur;
+        else if (count > 1) break;
+      }
+      if (!container) return;
+      const text = bldCleanText(container);
+      const nameTxt = String(el.textContent || "").replace(/\s+/g, " ").trim().replace(/\s+niveau.*$/i, "");
+      const m = text.match(new RegExp(nameTxt.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\s+niveau\\s+(\\d+)(?:\\s*(?:->|→|➔|➜)\\s*(\\d+))?", "i"));
+      if (!m) return;
+      seen.add(name);
+      el.setAttribute("data-fmz-bld", name);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "fmz-bld-arrow";
+      btn.setAttribute("aria-expanded", "false");
+      btn.setAttribute("aria-label", "5 prochains niveaux et leur prix");
+      btn.title = "Voir les 5 prochains niveaux et leur prix";
+      const panel = document.createElement("div");
+      panel.className = "fmz-bld-prev";
+      const host = el.closest("td") || container;
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const open = !panel.classList.contains("fmz-bld-open");
+        if (open) {
+          // Niveau et prix relus à l'ouverture : la page peut avoir changé depuis l'injection
+          const txt = bldCleanText(container);
+          const lm = txt.match(new RegExp(nameTxt.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\s+niveau\\s+(\\d+)(?:\\s*(?:->|→|➔|➜)\\s*(\\d+))?", "i")) || m;
+          const L = parseInt(lm[1], 10);
+          const tgt = lm[2] ? parseInt(lm[2], 10) : null;
+          panel.innerHTML = bldBuildPanelHtml(name, L, tgt, bldParseCostNumbers(txt.replace(/niveau\s+\d+(?:\s*(?:->|→|➔|➜)\s*\d+)?/i, " ")));
+          if (!panel.parentNode) host.appendChild(panel);
+        }
+        panel.classList.toggle("fmz-bld-open", open);
+        btn.setAttribute("aria-expanded", open ? "true" : "false");
+      });
+      el.insertAdjacentElement("afterend", btn);
+      host.appendChild(panel);
+    });
+  }
+
   function runPageTick() {
     if (!document.body) return;
     removeLegacyRessourcesPanel();
@@ -14350,6 +14600,9 @@
     }
     if (IS_CONSTRUCTION) scrapeConstructionPage();
     if (IS_LABORATOIRE) scrapeLaboratoirePage();
+    if (IS_CONSTRUCTION || IS_LABORATOIRE) {
+      try { setupLevelCostPreview(); } catch (e) { console.warn("[fmz] aperçu des niveaux", e); }
+    }
     if (IS_REINE) scrapeReinePage();
     try { scanResourcePanel(); } catch (e) {}
     if (IS_FORUM) {
