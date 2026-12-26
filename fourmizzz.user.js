@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.16.1
+// @version      1.16.2
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.16.1";
+    return "1.14.7";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -14511,7 +14511,7 @@
     const found = [];
     cands.forEach((el) => {
       if (el.closest("#fmz-gb-root, #fmz-gb-left-dock, #fmz-prod-box, .fmz-bld-prev") || el.hasAttribute("data-fmz-bld")) return;
-      if (el.childElementCount > 3) return;
+      if (el.childElementCount > 3 || !el.getClientRects().length) return;
       const raw = el.textContent || "";
       if (raw.length > 90) return;
       const t = foldName(raw);
@@ -14523,21 +14523,18 @@
     const seen = new Set();
     kept.forEach(({ el, name }) => {
       if (seen.has(name) || document.querySelector(`[data-fmz-bld="${name.replace(/"/g, "")}"]`)) return;
-      // Bloc de l'élément : le plus grand ancêtre qui ne contient qu'une seule mention « niveau N »
+      // Bloc de l'élément : le plus grand ancêtre qui contient « Nom … niveau N » sans toucher à un autre nom
+      const nameTxt = String(el.textContent || "").replace(/\s+/g, " ").trim().replace(/\s+niveau.*$/i, "");
+      const levelRe = new RegExp(nameTxt.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "[^0-9]{0,40}?niveau\\s*(\\d+)(?:\\s*(?:->|→|➔|➜)\\s*(\\d+))?", "i");
       let container = null;
       let cur = el;
       for (let i = 0; i < 8 && cur && cur.parentElement; i++) {
         cur = cur.parentElement;
-        if (cur === document.body) break;
-        const count = (bldCleanText(cur).match(/niveau\s+\d+/gi) || []).length;
-        if (count === 1) container = cur;
-        else if (count > 1) break;
+        if (cur === document.body || found.some((y) => y.name !== name && cur.contains(y.el))) break;
+        if (levelRe.test(bldCleanText(cur))) container = cur;
       }
       if (!container) return;
-      const text = bldCleanText(container);
-      const nameTxt = String(el.textContent || "").replace(/\s+/g, " ").trim().replace(/\s+niveau.*$/i, "");
-      const m = text.match(new RegExp(nameTxt.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\s+niveau\\s+(\\d+)(?:\\s*(?:->|→|➔|➜)\\s*(\\d+))?", "i"));
-      if (!m) return;
+      const m = bldCleanText(container).match(levelRe);
       seen.add(name);
       el.setAttribute("data-fmz-bld", name);
       const btn = document.createElement("button");
@@ -14556,7 +14553,7 @@
         if (open) {
           // Niveau et prix relus à l'ouverture : la page peut avoir changé depuis l'injection
           const txt = bldCleanText(container);
-          const lm = txt.match(new RegExp(nameTxt.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\s+niveau\\s+(\\d+)(?:\\s*(?:->|→|➔|➜)\\s*(\\d+))?", "i")) || m;
+          const lm = txt.match(levelRe) || m;
           const L = parseInt(lm[1], 10);
           const tgt = lm[2] ? parseInt(lm[2], 10) : null;
           panel.innerHTML = bldBuildPanelHtml(name, L, tgt, bldParseCostNumbers(txt.replace(/niveau\s+\d+(?:\s*(?:->|→|➔|➜)\s*\d+)?/i, " ")));
