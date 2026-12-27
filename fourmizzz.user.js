@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.17.1
+// @version      1.17.2
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.7.1";
+    return "1.14.7";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -2268,20 +2268,21 @@
     if (!d.hunters.length) return box(`<div class="fmz-gb-empty">Aucun chasseur (grade C) trouvé : ouvre la page des membres de l'alliance.</div>`);
     const sum = (list, known) => list.filter((g) => g[2] === known).reduce((t, g) => t + g[1], 0);
     const plus = (n) => `+${formatNumber(n)}`;
-    const line = (label, known, unknown) => `<div class="fmz-gb-row"><div class="fmz-gb-row-top"><b>${label}</b><b>${plus(known + unknown)} cm²</b></div><div class="fmz-gb-sub" style="white-space:normal">✅ Chasse connue ${plus(known)} · ❓ Inexpliqué ${plus(unknown)}</div></div>`;
+    const line = (label, known, unknown, other = "❓ Inexpliqué") => `<div class="fmz-gb-row"><div class="fmz-gb-row-top"><b>${label}</b><b>${plus(known + unknown)} cm²</b></div><div class="fmz-gb-sub" style="white-space:normal">✅ Chasse connue ${plus(known)} · ${other} ${plus(unknown)}</div></div>`;
+    const other = (h) => h.script === false ? "🔎 Chasse probable" : "❓ Inexpliqué";
     const cur = d.hunters.find((h) => h.key === tdcHunterTab);
     const btn = (key, label) => `<button type="button" class="fmz-gb-btn${(cur ? cur.key : "") === key ? " primary" : ""}" data-tdc-hunter="${esc(key)}">${esc(label)}</button>`;
     const tabs = `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px">${btn("", "Tous")}${d.hunters.map((h) => btn(h.key, h.name)).join("")}</div>`;
     if (cur) {
-      const rows = cur.gains.slice(0, 20).map((g) => `<div class="fmz-gb-row"><div class="fmz-gb-row-top"><span>${fmtStatsDateTime(g[0])} · ${g[2] ? "✅ Chasse connue" : "❓ Inexpliqué"}</span><b>${plus(g[1])}</b></div></div>`).join("");
-      return box(`${tabs}${line(esc(cur.name), sum(cur.gains, 1), sum(cur.gains, 0))}${rows || `<div class="fmz-gb-empty">Aucune rentrée sur la période.</div>`}<div class="fmz-gb-hint">Relevés depuis le ${fmtStatsDateTime(Math.max(cur.since, d.from))}${cur.gains.length > 20 ? " · 20 dernières affichées" : ""}</div>`);
+      const rows = cur.gains.slice(0, 20).map((g) => `<div class="fmz-gb-row"><div class="fmz-gb-row-top"><span>${fmtStatsDateTime(g[0])} · ${g[2] ? "✅ Chasse connue" : other(cur)}</span><b>${plus(g[1])}</b></div></div>`).join("");
+      return box(`${tabs}${line(esc(cur.name), sum(cur.gains, 1), sum(cur.gains, 0), other(cur))}${rows || `<div class="fmz-gb-empty">Aucune rentrée sur la période.</div>`}<div class="fmz-gb-hint">Relevés depuis le ${fmtStatsDateTime(Math.max(cur.since, d.from))}${cur.gains.length > 20 ? " · 20 dernières affichées" : ""}</div>`);
     }
     const all = d.hunters.flatMap((h) => h.gains);
     const known = sum(all, 1), unknown = sum(all, 0);
     const delta = d.total - d.baseTotal;
     return box(tabs
-      + d.hunters.map((h) => line(esc(h.name), sum(h.gains, 1), sum(h.gains, 0))).join("")
-      + line("Total des chasseurs", known, unknown)
+      + d.hunters.map((h) => line(esc(h.name), sum(h.gains, 1), sum(h.gains, 0), other(h))).join("")
+      + line("Total des chasseurs", known, unknown, "❓ Inexpliqué ou probable")
       + `<div class="fmz-gb-lbl">Contrôle avec le TDC de l'alliance</div><div class="fmz-gb-row">Variation de l'alliance : <b>${fmtSignedNum(delta)} cm²</b><br>Écart avec les chasses : <b>${fmtSignedNum(delta - known - unknown)} cm²</b></div>`
       + `<div class="fmz-gb-hint">L'écart vient des attaques avec l'extérieur, des autres joueurs, des arrivées ou départs et des relevés manquants.</div>`);
   }
@@ -10758,13 +10759,14 @@
   // ---- Graphique « Mouvements de TDC » : courbe du TDC (48 h) + chaque gain / perte avec sa source ----
   // Données du Worker (/api/player-insight → tdcMoves) : chaque variation du TDC du joueur, rapprochée des chasses,
   // des attaques connues et des variations de TDC des autres membres pour dire d'où vient le TDC ou qui l'a pris.
-  function tdcMovePartHtml(p) {
+  function tdcMovePartHtml(p, noScript) {
     const amt = Number(p.amount) || 0;
     const val = `<span class="${amt >= 0 ? "pos" : "neg"}">${p.est ? "≈ " : ""}${fmtSignedNum(amt)}</span>`;
     const times = Number(p.n) > 1 ? ` ×${Number(p.n)}` : "";
     if (p.k === "hunt") return `<div>🏹 Chasse${times} · ${val}</div>`;
     if (p.k === "taken") return `<div>🗡️ Pris à ${pnLinkHtml(p.who)}${times} · ${val}</div>`;
     if (p.k === "lost") return `<div>⚔️ Pris par ${pnLinkHtml(p.who)}${times} · ${val}</div>`;
+    if (noScript && amt > 0) return `<div>🔎 Chasse probable (joueur sans script) · ${val}</div>`;
     return `<div>❓ ${amt >= 0 ? "Gain" : "Perte"} de source inconnue · ${val}</div>`;
   }
 
@@ -10849,7 +10851,7 @@
           return `
         <div class="fmz-mv ${p.amount > 0 ? "up" : "down"}">
           <div class="fmz-mv-top"><span class="fmz-mv-n">${i + 1}</span><b class="fmz-mv-d">${p.est ? "≈ " : ""}${fmtSignedNum(p.amount)} cm²</b><span class="fmz-mv-t">${esc(fmtWhen(m))}</span></div>
-          <div class="fmz-mv-parts">${tdcMovePartHtml(p)}</div>
+          <div class="fmz-mv-parts">${tdcMovePartHtml(p, d.hasScript === false)}</div>
           <div class="fmz-mv-tdc">${formatNumber(before)} → ${formatNumber(tdc)} cm²</div>
         </div>`;
         }).reverse().join("");
