@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.16.3
+// @version      1.17.0
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.16.3";
+    return "1.14.7";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -2156,7 +2156,9 @@
       if (!token) {
         c.error = "Connexion requise.";
       } else {
-        const url = `${baseUrl}/api/tdchist?range=${range}`;
+        const ranks = readRankMap();
+        const hunters = Object.keys(ranks).filter((k) => String((ranks[k] && ranks[k].tag) || "").toUpperCase() === "C");
+        const url = `${baseUrl}/api/tdchist?range=${range}&hunters=${encodeURIComponent(hunters.join(","))}`;
         let res = await httpJsonRequest("GET", url, undefined, token);
         if (!res.ok && res.status === 401) {
           setStoredToken("");
@@ -2257,6 +2259,33 @@
     if (tip) tip.textContent = `${fmtStatsDateTime(t)} · ${formatNumber(v)} cm²`;
   }
 
+  let tdcHunterTab = "";
+
+  // Chasses sous la courbe : rentrées de TDC hors attaques, connues ou inexpliquées
+  function buildTdcHuntsHtml(d) {
+    const box = (body) => `<div class="fmz-gb-sec hunt"><div class="fmz-gb-sec-title" style="cursor:default;margin-bottom:6px">🏹 Chasses</div>${body}</div>`;
+    if (!Array.isArray(d.hunters)) return box(`<div class="fmz-gb-empty">Déploie le nouveau worker.js pour voir les chasses.</div>`);
+    if (!d.hunters.length) return box(`<div class="fmz-gb-empty">Aucun chasseur (grade C) trouvé : ouvre la page des membres de l'alliance.</div>`);
+    const sum = (list, known) => list.filter((g) => g[2] === known).reduce((t, g) => t + g[1], 0);
+    const plus = (n) => `+${formatNumber(n)}`;
+    const line = (label, known, unknown) => `<div class="fmz-gb-row"><div class="fmz-gb-row-top"><b>${label}</b><b>${plus(known + unknown)} cm²</b></div><div class="fmz-gb-sub" style="white-space:normal">✅ Chasse connue ${plus(known)} · ❓ Inexpliqué ${plus(unknown)}</div></div>`;
+    const cur = d.hunters.find((h) => h.key === tdcHunterTab);
+    const btn = (key, label) => `<button type="button" class="fmz-gb-btn${(cur ? cur.key : "") === key ? " primary" : ""}" data-tdc-hunter="${esc(key)}">${esc(label)}</button>`;
+    const tabs = `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px">${btn("", "Tous")}${d.hunters.map((h) => btn(h.key, h.name)).join("")}</div>`;
+    if (cur) {
+      const rows = cur.gains.slice(0, 20).map((g) => `<div class="fmz-gb-row"><div class="fmz-gb-row-top"><span>${fmtStatsDateTime(g[0])} · ${g[2] ? "✅ Chasse connue" : "❓ Inexpliqué"}</span><b>${plus(g[1])}</b></div></div>`).join("");
+      return box(`${tabs}${line(esc(cur.name), sum(cur.gains, 1), sum(cur.gains, 0))}${rows || `<div class="fmz-gb-empty">Aucune rentrée sur la période.</div>`}<div class="fmz-gb-hint">Relevés depuis le ${fmtStatsDateTime(Math.max(cur.since, d.from))}${cur.gains.length > 20 ? " · 20 dernières affichées" : ""}</div>`);
+    }
+    const all = d.hunters.flatMap((h) => h.gains);
+    const known = sum(all, 1), unknown = sum(all, 0);
+    const delta = d.total - d.baseTotal;
+    return box(tabs
+      + d.hunters.map((h) => line(esc(h.name), sum(h.gains, 1), sum(h.gains, 0))).join("")
+      + line("Total des chasseurs", known, unknown)
+      + `<div class="fmz-gb-lbl">Contrôle avec le TDC de l'alliance</div><div class="fmz-gb-row">Variation de l'alliance : <b>${fmtSignedNum(delta)} cm²</b><br>Écart avec les chasses : <b>${fmtSignedNum(delta - known - unknown)} cm²</b></div>`
+      + `<div class="fmz-gb-hint">L'écart vient des attaques avec l'extérieur, des autres joueurs, des arrivées ou départs et des relevés manquants.</div>`);
+  }
+
   function buildTdcStatsPageHtml(tab, now) {
     const range = allianceStatsPeriod;
     fetchTdcHist(range);
@@ -2297,7 +2326,8 @@
     return `
       ${head}
       ${summary}
-      ${chart}`;
+      ${chart}
+      ${buildTdcHuntsHtml(d)}`;
   }
 
   function buildAllianceStatsPageHtml(devUser, now) {
@@ -11322,6 +11352,13 @@
       return;
     }
 
+    const tdcHunterBtn = target.closest("[data-tdc-hunter]");
+    if (tdcHunterBtn) {
+      tdcHunterTab = tdcHunterBtn.getAttribute("data-tdc-hunter") || "";
+      tdcHistRev++;
+      renderGlobalBubble(true);
+      return;
+    }
     const tdcChartEl = target.closest("[data-tdc-chart]");
     if (tdcChartEl && tdcChartEl.closest("#fmz-gb-card")) {
       handleTdcChartTap(e, tdcChartEl);
