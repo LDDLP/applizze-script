@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.17.2
+// @version      1.17.4
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.7.2";
+    return "1.17.4";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -15000,16 +15000,33 @@
       e.preventDefault(); e.stopPropagation();
       if (document.getElementById("fmz-pos-page")) return close();
       [setEnemiesBubbleOpen, setPlayersBubbleOpen, setStatsBubbleOpen, setGlobalBubbleOpen, setConvoyBubbleOpen, setAllianceBubbleOpen].forEach((f) => f(false));
+      scriptPanelOpen = false;
+      allianceStatsPageOpen = false;
+      accountDrawerOpen = false;
       renderGlobalBubble(true);
       renderPositionPage();
       const fab = document.getElementById("fmz-gb-pos-fab");
       if (fab) fab.classList.add("active");
     }
-    else if (t.closest("[data-pos-close]") || t.closest("#fmz-gb-root .fmz-gb-dock .fmz-gb-fab")) close();
+    // « Réduire », un autre bouton de la barre (gauche ou droite) ou un clic à côté : on ferme
+    else if (t.closest("[data-pos-close], .fmz-gb-fab") || !t.closest("#fmz-pos-page, #fmz-gb-auth, #fmz-gb-guide")) close();
     else if (t.closest("[data-pos-reset]")) { posState.grades = {}; posState.note = ""; renderPositionPage(); }
     else if (t.closest("[data-pos-optimize]")) { posState.note = posOptimize(); renderPositionPage(); }
     else if (dot) { posState.follow = dot.getAttribute("data-pos-follow"); posState.note = ""; renderPositionPage(); }
   }, true);
+
+  // Menus ancrés en bas : leur haut reste sous la barre du jeu (64 px, comme la page Joueur).
+  function fitMenuCards() {
+    const el = document.querySelector("#fmz-pos-page, #fmz-gb-card:not(.fmz-player-page)");
+    if (!el) return;
+    const max = Math.floor(el.getBoundingClientRect().bottom - 64);
+    if (max > 200) document.documentElement.style.setProperty("--fmz-cardmax", max + "px");
+  }
+  const fitStyle = document.createElement("style");
+  fitStyle.textContent = "#fmz-pos-page, #fmz-gb-root #fmz-gb-card:not(.fmz-player-page), #fmz-gb-left-dock #fmz-gb-card:not(.fmz-player-page) { max-height: var(--fmz-cardmax, calc(100vh - 190px)) !important; box-sizing: border-box; }";
+  document.documentElement.appendChild(fitStyle);
+  new MutationObserver(fitMenuCards).observe(document.documentElement, { childList: true, subtree: true });
+  window.addEventListener("resize", fitMenuCards);
 
   boot();
 })();
