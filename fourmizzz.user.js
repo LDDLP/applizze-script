@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.16.2
+// @version      1.16.3
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.16.2";
+    return "1.14.7";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -14446,14 +14446,11 @@
       rows.push({ n, c });
     }
     if (!rows.length) return `${title}<div class="fmz-bld-note">Niveau maximum connu atteint.</div>`;
-    const sum = {};
-    r.res.forEach((k) => { sum[k] = rows.reduce((t, x) => t + (x.c[k] || 0), 0); });
     let h = title;
     h += `<div class="fmz-bld-scroll"><table class="fmz-bld-t"><thead><tr><th>Niv.</th>${r.res.map((k) => `<th>${BLD_RES_LABEL[k]}</th>`).join("")}</tr></thead><tbody>`;
     rows.forEach((x) => {
       h += `<tr><td>${x.n}</td>${r.res.map((k) => `<td>${r.approx ? "≈ " : ""}${bldFmtNum(x.c[k])}</td>`).join("")}</tr>`;
     });
-    h += `<tr class="fmz-bld-sum"><td>Total</td>${r.res.map((k) => `<td>${r.approx ? "≈ " : ""}${bldFmtNum(sum[k])}</td>`).join("")}</tr>`;
     h += `</tbody></table></div>`;
     h += `<div class="fmz-bld-note">${tgtLevel != null ? `En construction : niveau ${L} → ${tgtLevel}. ` : ""}Le jeu affiche le prix du niveau ${first}.${r.note ? " " + esc(r.note) : ""}</div>`;
     return h;
@@ -14464,19 +14461,19 @@
     const st = document.createElement("style");
     st.id = "fmz-bld-style";
     st.textContent = `
-      button.fmz-bld-arrow { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 20px; margin: 0 0 0 6px; padding: 0; vertical-align: middle; border: 1px solid #8a6d1c; border-radius: 6px; background: #ecd9a0; color: #5a3b00; cursor: pointer; font-size: 13px; line-height: 1; }
+      button.fmz-bld-arrow { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 24px; margin: 0 0 0 6px; padding: 0; vertical-align: middle; border: 1px solid rgba(96,165,250,.45); border-radius: 8px; background: #0f172a; color: #93c5fd; font-size: 14px; line-height: 1; cursor: pointer; }
       button.fmz-bld-arrow::before { content: "▾"; transition: transform .15s; }
+      button.fmz-bld-arrow[aria-expanded="true"] { background: #1e3a5f; }
       button.fmz-bld-arrow[aria-expanded="true"]::before { transform: rotate(180deg); }
-      div.fmz-bld-prev { display: none; margin: 8px 0 4px; padding: 8px 10px; border: 1px solid #b08d3c; border-radius: 8px; background: #fff8e1; color: #3b2a0a; font-size: 12px; line-height: 1.4; font-style: normal; font-weight: 400; text-align: left; }
+      div.fmz-bld-prev { display: none; margin: 8px 0 4px; padding: 10px 12px; border: 1px solid rgba(96,165,250,.3); border-radius: 12px; background: #0b1220; color: #e2e8f0; box-shadow: 0 6px 18px rgba(0,0,0,.35); font-size: 12px; font-style: normal; font-weight: 400; line-height: 1.4; text-align: left; clear: both; }
       div.fmz-bld-prev.fmz-bld-open { display: block; }
-      div.fmz-bld-prev .fmz-bld-title { font-weight: 700; margin-bottom: 6px; }
+      div.fmz-bld-prev .fmz-bld-title { font-weight: 700; margin-bottom: 6px; color: #f8fafc; }
       div.fmz-bld-prev .fmz-bld-scroll { overflow-x: auto; max-width: 100%; }
-      div.fmz-bld-prev table.fmz-bld-t { border-collapse: collapse; width: 100%; }
-      div.fmz-bld-prev table.fmz-bld-t th, div.fmz-bld-prev table.fmz-bld-t td { padding: 3px 6px; border-bottom: 1px solid #e3cf95; text-align: right; white-space: nowrap; background: transparent; }
+      div.fmz-bld-prev table.fmz-bld-t { border-collapse: collapse; width: 100%; background: transparent; }
+      div.fmz-bld-prev table.fmz-bld-t th, div.fmz-bld-prev table.fmz-bld-t td { padding: 4px 6px; border: 0; border-bottom: 1px solid rgba(148,163,184,.15); text-align: right; white-space: nowrap; background: transparent; color: #e2e8f0; }
       div.fmz-bld-prev table.fmz-bld-t th:first-child, div.fmz-bld-prev table.fmz-bld-t td:first-child { text-align: left; }
-      div.fmz-bld-prev table.fmz-bld-t th { font-weight: 700; color: #5a3b00; }
-      div.fmz-bld-prev tr.fmz-bld-sum td { font-weight: 700; border-top: 2px solid #b08d3c; border-bottom: 0; }
-      div.fmz-bld-prev .fmz-bld-note { margin-top: 6px; font-size: 11px; opacity: .8; }
+      div.fmz-bld-prev table.fmz-bld-t th { font-weight: 700; color: #93c5fd; }
+      div.fmz-bld-prev .fmz-bld-note { margin-top: 6px; font-size: 11px; color: #94a3b8; }
     `;
     (document.head || document.documentElement).appendChild(st);
   }
