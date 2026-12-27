@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.17.0
+// @version      1.17.1
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.7.0";
+    return "1.14.7";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -10839,15 +10839,21 @@
     const fmtWhen = (m) => `${m.exact ? "" : "relevé "}${fmtStatsDateTime(Number(m.at))}`;
     const LIST_MAX = 12;
     const shown = tdcMovesShowAll ? moves : moves.slice(0, LIST_MAX);
+    // Une carte par prise ou par chasse ; le numéro reste celui du point sur la courbe
     const rows = shown
-      .map(
-        (m, i) => `
-        <div class="fmz-mv ${m.delta > 0 ? "up" : "down"}">
-          <div class="fmz-mv-top"><span class="fmz-mv-n">${i + 1}</span><b class="fmz-mv-d">${fmtSignedNum(m.delta)} cm²</b><span class="fmz-mv-t">${esc(fmtWhen(m))}</span></div>
-          <div class="fmz-mv-parts">${m.parts.map(tdcMovePartHtml).join("")}</div>
-          <div class="fmz-mv-tdc">${formatNumber(m.before)} → ${formatNumber(m.after)} cm²</div>
-        </div>`
-      )
+      .map((m, i) => {
+        let tdc = Number(m.before);
+        return m.parts.map((p) => {
+          const before = tdc;
+          tdc += Number(p.amount) || 0;
+          return `
+        <div class="fmz-mv ${p.amount > 0 ? "up" : "down"}">
+          <div class="fmz-mv-top"><span class="fmz-mv-n">${i + 1}</span><b class="fmz-mv-d">${p.est ? "≈ " : ""}${fmtSignedNum(p.amount)} cm²</b><span class="fmz-mv-t">${esc(fmtWhen(m))}</span></div>
+          <div class="fmz-mv-parts">${tdcMovePartHtml(p)}</div>
+          <div class="fmz-mv-tdc">${formatNumber(before)} → ${formatNumber(tdc)} cm²</div>
+        </div>`;
+        }).reverse().join("");
+      })
       .join("");
 
     const moreBtn = moves.length > LIST_MAX
