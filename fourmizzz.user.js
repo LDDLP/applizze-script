@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.17.4
+// @version      1.17.5
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -8717,6 +8717,40 @@
     }
   }
 
+  // Repartage d'un ordre entre les membres (DEADKAT uniquement, vérifié aussi par le Worker)
+  function canReshareOrders(user) {
+    return normalizePseudo(user) === "deadkat";
+  }
+
+  async function reshareOrder(o) {
+    if (orderBusy) return { ok: false, message: "⏳ Une opération est déjà en cours." };
+    orderBusy = true;
+    try {
+      const base = { kind: "orders", action: "reshare", id: o.id };
+      const fail = (res) => ({ ok: false, message: "⚠️ " + ((res && (res.error || (res.data && res.data.error))) || "Échec du repartage") });
+      const pre = await syncWithWorker({ ...base, dryRun: true }, false);
+      const data = pre && (pre.data || pre);
+      if (!pre || !pre.ok || !Array.isArray(data.shares)) return fail(pre);
+      const amounts = data.shares.map((s) => s.amount);
+      const min = Math.min(...amounts);
+      const max = Math.max(...amounts);
+      const part = min === max ? formatNumber(min) : `${formatNumber(min)} à ${formatNumber(max)}`;
+      if (!window.confirm(`Repartager ${formatNumber(data.remaining)} de ${playerDisplayName(o.from)} en ${amounts.length} ordres de ${part} ?\n\n${data.shares.map((s) => playerDisplayName(s.to)).join(", ")}`)) {
+        return { ok: false, message: "Repartage annulé." };
+      }
+      const travel = data.shares.map((s) => {
+        const tr = estimateConvoyTravel(o.from, s.to);
+        return { to: s.to, travelSec: tr ? tr.seconds : null, distance: tr ? tr.distance : null };
+      });
+      const res = await syncWithWorker({ ...base, expected: data.remaining, travel }, false);
+      if (!res || !res.ok) return fail(res);
+      await pullFromWorker(true);
+      return { ok: true, message: `🔁 ${amounts.length} ordres créés.` };
+    } finally {
+      orderBusy = false;
+    }
+  }
+
   async function adminOrderAction(action, id) {
     if (!isConvoyAdmin() || orderBusy) return { ok: false, message: "🔒 Action réservée à l'administrateur." };
     orderBusy = true;
@@ -10143,6 +10177,10 @@
       ? `<div class="fmz-gb-actions"><button class="fmz-gb-btn" data-od-act="cancel" data-od-id="${esc(o.id)}" type="button">🗑️ Annuler l'ordre</button></div>`
       : "";
 
+    const reshareBlock = canReshareOrders(devUser) && rem > 0 && o.status !== "done"
+      ? `<div class="fmz-gb-actions"><button class="fmz-gb-btn" data-od-act="reshare" data-od-id="${esc(o.id)}" type="button">🔁 Repartager</button></div>`
+      : "";
+
     const blk = giver && rem > 0 ? convoyBlocked[o.id] : null;
     const blockHtml = blk
       ? `<div class="fmz-gb-sub" style="color:#fca5a5;font-weight:700">${esc(blk.message)}</div>
@@ -10161,6 +10199,7 @@
         ${actionBlock}
         ${reqBlock}
         ${blockHtml}
+        ${reshareBlock}
         ${adminBlock}
       </div>`;
   }
@@ -11623,6 +11662,16 @@
         adminOrderAction("cancel", id).then((res) => {
           lastCommerceMessage = res.message;
           showImportedToast(res.ok ? "Ordre annulé" : "Échec de l'annulation");
+          refreshOrdersUi();
+        });
+        return;
+      }
+
+      if (act === "reshare") {
+        if (!canReshareOrders(getDevUser())) return;
+        reshareOrder(o).then((res) => {
+          lastCommerceMessage = res.message;
+          showImportedToast(res.message);
           refreshOrdersUi();
         });
         return;
