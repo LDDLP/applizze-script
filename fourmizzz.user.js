@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.17.5
+// @version      1.17.6
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.17.5";
+    return "1.17.4";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -6535,6 +6535,17 @@
     return `il y a ${Math.floor(sec / 86400)} j`;
   }
 
+  // Ligne « place dans l'entrepôt de nourriture » du destinataire (convois de pommes en route comptés)
+  function orderAppleRoomHtml(o, now) {
+    const est = estimatePlayerStock(o.to, now);
+    if (!est || !est.known || !est.capFood) return `<div class="fmz-gb-sub">🍎 Entrepôt de pommes : inconnu</div>`;
+    const room = Math.max(0, est.capFood - est.food - est.inflightFood);
+    const approx = est.estimated ? "≈ " : "";
+    const txt = room <= 0 ? "entrepôt plein" : `${approx}${formatNumber(room)} pommes de libre`;
+    const age = est.estimated ? ` · relevé ${stockAgoLabel(est.at, now)}` : "";
+    return `<div class="fmz-gb-sub">${room <= 0 ? "🔴" : "🟢"} 🍎 Entrepôt de pommes : <b>${txt}</b>${age}</div>`;
+  }
+
   // Ligne « place chez le destinataire » d'une carte d'ordre
   function orderRoomHtml(o, wantWood, now) {
     const to = pnLinkHtml(playerDisplayName(o.to));
@@ -9167,7 +9178,8 @@
         max-height:calc(100vh - 150px);
         max-height:calc(100dvh - 150px);
       }
-      #fmz-gb-left-dock #fmz-gb-card.fmz-cv-wide{width:min(460px, calc(100vw - 24px))}
+      #fmz-gb-card.fmz-cv-wide{width:min(420px, calc(100vw - 16px))}
+      #fmz-gb-left-dock #fmz-gb-card.fmz-cv-wide{width:min(500px, calc(100vw - 16px))}
       .fmz-gb-actions.wrap{flex-wrap:wrap}
       .fmz-gb-actions.wrap button{flex:1 1 62px}
       #fmz-gb-card.fmz-hud-enter{
@@ -10196,6 +10208,7 @@
         ${progHtml}
         ${reqLine}
         ${rem > 0 ? orderRoomHtml(o, giver ? wVal : split.wood, now) : ""}
+        ${rem > 0 ? orderAppleRoomHtml(o, now) : ""}
         ${actionBlock}
         ${reqBlock}
         ${blockHtml}
@@ -10906,7 +10919,7 @@
         ${head(sumHtml)}
         ${svg}
         ${moves.length ? `<div class="fmz-mv-list">${rows}</div>${moreBtn}` : `<div class="fmz-gb-empty">Aucun mouvement de TDC relevé sur la période.</div>`}
-        <div class="fmz-ch-note">Historique du TDC conservé 7 jours (il se remplit au fil des relevés). Sources déduites des chasses et attaques connues (script ou forum) et des variations de TDC des autres membres ; « ≈ » = estimation, « inconnue » = ni chasse, ni attaque connue (ex. joueur hors alliance non relevé).</div>
+        <div class="fmz-ch-note">Historique du TDC conservé 30 jours (il se remplit au fil des relevés). Sources déduites des chasses et attaques connues (script ou forum) et des variations de TDC des autres membres ; « ≈ » = estimation, « inconnue » = ni chasse, ni attaque connue (ex. joueur hors alliance non relevé).</div>
       </div>`;
   }
 
@@ -10972,7 +10985,7 @@
       ${countChart("huntOut", "🏹", "Chasses envoyées", "#fbbf24")}
       ${wHtml}
       ${renderTdcMovesHtml(d, Date.now())}
-      <div class="fmz-ch-note">Historique conservé 7 jours, rempli à partir de la mise à jour du Worker. Attaques et convois : ceux vus par les membres équipés du script ou lus sur le forum.</div>
+      <div class="fmz-ch-note">Historique conservé 30 jours, rempli à partir de la mise à jour du Worker. Attaques et convois : ceux vus par les membres équipés du script ou lus sur le forum.</div>
     `;
   }
 
