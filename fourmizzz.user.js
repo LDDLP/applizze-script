@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.17.6
+// @version      1.17.7
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.17.6";
+    return "1.17.4";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -5612,6 +5612,7 @@
         #fmz-mb-legend{display:flex;flex-direction:column;gap:4px;margin:6px 0 8px;padding:6px 10px;font-size:13px;line-height:1.4;background:rgba(0,0,0,.07);border-radius:8px}
         #fmz-mb-legend div{display:flex;align-items:center;gap:8px}
         #fmz-mb-legend .fmz-mb-dot{flex:none;margin:0}
+        td.fmz-mb-online::after{content:"● en ligne";display:block;font-size:11px;font-weight:700;color:#15803d;white-space:nowrap}
       `;
       document.head.appendChild(st);
     }
@@ -5630,6 +5631,9 @@
     }
     const anchor = document.getElementById("fmz-rank-legend") || tables[0];
     if (lg.parentNode !== anchor.parentNode || lg.nextSibling !== anchor) anchor.parentNode.insertBefore(lg, anchor);
+
+    paintMemberPresence(tables);
+    refreshMemberPresence();
 
     const now = Date.now();
     if (now - mbLastCalc < 5000 && document.querySelector("table .fmz-mb-dot")) return;
@@ -5664,6 +5668,28 @@
         dot.title = title;
       }
     }
+  }
+
+  // « En ligne » sous le pseudo : ajouté en CSS (::after) pour ne pas modifier le texte lu par le script
+  function paintMemberPresence(tables) {
+    for (const tbl of tables) {
+      const cols = memberTableCols(tbl);
+      if (!cols) continue;
+      Array.from(tbl.rows || []).slice(1).forEach((row) => {
+        const cell = row.cells && row.cells[cols.pseudo];
+        if (!cell) return;
+        const name = (cell.innerText || "").replace(/\s+/g, " ").trim();
+        const p = isCleanPlayerName(name) ? presenceInfo(name) : null;
+        cell.classList.toggle("fmz-mb-online", !!(p && p.online));
+      });
+    }
+  }
+
+  function refreshMemberPresence() {
+    if (document.hidden || Date.now() - presenceFetchedAt < 3 * 60 * 1000) return;
+    requestPresenceRefresh().then(() => {
+      paintMemberPresence(Array.from(document.querySelectorAll("table")).filter((t) => !t.closest(".fmz-inline, #fmz-gb-root, #fmz-gb-left-dock") && memberTableCols(t)));
+    });
   }
 
   let lastRanksSig = "";
