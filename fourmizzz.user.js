@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.18.0
+// @version      1.19.0
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.18.0";
+    return "1.19.0";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -6113,11 +6113,13 @@
   }
 
 
-  // ===== Page Reine : temps de ponte aux 3 prochains niveaux de Technique de ponte + totaux vie / attaque / défense sur 24 h =====
-  // Chaque niveau de TDP multiplie le temps de ponte par 0,9 (cumulé : ×0,9, puis ×0,9 sur le résultat, etc.).
+  // ===== Page Reine : temps de ponte aux 3 prochains niveaux, totaux vie / attaque / défense sur 24 h, rapport qualité-prix =====
+  // Un niveau de Technique de ponte (laboratoire), de Solarium ou de Couveuse (construction) multiplie chacun le temps de ponte
+  // par 0,9 (cumulé : ×0,9, puis ×0,9 sur le résultat, etc.). Le temps lu sur la page tient déjà compte des niveaux actuels.
   // Les totaux sur 24 h sont calculés avec le temps de ponte actuel : 86 400 s ÷ temps par fourmi, puis × vie / attaque / défense.
   const REINE_TDP_FACTOR = 0.9;
   const REINE_TDP_STEPS = 3;
+  const REINE_COLLAPSE_KEY = "fmz_reine_info_collapsed_v1";
   let lastReineInfoSig = "";
 
   function parseReineSeconds(raw) {
@@ -6138,15 +6140,17 @@
     return h > 0 ? `${h}h ${String(mi).padStart(2, "0")}m ${String(se).padStart(2, "0")}s` : `${mi}m ${String(se).padStart(2, "0")}s`;
   }
 
-  function ownTdpLevel() {
-    try {
-      if (!hasStoredDevUser()) return null;
-      const l = (getPlayerProfile(getDevUser()).lab || {})["Technique de ponte"];
-      const n = Number(l && l.level);
-      return Number.isFinite(n) && n >= 0 ? n : null;
-    } catch (e) {
-      return null;
-    }
+  function reineCollapsed() {
+    try { return localStorage.getItem(REINE_COLLAPSE_KEY) === "1"; } catch (e) { return false; }
+  }
+
+  function applyReineCollapsed(collapsed) {
+    document.querySelectorAll(".fmz-reine-info").forEach((box) => {
+      const body = box.querySelector(".fmz-reine-body");
+      const arrow = box.querySelector(".fmz-reine-arrow");
+      if (body) body.style.display = collapsed ? "none" : "";
+      if (arrow) arrow.textContent = collapsed ? "▸" : "▾";
+    });
   }
 
   function setupReineInfo() {
@@ -6185,55 +6189,116 @@
       const tr = rectOf(tn);
       if (!(br.width > 0) || tr.left < br.left + br.width * 0.45) return; // la durée par fourmi est dans la colonne de droite
       seen.add(el);
-      // Vie / attaque / défense : trois petits nombres dans la colonne de gauche, de haut en bas
+      // Vie / attaque / défense : trois petits nombres dans la colonne de gauche, de haut en bas.
+      // Coût en pommes : le nombre juste sous la durée, dans la colonne de droite.
       const stats = [];
+      let cost = null;
+      let costTop = Infinity;
       const w2 = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
       let n2;
       while ((n2 = w2.nextNode())) {
         if (!/^\d{1,4}$/.test((n2.nodeValue || "").trim())) continue;
         const rr = rectOf(n2);
-        if (rr.width > 0 && rr.left < br.left + br.width * 0.3) stats.push({ v: Number(n2.nodeValue.trim()), top: rr.top });
+        if (!(rr.width > 0)) continue;
+        if (rr.left < br.left + br.width * 0.3) stats.push({ v: Number(n2.nodeValue.trim()), top: rr.top });
+        else if (rr.left >= br.left + br.width * 0.45 && rr.top > tr.top + 2 && rr.top < tr.top + 60 && rr.top < costTop) {
+          cost = Number(n2.nodeValue.trim());
+          costTop = rr.top;
+        }
       }
       stats.sort((a, b) => a.top - b.top);
-      blocks.push({ el, sec, stats: stats.length === 3 ? stats.map((x) => x.v) : null });
+      const st = stats.length === 3 ? stats.map((x) => x.v) : null;
+      blocks.push({ el, sec, stats: st, cost: cost > 0 ? cost : null });
     });
     if (!blocks.length) {
       console.warn("[fmz] page Reine : aucune fourmi reconnue pour le temps de ponte");
       return;
     }
 
-    const lvl = ownTdpLevel();
-    const sig = JSON.stringify([lvl, blocks.map((b) => [b.sec, b.stats])]);
+    // Rapport qualité-prix : points de stats (vie + attaque + défense) par pomme et par seconde de ponte
+    blocks.forEach((b) => {
+      if (!b.stats) return;
+      b.pts = b.stats[0] + b.stats[1] + b.stats[2];
+      b.perSec = b.pts / b.sec;
+      b.perApple = b.cost ? b.pts / b.cost : null;
+    });
+    const withStats = blocks.filter((b) => b.pts > 0);
+    const bestSec = withStats.length > 1 ? Math.max(...withStats.map((b) => b.perSec)) : null;
+    const apples = withStats.filter((b) => b.perApple != null);
+    const bestApple = apples.length > 1 ? Math.max(...apples.map((b) => b.perApple)) : null;
+
+    const sig = JSON.stringify(blocks.map((b) => [b.sec, b.stats, b.cost]));
     if (sig === lastReineInfoSig && document.querySelector(".fmz-reine-info")) return;
     lastReineInfoSig = sig;
     document.querySelectorAll(".fmz-reine-info").forEach((e) => e.remove());
 
-    blocks.forEach(({ el, sec, stats }) => {
-      const steps = [];
-      for (let k = 1; k <= REINE_TDP_STEPS; k++) {
-        const label = lvl != null ? `niv. ${lvl + k}` : `+${k}`;
-        steps.push(`<span style="white-space:nowrap">${label} : <b>${formatReineSeconds(sec * Math.pow(REINE_TDP_FACTOR, k))}</b></span>`);
-      }
+    const nf = (n, d) => Number(n).toLocaleString("fr-FR", { minimumFractionDigits: d, maximumFractionDigits: d });
+    const nw = (html) => `<span style="white-space:nowrap">${html}</span>`;
+    const collapsed = reineCollapsed();
+
+    blocks.forEach((b) => {
+      const { el, sec, stats } = b;
       const perDay = Math.floor(86400 / sec);
-      let statsHtml = "";
-      if (stats) {
-        const [vie, att, def] = stats;
-        statsHtml =
-          `<span style="white-space:nowrap">❤ Vie <b>${formatNumber(perDay * vie)}</b></span>` +
-          `<span style="white-space:nowrap">⚔ Att. <b>${formatNumber(perDay * att)}</b></span>` +
-          `<span style="white-space:nowrap">🛡 Déf. <b>${formatNumber(perDay * def)}</b></span>`;
+      const rows = [];
+      for (let k = 1; k <= REINE_TDP_STEPS; k++) {
+        const t = sec * Math.pow(REINE_TDP_FACTOR, k);
+        const day = Math.floor(86400 / t);
+        const gain = Math.round((day / perDay - 1) * 100);
+        rows.push(nw(`+${k} niv. : <b>${formatReineSeconds(t)}</b>`) + nw(`${formatNumber(day)} fourmis <span style="color:#166534">(+${gain} %)</span>`));
       }
+      let now = nw(`Actuel 24 h : <b>${formatNumber(perDay)}</b> fourmis`);
+      if (stats) {
+        now +=
+          nw(`❤ Vie <b>${formatNumber(perDay * stats[0])}</b>`) +
+          nw(`⚔ Att. <b>${formatNumber(perDay * stats[1])}</b>`) +
+          nw(`🛡 Déf. <b>${formatNumber(perDay * stats[2])}</b>`);
+      }
+      let value = "";
+      if (b.pts > 0) {
+        const star = (ok) => (ok ? " ⭐" : "");
+        value += nw(`Stats/s de ponte : <b>${nf(b.perSec, 1)}</b>${star(bestSec != null && b.perSec === bestSec)}`);
+        if (b.perApple != null) value += nw(`Stats/pomme : <b>${nf(b.perApple, 2)}</b>${star(bestApple != null && b.perApple === bestApple)}`);
+      }
+      const line = (inner) => `<div style="display:flex;flex-wrap:wrap;gap:1px 8px">${inner}</div>`;
       const box = document.createElement("div");
       box.className = "fmz-reine-info";
       box.style.cssText = "font:11px/1.4 Arial,sans-serif;color:#3b2a10;background:rgba(255,255,255,.35);border:1px solid rgba(120,85,30,.35);border-radius:6px;padding:3px 6px;margin-top:4px;clear:both";
       box.innerHTML =
-        `<div style="display:flex;flex-wrap:wrap;gap:2px 8px"><span style="white-space:nowrap">⏱ TDP</span>${steps.join("")}</div>` +
-        `<div style="display:flex;flex-wrap:wrap;gap:2px 8px"><span style="white-space:nowrap">24 h : <b>${formatNumber(perDay)}</b> fourmis</span>${statsHtml}</div>`;
-      // On range l'encart dans la colonne qui contient le plus de texte (le descriptif de la fourmi)
+        `<div class="fmz-reine-hdr" style="display:flex;justify-content:space-between;gap:6px;cursor:pointer;font-weight:700" title="Replier / déplier">` +
+        `<span>⏱ Ponte par niveau de TDP, Solarium ou Couveuse</span><span class="fmz-reine-arrow">${collapsed ? "▸" : "▾"}</span></div>` +
+        `<div class="fmz-reine-body" style="${collapsed ? "display:none" : ""}">` +
+        rows.map(line).join("") +
+        `<div style="border-top:1px dashed rgba(120,85,30,.4);margin-top:2px;padding-top:2px">${line(now)}</div>` +
+        (value ? `<div title="Stats = vie + attaque + défense de la fourmi">${line(value)}</div>` : "") +
+        `</div>`;
+      box.querySelector(".fmz-reine-hdr").addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const next = !reineCollapsed();
+        try { localStorage.setItem(REINE_COLLAPSE_KEY, next ? "1" : "0"); } catch (err) {}
+        applyReineCollapsed(next);
+      });
+      // On range l'encart dans la colonne du descriptif : la plus large en texte parmi celles de gauche,
+      // jamais la colonne de droite (durée, coût, boutons), qui peut contenir des info-bulles très longues.
       let host = el;
       if (el.tagName === "TR") {
+        const br = el.getBoundingClientRect();
         const tds = Array.from(el.children).filter((c) => /^(TD|TH)$/.test(c.tagName));
-        if (tds.length) host = tds.reduce((best, c) => ((c.textContent || "").length > (best.textContent || "").length ? c : best), tds[0]);
+        const left = tds.filter((c) => {
+          const r = c.getBoundingClientRect();
+          return r.width > 0 && r.left < br.left + br.width * 0.45;
+        });
+        const pool = left.length ? left : tds;
+        if (pool.length) {
+          const ownText = (c) => {
+            let n = 0;
+            const w = document.createTreeWalker(c, NodeFilter.SHOW_TEXT);
+            let t;
+            while ((t = w.nextNode())) n += (t.nodeValue || "").trim().length;
+            return n;
+          };
+          host = pool.reduce((best, c) => (ownText(c) > ownText(best) ? c : best), pool[0]);
+        }
       }
       host.appendChild(box);
     });
