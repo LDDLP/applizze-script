@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.17.7
+// @version      1.18.0
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.17.7";
+    return "1.18.0";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -1074,7 +1074,7 @@
 
   function readPageTextWithoutOwnUi() {
     const hidden = [];
-    document.querySelectorAll("#fmz-gb-root, #fmz-gb-left-dock, #fmz-armee-badge-wrap, #fmz-celebration-layer, .fmz-bld-prev, .fmz-bld-arrow").forEach((el) => {
+    document.querySelectorAll("#fmz-gb-root, #fmz-gb-left-dock, #fmz-armee-badge-wrap, #fmz-celebration-layer, .fmz-bld-prev, .fmz-bld-arrow, .fmz-reine-info").forEach((el) => {
       hidden.push([el, el.style.visibility]);
       el.style.visibility = "hidden";
     });
@@ -6110,6 +6110,133 @@
     if (n == null) return 0;
     updatePlayerProfile(getDevUser(), { workers: n }, true);
     return n;
+  }
+
+
+  // ===== Page Reine : temps de ponte aux 3 prochains niveaux de Technique de ponte + totaux vie / attaque / défense sur 24 h =====
+  // Chaque niveau de TDP multiplie le temps de ponte par 0,9 (cumulé : ×0,9, puis ×0,9 sur le résultat, etc.).
+  // Les totaux sur 24 h sont calculés avec le temps de ponte actuel : 86 400 s ÷ temps par fourmi, puis × vie / attaque / défense.
+  const REINE_TDP_FACTOR = 0.9;
+  const REINE_TDP_STEPS = 3;
+  let lastReineInfoSig = "";
+
+  function parseReineSeconds(raw) {
+    const t = String(raw || "").replace(/\u00a0/g, " ").trim();
+    if (!t || t.length > 24) return null;
+    const m = t.match(/^(?:(\d+)\s*j\s*)?(?:(\d+)\s*h\s*)?(?:(\d+)\s*m(?:in)?\s*)?(?:(\d+(?:[.,]\d+)?)\s*s)?$/i);
+    if (!m || (!m[1] && !m[2] && !m[3] && !m[4])) return null;
+    const sec = (Number(m[1] || 0) * 86400) + (Number(m[2] || 0) * 3600) + (Number(m[3] || 0) * 60) + Number(String(m[4] || "0").replace(",", "."));
+    return Number.isFinite(sec) && sec > 0 ? sec : null;
+  }
+
+  function formatReineSeconds(sec) {
+    if (sec < 60) return `${sec.toFixed(2)}s`;
+    const total = Math.round(sec);
+    const h = Math.floor(total / 3600);
+    const mi = Math.floor((total % 3600) / 60);
+    const se = total % 60;
+    return h > 0 ? `${h}h ${String(mi).padStart(2, "0")}m ${String(se).padStart(2, "0")}s` : `${mi}m ${String(se).padStart(2, "0")}s`;
+  }
+
+  function ownTdpLevel() {
+    try {
+      if (!hasStoredDevUser()) return null;
+      const l = (getPlayerProfile(getDevUser()).lab || {})["Technique de ponte"];
+      const n = Number(l && l.level);
+      return Number.isFinite(n) && n >= 0 ? n : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function setupReineInfo() {
+    if (!IS_REINE || !document.body) return;
+    const OWN_UI = "#fmz-gb-root, #fmz-gb-left-dock, #fmz-armee-badge-wrap, #fmz-celebration-layer, .fmz-reine-info";
+    // 1) Tous les textes qui ressemblent à une durée (« 1.39s », « 17m 15s »)
+    const timeNodes = [];
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const par = node.parentElement;
+      if (!par || par.closest(OWN_UI) || /^(SCRIPT|STYLE|NOSCRIPT)$/.test(par.tagName)) continue;
+      const sec = parseReineSeconds(node.nodeValue);
+      if (sec != null) timeNodes.push({ node, sec });
+    }
+    if (!timeNodes.length) return;
+    const nodeSet = timeNodes.map((t) => t.node);
+    const countIn = (el) => nodeSet.reduce((n, tn) => n + (el.contains(tn) ? 1 : 0), 0);
+    const rectOf = (tn) => {
+      const r = document.createRange();
+      r.selectNodeContents(tn);
+      return r.getBoundingClientRect();
+    };
+
+    // 2) Un bloc par fourmi : le plus grand ancêtre qui ne contient qu'une seule durée
+    const blocks = [];
+    const seen = new Set();
+    timeNodes.forEach(({ node: tn, sec }) => {
+      let el = tn.parentElement;
+      if (!el) return;
+      while (el.parentElement && el.parentElement !== document.body && countIn(el.parentElement) === 1) el = el.parentElement;
+      if (seen.has(el)) return;
+      const txt = el.textContent || "";
+      if (!el.querySelector("img") || /Annuler/i.test(txt)) return; // file d'attente du haut de page
+      const br = el.getBoundingClientRect();
+      const tr = rectOf(tn);
+      if (!(br.width > 0) || tr.left < br.left + br.width * 0.45) return; // la durée par fourmi est dans la colonne de droite
+      seen.add(el);
+      // Vie / attaque / défense : trois petits nombres dans la colonne de gauche, de haut en bas
+      const stats = [];
+      const w2 = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      let n2;
+      while ((n2 = w2.nextNode())) {
+        if (!/^\d{1,4}$/.test((n2.nodeValue || "").trim())) continue;
+        const rr = rectOf(n2);
+        if (rr.width > 0 && rr.left < br.left + br.width * 0.3) stats.push({ v: Number(n2.nodeValue.trim()), top: rr.top });
+      }
+      stats.sort((a, b) => a.top - b.top);
+      blocks.push({ el, sec, stats: stats.length === 3 ? stats.map((x) => x.v) : null });
+    });
+    if (!blocks.length) {
+      console.warn("[fmz] page Reine : aucune fourmi reconnue pour le temps de ponte");
+      return;
+    }
+
+    const lvl = ownTdpLevel();
+    const sig = JSON.stringify([lvl, blocks.map((b) => [b.sec, b.stats])]);
+    if (sig === lastReineInfoSig && document.querySelector(".fmz-reine-info")) return;
+    lastReineInfoSig = sig;
+    document.querySelectorAll(".fmz-reine-info").forEach((e) => e.remove());
+
+    blocks.forEach(({ el, sec, stats }) => {
+      const steps = [];
+      for (let k = 1; k <= REINE_TDP_STEPS; k++) {
+        const label = lvl != null ? `niv. ${lvl + k}` : `+${k}`;
+        steps.push(`<span style="white-space:nowrap">${label} : <b>${formatReineSeconds(sec * Math.pow(REINE_TDP_FACTOR, k))}</b></span>`);
+      }
+      const perDay = Math.floor(86400 / sec);
+      let statsHtml = "";
+      if (stats) {
+        const [vie, att, def] = stats;
+        statsHtml =
+          `<span style="white-space:nowrap">❤ Vie <b>${formatNumber(perDay * vie)}</b></span>` +
+          `<span style="white-space:nowrap">⚔ Att. <b>${formatNumber(perDay * att)}</b></span>` +
+          `<span style="white-space:nowrap">🛡 Déf. <b>${formatNumber(perDay * def)}</b></span>`;
+      }
+      const box = document.createElement("div");
+      box.className = "fmz-reine-info";
+      box.style.cssText = "font:11px/1.4 Arial,sans-serif;color:#3b2a10;background:rgba(255,255,255,.35);border:1px solid rgba(120,85,30,.35);border-radius:6px;padding:3px 6px;margin-top:4px;clear:both";
+      box.innerHTML =
+        `<div style="display:flex;flex-wrap:wrap;gap:2px 8px"><span style="white-space:nowrap">⏱ TDP</span>${steps.join("")}</div>` +
+        `<div style="display:flex;flex-wrap:wrap;gap:2px 8px"><span style="white-space:nowrap">24 h : <b>${formatNumber(perDay)}</b> fourmis</span>${statsHtml}</div>`;
+      // On range l'encart dans la colonne qui contient le plus de texte (le descriptif de la fourmi)
+      let host = el;
+      if (el.tagName === "TR") {
+        const tds = Array.from(el.children).filter((c) => /^(TD|TH)$/.test(c.tagName));
+        if (tds.length) host = tds.reduce((best, c) => ((c.textContent || "").length > (best.textContent || "").length ? c : best), tds[0]);
+      }
+      host.appendChild(box);
+    });
   }
 
   // ===== Cadran de la pomme (en haut à gauche, sur toutes les pages) : ouvrières, pommes, bois, terrain de chasse =====
@@ -14731,6 +14858,7 @@
       try { setupLevelCostPreview(); } catch (e) { console.warn("[fmz] aperçu des niveaux", e); }
     }
     if (IS_REINE) scrapeReinePage();
+    if (IS_REINE) { try { setupReineInfo(); } catch (e) { console.warn("[fmz] page Reine", e); } }
     try { scanResourcePanel(); } catch (e) {}
     if (IS_FORUM) {
       scanForumMovements();
