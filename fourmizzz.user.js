@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.19.0
+// @version      1.20.0
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.19.0";
+    return "1.20.0";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -14761,7 +14761,7 @@
   function bldBuildPanelHtml(name, L, tgtLevel, nums) {
     const T = tgtLevel != null ? tgtLevel : L;
     const r = bldResolveCosts(name, T, nums);
-    const title = `<div class="fmz-bld-title">5 prochains niveaux · ${esc(name)}</div>`;
+    const title = "";
     if (r.error) return `${title}<div class="fmz-bld-note">${esc(r.error)}</div>`;
     const first = T + 1;
     const rows = [];
@@ -14786,19 +14786,15 @@
     const st = document.createElement("style");
     st.id = "fmz-bld-style";
     st.textContent = `
-      button.fmz-bld-arrow { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 24px; margin: 0 0 0 6px; padding: 0; vertical-align: middle; border: 1px solid rgba(96,165,250,.45); border-radius: 8px; background: #0f172a; color: #93c5fd; font-size: 14px; line-height: 1; cursor: pointer; }
-      button.fmz-bld-arrow::before { content: "▾"; transition: transform .15s; }
-      button.fmz-bld-arrow[aria-expanded="true"] { background: #1e3a5f; }
-      button.fmz-bld-arrow[aria-expanded="true"]::before { transform: rotate(180deg); }
-      div.fmz-bld-prev { display: none; margin: 8px 0 4px; padding: 10px 12px; border: 1px solid rgba(96,165,250,.3); border-radius: 12px; background: #0b1220; color: #e2e8f0; box-shadow: 0 6px 18px rgba(0,0,0,.35); font-size: 12px; font-style: normal; font-weight: 400; line-height: 1.4; text-align: left; clear: both; }
-      div.fmz-bld-prev.fmz-bld-open { display: block; }
-      div.fmz-bld-prev .fmz-bld-title { font-weight: 700; margin-bottom: 6px; color: #f8fafc; }
-      div.fmz-bld-prev .fmz-bld-scroll { overflow-x: auto; max-width: 100%; }
+      div.fmz-bld-prev { display: block; margin: 6px 0 2px; padding: 3px 6px; border: 1px solid rgba(120,85,30,.35); border-radius: 6px; background: rgba(255,255,255,.35); color: #3b2a10; font: 400 11px/1.4 Arial, sans-serif; font-style: normal; text-align: left; clear: both; }
+      div.fmz-bld-prev .fmz-bld-hdr { display: flex; justify-content: space-between; gap: 6px; cursor: pointer; font-weight: 700; }
+      div.fmz-bld-prev .fmz-bld-scroll { overflow-x: auto; max-width: 100%; margin-top: 2px; }
       div.fmz-bld-prev table.fmz-bld-t { border-collapse: collapse; width: 100%; background: transparent; }
-      div.fmz-bld-prev table.fmz-bld-t th, div.fmz-bld-prev table.fmz-bld-t td { padding: 4px 6px; border: 0; border-bottom: 1px solid rgba(148,163,184,.15); text-align: right; white-space: nowrap; background: transparent; color: #e2e8f0; }
+      div.fmz-bld-prev table.fmz-bld-t th, div.fmz-bld-prev table.fmz-bld-t td { padding: 2px 6px; border: 0; border-bottom: 1px dashed rgba(120,85,30,.3); text-align: right; white-space: nowrap; background: transparent; color: #3b2a10; font: 400 11px/1.4 Arial, sans-serif; }
       div.fmz-bld-prev table.fmz-bld-t th:first-child, div.fmz-bld-prev table.fmz-bld-t td:first-child { text-align: left; }
-      div.fmz-bld-prev table.fmz-bld-t th { font-weight: 700; color: #93c5fd; }
-      div.fmz-bld-prev .fmz-bld-note { margin-top: 6px; font-size: 11px; color: #94a3b8; }
+      div.fmz-bld-prev table.fmz-bld-t th { font-weight: 700; }
+      div.fmz-bld-prev table.fmz-bld-t td:first-child { font-weight: 700; }
+      div.fmz-bld-prev .fmz-bld-note { margin-top: 3px; font-size: 10px; color: #6b5a3c; }
     `;
     (document.head || document.documentElement).appendChild(st);
   }
@@ -14816,6 +14812,24 @@
       .replace(/&amp;/gi, "&")
       .replace(/\s+/g, " ")
       .trim();
+  }
+
+  // Encarts « prochains niveaux » : repliés par défaut, un seul réglage pour tous les éléments de la page
+  const BLD_PREV_OPEN_KEY = "fmz_bld_prev_open_v1";
+  function bldPrevOpen() {
+    try { return localStorage.getItem(BLD_PREV_OPEN_KEY) === "1"; } catch (e) { return false; }
+  }
+  function applyBldPrevOpen(open) {
+    document.querySelectorAll(".fmz-bld-prev").forEach((panel) => {
+      const body = panel.querySelector(".fmz-bld-body");
+      const arrow = panel.querySelector(".fmz-bld-arrowtxt");
+      if (!body) return;
+      if (open && typeof panel._fmzRender === "function") {
+        try { panel._fmzRender(); } catch (e) {}
+      }
+      body.style.display = open ? "" : "none";
+      if (arrow) arrow.textContent = open ? "▾" : "▸";
+    });
   }
 
   let lastBldPrevScan = 0;
@@ -14859,33 +14873,31 @@
       const m = bldCleanText(container).match(levelRe);
       seen.add(name);
       el.setAttribute("data-fmz-bld", name);
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "fmz-bld-arrow";
-      btn.setAttribute("aria-expanded", "false");
-      btn.setAttribute("aria-label", "5 prochains niveaux et leur prix");
-      btn.title = "Voir les 5 prochains niveaux et leur prix";
       const panel = document.createElement("div");
       panel.className = "fmz-bld-prev";
       const host = el.closest("td") || container;
-      btn.addEventListener("click", (ev) => {
+      panel.innerHTML =
+        `<div class="fmz-bld-hdr" title="Replier / déplier"><span>📈 5 prochains niveaux et leur prix</span><span class="fmz-bld-arrowtxt"></span></div>` +
+        `<div class="fmz-bld-body"></div>`;
+      const body = panel.querySelector(".fmz-bld-body");
+      const renderPanel = () => {
+        // Niveau et prix relus à l'affichage : la page peut avoir changé depuis l'injection
+        const txt = bldCleanText(container);
+        const lm = txt.match(levelRe) || m;
+        const L = parseInt(lm[1], 10);
+        const tgt = lm[2] ? parseInt(lm[2], 10) : null;
+        body.innerHTML = bldBuildPanelHtml(name, L, tgt, bldParseCostNumbers(txt.replace(/niveau\s+\d+(?:\s*(?:->|→|➔|➜)\s*\d+)?/i, " ")));
+      };
+      panel._fmzRender = renderPanel;
+      panel.querySelector(".fmz-bld-hdr").addEventListener("click", (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
-        const open = !panel.classList.contains("fmz-bld-open");
-        if (open) {
-          // Niveau et prix relus à l'ouverture : la page peut avoir changé depuis l'injection
-          const txt = bldCleanText(container);
-          const lm = txt.match(levelRe) || m;
-          const L = parseInt(lm[1], 10);
-          const tgt = lm[2] ? parseInt(lm[2], 10) : null;
-          panel.innerHTML = bldBuildPanelHtml(name, L, tgt, bldParseCostNumbers(txt.replace(/niveau\s+\d+(?:\s*(?:->|→|➔|➜)\s*\d+)?/i, " ")));
-          if (!panel.parentNode) host.appendChild(panel);
-        }
-        panel.classList.toggle("fmz-bld-open", open);
-        btn.setAttribute("aria-expanded", open ? "true" : "false");
+        const open = !bldPrevOpen();
+        try { localStorage.setItem(BLD_PREV_OPEN_KEY, open ? "1" : "0"); } catch (e) {}
+        applyBldPrevOpen(open);
       });
-      el.insertAdjacentElement("afterend", btn);
       host.appendChild(panel);
+      applyBldPrevOpen(bldPrevOpen());
     });
   }
 
