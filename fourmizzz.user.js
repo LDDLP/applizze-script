@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.21.0
+// @version      1.21.1
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.21.0";
+    return "1.21.1";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -112,8 +112,8 @@
   let rosterState = { players: [], codeRequired: false, fetchedAt: 0, loading: false, fromServer: false, error: "" };
 
   // Espacement minimal entre deux envois du même type (moins d'écritures côté Worker / KV).
-  // Les données les plus changeantes (TDC, stats) ne partent qu'une fois toutes les 5 min ; le dernier état est toujours envoyé.
-  const SEND_MIN_GAP_MS = { players: 5 * 60 * 1000, stats: 5 * 60 * 1000, hunts: 20000, attacks: 20000 };
+  // Les données les plus changeantes (TDC, stats) ne partent qu'une fois par minute ; le dernier état est toujours envoyé.
+  const SEND_MIN_GAP_MS = { players: 60 * 1000, stats: 60 * 1000, hunts: 15000, attacks: 15000 };
   const pendingSends = {};
   const pendingTimers = {};
 
@@ -4485,14 +4485,14 @@
   const IDLE_AFTER_MS = 10 * 60 * 1000;
 
   function computeSyncDelay() {
-    if (document.hidden) return 5 * 60 * 1000;
+    if (document.hidden) return 3 * 60 * 1000;
     const now = Date.now();
     const idle = now - lastUserActivityAt > IDLE_AFTER_MS;
-    if (hasUrgentMovement(now)) return idle ? 90000 : 30000;
-    if (idle) return 10 * 60 * 1000;
+    if (hasUrgentMovement(now)) return idle ? 60000 : 15000;
+    if (idle) return 5 * 60 * 1000;
     const hasOpenOrder = Array.isArray(convoyOrders) && convoyOrders.some((o) => o && o.status !== "done");
-    if (hasOpenOrder) return unchangedStreak >= 4 ? 120000 : 60000;
-    return unchangedStreak >= 4 ? 5 * 60 * 1000 : 90000;
+    if (hasOpenOrder) return unchangedStreak >= 4 ? 60000 : 30000;
+    return unchangedStreak >= 4 ? 2 * 60 * 1000 : 45000;
   }
 
   function schedulePull(delay) {
@@ -6591,7 +6591,7 @@
   }
 
   const RES_SHARE_AT_KEY = "fmz_res_share_at_v1";
-  const RES_SHARE_MS = 30 * 60 * 1000; // partage des stocks avec l'alliance : au plus toutes les 30 min (limite KV)
+  const RES_SHARE_MS = 5 * 60 * 1000; // partage des stocks avec l'alliance : au plus toutes les 5 min
 
   function scanResourcePanel() {
     if (!document.body) return;
@@ -6607,7 +6607,7 @@
     } catch (e) {}
     const me = getDevUser();
     const workersPatch = Number.isFinite(v.workers) ? { workers: v.workers } : {};
-    // Partage des stocks exacts (page joueur de chacun) : une fois au premier relevé, puis toutes les 30 min
+    // Partage des stocks exacts (page joueur de chacun) : une fois au premier relevé, puis toutes les 5 min
     let lastShare = 0;
     try { lastShare = Number(localStorage.getItem(RES_SHARE_AT_KEY) || 0); } catch (e) {}
     const knownMe = getKnownAllianceKeys().has(normalizePseudo(me));
@@ -6643,7 +6643,7 @@
   const WOOD_TICK_MS = 30 * 60 * 1000;
   const STOCK_FRESH_MS = 30 * 60 * 1000; // sous ce délai, la valeur n'est pas marquée « estimée »
   const STOCK_DRIFT_PCT = 0.02; // écart cadran / estimation qui déclenche un envoi immédiat
-  const STOCK_DRIFT_MIN_GAP_MS = 5 * 60 * 1000;
+  const STOCK_DRIFT_MIN_GAP_MS = 60 * 1000;
 
   function stockCapsOf(prof) {
     const bw = (prof.buildings || {})["Entrepôt de Matériaux"];
