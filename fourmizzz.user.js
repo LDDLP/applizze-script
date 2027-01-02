@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.21.1
+// @version      1.22.0
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.21.1";
+    return "1.22.0";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -1075,7 +1075,7 @@
 
   function readPageTextWithoutOwnUi() {
     const hidden = [];
-    document.querySelectorAll("#fmz-gb-root, #fmz-gb-left-dock, #fmz-armee-badge-wrap, #fmz-celebration-layer, .fmz-bld-prev, .fmz-bld-arrow, .fmz-reine-info, #fmz-carte-map").forEach((el) => {
+    document.querySelectorAll("#fmz-gb-root, #fmz-gb-left-dock, #fmz-armee-badge-wrap, #fmz-celebration-layer, .fmz-bld-prev, .fmz-bld-arrow, .fmz-reine-info, #fmz-carte-map, #fmz-commerce-room").forEach((el) => {
       hidden.push([el, el.style.visibility]);
       el.style.visibility = "hidden";
     });
@@ -6738,6 +6738,24 @@
     return { known: true, wood, food, ...caps, at: base.at, estimated: dt > STOCK_FRESH_MS, inflightWood, inflightFood };
   }
 
+  // Convois encore en route vers un joueur (pas encore arrivés) : bois, pommes, nombre et prochaine arrivée
+  function incomingConvoysOf(pseudo, now = Date.now()) {
+    const norm = normalizePseudo(pseudo);
+    const out = { wood: 0, food: 0, n: 0, next: 0 };
+    if (!norm) return out;
+    try {
+      collectStockConvoys().forEach((c) => {
+        if (c.toN === norm && c.arrivalAt > now) {
+          out.wood += c.wood;
+          out.food += c.apples;
+          out.n++;
+          if (!out.next || c.arrivalAt < out.next) out.next = c.arrivalAt;
+        }
+      });
+    } catch (e) {}
+    return out;
+  }
+
   // Place restante pour du bois chez un joueur (convois déjà en route comptés)
   function roomForWood(pseudo, now = Date.now()) {
     const est = estimatePlayerStock(pseudo, now);
@@ -10736,20 +10754,33 @@
       const rows = names.filter((n) => data[n]).map((n) => levelRow(n, data[n]));
       return rows.length ? rows.join("") : `<div class="fmz-gb-empty">${esc(emptyText)}</div>`;
     };
-    const stockLine = (icon, label, amount, bName) => {
+    const incoming = incomingConvoysOf(displayName, now);
+    const stockLine = (icon, label, amount, bName, inflight) => {
       const b = (prof.buildings || {})[bName];
       const cap = b ? warehouseCapacity(Number(b.level)) : null;
       const capTxt = cap ? ` / <b>${formatNumber(cap)}</b>` : "";
       const pct = cap ? ` · ${Math.round((amount / cap) * 1000) / 10} %` : "";
-      return `<div class="fmz-gb-row"><div class="fmz-gb-row-top"><span>${icon} <b>${label}</b></span><span>${resView && resView.estimated ? "≈ " : ""}<b>${formatNumber(amount)}</b>${capTxt}${pct}</span></div></div>`;
+      // Convois encore en route vers ce joueur : comptés dans la place réellement disponible
+      let after = "";
+      const inf = Number(inflight) || 0;
+      if (inf > 0) {
+        const nextTxt = incoming.next ? ` · prochain dans ${formatDuration(Math.max(0, Math.ceil((incoming.next - now) / 1000)))}` : "";
+        after += `<div class="fmz-gb-sub">🚚 <b>+${formatNumber(inf)}</b> en route (${incoming.n} convoi${incoming.n > 1 ? "s" : ""}${nextTxt})${cap ? ` → ≈ <b>${formatNumber(Math.min(cap, amount + inf))}</b> à l'arrivée` : ""}</div>`;
+      }
+      if (cap) {
+        const room = Math.max(0, cap - amount - inf);
+        const dot = room <= 0 ? "🔴" : room < cap * 0.1 ? "🟠" : "🟢";
+        after += `<div class="fmz-gb-sub">${dot} Place disponible : <b>${formatNumber(room)}</b>${inf > 0 ? " (convois en route compris)" : ""}</div>`;
+      }
+      return `<div class="fmz-gb-row"><div class="fmz-gb-row-top"><span>${icon} <b>${label}</b></span><span>${resView && resView.estimated ? "≈ " : ""}<b>${formatNumber(amount)}</b>${capTxt}${pct}</span></div>${after}</div>`;
     };
     const stocksHtml = `<div class="fmz-gb-sec">
           <div class="fmz-gb-sec-title"><span>📦 Stocks actuels</span><span>${isMe ? `<button type="button" class="fmz-gb-btn" data-res-diag-open="1" title="Diagnostic du cadran">🔎</button>` : ""}</span></div>
           <div class="fmz-gb-sec-body">
             ${resView
-              ? stockLine("🍎", "Pommes", resView.food, "Entrepôt de Nourriture") +
+              ? stockLine("🍎", "Pommes", resView.food, "Entrepôt de Nourriture", incoming.food) +
                 foodFillHtml(prof, resView.food, now) +
-                stockLine("🪵", "Bois", resView.wood, "Entrepôt de Matériaux") +
+                stockLine("🪵", "Bois", resView.wood, "Entrepôt de Matériaux", incoming.wood) +
                 (isMe && liveRes && Number.isFinite(Number(liveRes.workers))
                   ? `<div class="fmz-gb-sub">👷 Ouvrières : <b>${formatNumber(liveRes.workers)}</b>${Number.isFinite(Number(liveRes.tdc)) ? ` · 🌿 Terrain de chasse : <b>${formatNumber(liveRes.tdc)}</b> cm²` : ""}</div>`
                   : "") +
@@ -13945,6 +13976,87 @@
     if (open) { forumMapCollect(); tick(true); startLoop(); }
   }
 
+
+  // ---------- Page Commerce : place disponible chez le destinataire sélectionné (convois en cours compris) ----------
+  let commerceRoomTimer = null;
+  let commerceRoomSig = "";
+  function commerceFormFields() {
+    const vis = (el) => {
+      if (!el || el.closest("#fmz-gb-root, #fmz-gb-left-dock, .fmz-inline, #fmz-commerce-room")) return false;
+      const type = String(el.type || "").toLowerCase();
+      if (["hidden", "submit", "button", "checkbox", "radio", "reset", "file", "image"].includes(type)) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const fields = Array.from(document.querySelectorAll("input, select")).filter(vis);
+    const rowTxt = (f) => foldName(((f.closest("tr") || f.parentElement || {}).textContent) || "");
+    const attrs = (f) => `${f.name || ""} ${f.id || ""} ${f.placeholder || ""}`.toLowerCase();
+    const recipient = fields.find((f) => /destinataire/.test(rowTxt(f))) || fields.find((f) => /destinataire|pseudo|joueur|recipient/.test(attrs(f)));
+    const apples = fields.find((f) => f !== recipient && (/nourriture|pomme/.test(rowTxt(f)) || /pomme|nourri|food|apple/.test(attrs(f))));
+    const wood = fields.find((f) => f !== recipient && f !== apples && (/materiau|bois/.test(rowTxt(f)) || /bois|mat[eé]riau|wood/.test(attrs(f))));
+    return { recipient: recipient || null, apples: apples || null, wood: wood || null };
+  }
+
+  function updateCommerceRoomBox() {
+    if (!IS_COMMERCE || !document.body) return;
+    const { recipient, apples, wood } = commerceFormFields();
+    let box = document.getElementById("fmz-commerce-room");
+    if (!recipient) { if (box) box.style.display = "none"; return; }
+    if (!box) {
+      box = document.createElement("div");
+      box.id = "fmz-commerce-room";
+      box.style.cssText = "font:12px/1.45 Arial,sans-serif;color:#3b2a10;background:rgba(255,255,255,.35);border:1px solid rgba(120,85,30,.35);border-radius:6px;padding:5px 9px;margin:8px 0;max-width:460px;display:none";
+      const anchor = recipient.closest("table") || recipient.closest("form") || recipient.parentElement;
+      if (!anchor || !anchor.parentNode) return;
+      anchor.parentNode.insertBefore(box, anchor);
+    }
+    const raw = recipient.tagName === "SELECT"
+      ? String((recipient.options[recipient.selectedIndex] || {}).textContent || recipient.value || "")
+      : String(recipient.value || "");
+    const typed = raw.trim();
+    const key = normalizePseudo(typed);
+    const known = key && getKnownAllianceKeys().has(key);
+    if (!typed || !known) { box.style.display = "none"; commerceRoomSig = ""; return; }
+    const now = Date.now();
+    const name = playerDisplayName(typed);
+    const num = (el) => (el ? Math.max(0, parseInt(String(el.value || "").replace(/[^\d]/g, ""), 10) || 0) : 0);
+    const sendWood = num(wood), sendFood = num(apples);
+    const est = estimatePlayerStock(name, now);
+    const inc = incomingConvoysOf(name, now);
+    let html;
+    if (!est || !est.known) {
+      html = `<div style="font-weight:700">📦 Place disponible chez ${esc(name)}</div><div style="color:#6b5a3c">Stock non relevé : place inconnue.</div>`;
+    } else {
+      const line = (icon, label, stock, cap, inflight, send) => {
+        if (!cap) return `<div>${icon} ${label} : capacité inconnue</div>`;
+        const room = Math.max(0, cap - stock - inflight);
+        const dot = room <= 0 ? "🔴" : room < cap * 0.1 ? "🟠" : "🟢";
+        const warn = send > room ? ` <span style="color:#b91c1c;font-weight:700">⚠ ton envoi (${formatNumber(send)}) dépasse de ${formatNumber(send - room)}</span>` : "";
+        return `<div>${icon} ${label} : ${dot} <b>${formatNumber(room)}</b> libres <span style="color:#6b5a3c">— stock ${est.estimated ? "≈ " : ""}${formatNumber(stock)} / ${formatNumber(cap)}${inflight > 0 ? `, +${formatNumber(inflight)} en route` : ""}</span>${warn}</div>`;
+      };
+      html = `<div style="font-weight:700">📦 Place disponible chez ${esc(name)}</div>` +
+        line("🪵", "Matériaux", est.wood, est.capWood, est.inflightWood, sendWood) +
+        line("🍎", "Nourriture", est.food, est.capFood, est.inflightFood, sendFood) +
+        `<div style="font-size:10px;color:#6b5a3c;margin-top:2px">Relevé ${esc(stockAgoLabel(est.at, now))}${est.estimated ? " (estimation)" : ""} · ${inc.n ? `${inc.n} convoi${inc.n > 1 ? "s" : ""} en route déjà compté${inc.n > 1 ? "s" : ""}` : "aucun convoi en route"}</div>`;
+    }
+    box.style.display = "block";
+    if (html !== commerceRoomSig) {
+      commerceRoomSig = html;
+      box.innerHTML = html;
+    }
+  }
+
+  function setupCommerceRoomBox() {
+    if (!IS_COMMERCE) return;
+    try { updateCommerceRoomBox(); } catch (e) { console.warn("[fmz] place destinataire", e); }
+    if (commerceRoomTimer) return;
+    // Le destinataire se choisit parfois par autocomplétion sans évènement fiable : on relit la valeur régulièrement
+    commerceRoomTimer = setInterval(() => {
+      if (document.hidden) return;
+      try { updateCommerceRoomBox(); } catch (e) {}
+    }, 700);
+  }
+
   let commerceCalibBound = false;
 
   // ===== Page Construction / Laboratoire : petite flèche « 5 prochains niveaux et leur prix » =====
@@ -14221,6 +14333,7 @@
     if (IS_ATTACK_PAGE) reconcileArmeeAttacks();
     if (IS_ENNEMIE) setupAllianceAttackLimitBubble();
     if (IS_COMMERCE) {
+      setupCommerceRoomBox();
       calibrateCarryRatio();
       if (!commerceCalibBound) {
         commerceCalibBound = true;
