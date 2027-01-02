@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.25.0
+// @version      1.25.1
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.25.0";
+    return "1.25.1";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -5673,31 +5673,51 @@
   const floodWrite = (store, key, val) => { try { store.setItem(key, JSON.stringify(val)); } catch (e) {} };
   const floodOwnUi = ".fmz-inline, #fmz-gb-root, #fmz-gb-left-dock, #fmz-fl-box";
 
-  // Total des troupes en garnison (Terrain de chasse + Dôme + Loge)
+  // Total des troupes en garnison : lu dans le texte affiché, quelle que soit la structure du tableau
   function scanGarrison() {
-    const codes = ["JSN", "SN", "NE", "JS", "S", "C", "CE", "A", "AE", "SE", "TK", "T", "TE"];
-    let total = 0, table = null;
-    document.querySelectorAll("tr").forEach((tr) => {
-      const cells = Array.from(tr.cells || []);
-      if (tr.closest(floodOwnUi) || cells.length < 2 || !codes.includes((cells[0].textContent || "").trim().toUpperCase())) return;
-      table = table || tr.closest("table");
-      cells.slice(1).forEach((c) => { total += Number((c.textContent || "").replace(/\D/g, "")) || 0; });
-    });
-    return { total, table };
+    const codes = /^(JSN|SN|NE|JS|S|CE|C|AE|A|SE|TK|TE|T)$/i;
+    const box = document.getElementById("fmz-fl-box");
+    let text = document.body.innerText || "";
+    if (box) text = text.split(box.innerText).join("");
+    const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+    let total = 0, on = false;
+    for (const line of lines) {
+      const parts = line.split("\t").map((p) => p.trim());
+      const head = parts[0].split(/\s+/)[0];
+      if (codes.test(head)) {
+        on = true;
+        const rest = parts.length > 1 ? parts.slice(1) : [line.slice(head.length)];
+        rest.forEach((p) => { total += Number(p.replace(/\D/g, "")) || 0; });
+      } else if (on && /^[<‹❮\s]*\d[\d\s]*$/.test(line)) total += Number(line.replace(/\D/g, "")) || 0;
+      else if (on && !/^[<‹❮]+$/.test(line)) on = false;
+    }
+    return total;
+  }
+
+  function floodBox() {
+    let box = document.getElementById("fmz-fl-box");
+    if (box) return box;
+    box = document.createElement("div");
+    box.id = "fmz-fl-box";
+    box.style.cssText = "margin:10px 4px;padding:10px 12px;border:1px solid rgba(96,165,250,.3);border-radius:12px;background:#0b1220;color:#e2e8f0;font-size:13px;line-height:1.5;text-align:left;clear:both";
+    const title = Array.from(document.querySelectorAll("h1,h2,h3,h4,div,span,strong,b,p,caption,th,td"))
+      .find((el) => !el.closest(floodOwnUi) && /^troupes en garnison$/i.test((el.textContent || "").trim()));
+    const table = title && title.closest("table");
+    const anchor = table || title;
+    if (anchor) anchor.parentNode.insertBefore(box, anchor);
+    else document.body.insertBefore(box, document.body.firstChild);
+    return box;
   }
 
   function renderFloodBox() {
     if (!IS_ARMEE || !document.body) return;
-    const { total, table } = scanGarrison();
-    if (!table) return;
-    let box = document.getElementById("fmz-fl-box");
-    if (!box) {
-      box = document.createElement("div");
-      box.id = "fmz-fl-box";
-      box.style.cssText = "margin:10px 4px;padding:10px 12px;border:1px solid rgba(96,165,250,.3);border-radius:12px;background:#0b1220;color:#e2e8f0;font-size:13px;line-height:1.5;text-align:left";
-      const anchor = table.parentElement || table;
-      anchor.parentNode.insertBefore(box, anchor);
-    }
+    const box = floodBox();
+    try { fillFloodBox(box); }
+    catch (e) { box.textContent = "🌊 Floods : erreur « " + ((e && e.message) || e) + " ». Envoie une capture de ce message."; }
+  }
+
+  function fillFloodBox(box) {
+    const total = scanGarrison();
     const names = floodRead(localStorage, FLOOD_NAMES_KEY, Object.keys(readRankMap()));
     const now = Date.now(), res = total ? planFloods(names, getDevUser(), now, total) : null;
     const rows = [];
@@ -5707,6 +5727,7 @@
     });
     rows.sort((a, b) => a.n - b.n);
     let html = `<b>🌊 Floods conseillés</b> · armée : ${formatNumber(total)}`;
+    if (!total) html += "<div>Armée illisible ou garnison vide.</div>"; else
     if (!names.length) html += "<div>Ouvre d'abord la page Membres pour lire les rangs.</div>";
     else if (!rows.length) html += "<div>Aucun flood à lancer maintenant.</div>";
     else html += `<div>À lancer dans l'ordre : +${formatNumber(res.total)} cm²</div>` + rows.map((f) =>
