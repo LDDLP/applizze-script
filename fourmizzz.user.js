@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.25.1
+// @version      1.26.0
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.25.1";
+    return "1.26.0";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -5622,33 +5622,35 @@
       t.tdc = Number(sim.get(t.key) ?? getPlayerTdc(t.name)) || 0;
       t.mine = Number(sim.get(meKey) ?? base);
     });
-    let states = [{ gain: 0, left: ants > 0 ? ants : Infinity, hits: [] }];
-    for (const t of all.filter((x) => x.tdc > 0 && now + x.ms > lastArrival)) {
-      const best = new Map();
-      const keep = (st) => {
-        const k = Math.floor(st.gain / Math.max(1, base * 0.01)), old = best.get(k);
-        if (!old || st.gain > old.gain || (st.gain === old.gain && st.hits.length < old.hits.length)) best.set(k, st);
-      };
-      for (const st of states) {
-        keep(st);
-        let cur = st, tdc = t.tdc;
-        for (let i = 0; i < 10 && cur.left > 0; i++) {
-          const a = t.mine + cur.gain, take = Math.min(Math.floor(tdc * 0.2), cur.left);
-          if (take <= 0 || tdc < a * 0.5 || tdc > a * 3) break;
-          cur = { gain: cur.gain + take, left: cur.left - take, hits: [...cur.hits, { t, take }] };
-          tdc -= take;
-          keep(cur);
-        }
-      }
-      states = [...best.values()];
-    }
-    // On écarte les plans qui feraient échouer une attaque déjà en route
+    // Priorité : le rang le plus bas, puis le plus petit TDC. Tout part maintenant : les numéros suivent
+    // les trajets croissants, et un flood prioritaire déjà retenu ne doit jamais devenir impossible.
     const failing = (extra) => new Set([...simulateTimeline(now, [], Infinity, extra).attacks].filter(([, e]) => e.willFail).map(([k]) => k));
     const before = failing([]);
     const toAttack = (h, i) => ({ id: "fmz-plan-" + i, attacker: me, target: h.t.name, ants: h.take, arrivalAt: now + h.t.ms + i * 1000 });
-    const chosen = states.sort((a, b) => b.gain - a.gain).slice(0, 100)
-      .find((st) => [...failing(st.hits.map(toAttack))].every((k) => before.has(k) || k.startsWith("fmz-plan-")));
-    if (!chosen) return res;
+    const valid = (hits) => {
+      let gain = 0;
+      for (const h of hits) {
+        const a = h.t.mine + gain;
+        if (h.tdc < a * 0.5 || h.tdc > a * 3) return false;
+        gain += h.take;
+      }
+      return [...failing(hits.map(toAttack))].every((k) => before.has(k) || k.startsWith("fmz-plan-"));
+    };
+    let hits = [], left = ants > 0 ? ants : Infinity;
+    const priority = all.filter((x) => x.tdc > 0).sort((a, b) => height(a.name) - height(b.name) || a.tdc - b.tdc);
+    for (const t of priority.filter((x) => now + x.ms > lastArrival)) {
+      let tdc = t.tdc;
+      for (let i = 0; i < 10 && left > 0; i++) {
+        const take = Math.min(Math.floor(tdc * 0.2), left);
+        if (take <= 0) break;
+        const next = [...hits, { t, take, tdc }].sort((a, b) => a.t.ms - b.t.ms || a.t.key.localeCompare(b.t.key) || b.tdc - a.tdc);
+        if (!valid(next)) break;
+        hits = next;
+        left -= take;
+        tdc -= take;
+      }
+    }
+    const chosen = { hits, gain: hits.reduce((sum, h) => sum + h.take, 0) };
     const planned = chosen.hits.map(toAttack);
     chosen.hits.forEach((h, i) => {
       if (!res.plan.has(h.t.key)) res.plan.set(h.t.key, []);
@@ -5657,12 +5659,12 @@
     res.total = chosen.gain;
     // Bonus : une cible trop proche pour maintenant, à lancer plus tard
     const end = planned.reduce((m, a) => Math.max(m, a.arrivalAt), lastArrival);
-    for (const t of all) {
+    for (const t of priority) {
       const launchAt = end + 1000 - t.ms;
       if (launchAt <= now + 60000) continue;
       const sim = at(end + 1000, planned), tdc = sim.get(t.key) ?? t.tdc, a = sim.get(meKey) ?? base;
       const take = Math.floor(tdc * 0.2);
-      if (take > 0 && tdc >= a * 0.5 && tdc <= a * 3 && (!res.bonus || take > res.bonus.take)) res.bonus = { name: t.name, take, launchAt };
+      if (take > 0 && tdc >= a * 0.5 && tdc <= a * 3) { res.bonus = { name: t.name, take, launchAt }; break; }
     }
     return res;
   }
