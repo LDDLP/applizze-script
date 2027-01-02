@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.24.1
+// @version      1.25.0
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.24.1";
+    return "1.25.0";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -5667,72 +5667,120 @@
     return res;
   }
 
-  const FLOOD_ANTS_KEY = "fmz_flood_ants";
-  const FLOOD_ANTS_AT_KEY = "fmz_flood_ants_at";
+  // ===== Floods conseillés : page Armée (scan + liste) et pré-remplissage de la page d'attaque =====
+  const FLOOD_JOB_KEY = "fmz_flood_job", FLOOD_IDS_KEY = "fmz_flood_ids", FLOOD_NAMES_KEY = "fmz_flood_names";
+  const floodRead = (store, key, def) => { try { return JSON.parse(store.getItem(key)) || def; } catch (e) { return def; } };
+  const floodWrite = (store, key, val) => { try { store.setItem(key, JSON.stringify(val)); } catch (e) {} };
+  const floodOwnUi = ".fmz-inline, #fmz-gb-root, #fmz-gb-left-dock, #fmz-fl-box";
 
-  // Page d'attaque : le formulaire est pré-rempli avec l'armée disponible, on la mémorise.
-  // On lit la valeur d'origine (defaultValue), pas ce qui a été modifié à la main.
-  function saveFloodArmy() {
-    if (!IS_ENNEMIE) return;
-    let total = 0;
+  // Total des troupes en garnison (Terrain de chasse + Dôme + Loge)
+  function scanGarrison() {
+    const codes = ["JSN", "SN", "NE", "JS", "S", "C", "CE", "A", "AE", "SE", "TK", "T", "TE"];
+    let total = 0, table = null;
     document.querySelectorAll("tr").forEach((tr) => {
-      if (tr.closest(".fmz-inline, #fmz-gb-root, #fmz-gb-left-dock")) return;
-      const first = tr.querySelector("td, th");
-      if (!first || !ATTACK_UNIT_LABELS.includes(foldName(first.textContent))) return;
-      tr.querySelectorAll("input[type='text'], input[type='number'], input:not([type])").forEach((el) => {
-        total += Number(String(el.defaultValue || "").replace(/\D/g, "")) || 0;
-      });
+      const cells = Array.from(tr.cells || []);
+      if (tr.closest(floodOwnUi) || cells.length < 2 || !codes.includes((cells[0].textContent || "").trim().toUpperCase())) return;
+      table = table || tr.closest("table");
+      cells.slice(1).forEach((c) => { total += Number((c.textContent || "").replace(/\D/g, "")) || 0; });
     });
-    if (!total) return;
-    try {
-      localStorage.setItem(FLOOD_ANTS_KEY, String(total));
-      localStorage.setItem(FLOOD_ANTS_AT_KEY, String(Date.now()));
-    } catch (e) {}
+    return { total, table };
   }
-  setTimeout(() => { try { saveFloodArmy(); } catch (e) {} }, 1500);
 
-  function paintFloodPlan(tables, me) {
-    const now = Date.now(), rows = [];
-    for (const tbl of tables) {
-      const cols = memberTableCols(tbl);
-      Array.from(tbl.rows || []).slice(1).forEach((row) => {
-        const p = row.cells && row.cells[cols.pseudo], t = row.cells && row.cells[cols.terrain];
-        const name = p ? (p.innerText || "").replace(/\s+/g, " ").trim() : "";
-        if (t && isCleanPlayerName(name)) rows.push({ name, cell: t });
-      });
+  function renderFloodBox() {
+    if (!IS_ARMEE || !document.body) return;
+    const { total, table } = scanGarrison();
+    if (!table) return;
+    let box = document.getElementById("fmz-fl-box");
+    if (!box) {
+      box = document.createElement("div");
+      box.id = "fmz-fl-box";
+      box.style.cssText = "margin:10px 4px;padding:10px 12px;border:1px solid rgba(96,165,250,.3);border-radius:12px;background:#0b1220;color:#e2e8f0;font-size:13px;line-height:1.5;text-align:left";
+      const anchor = table.parentElement || table;
+      anchor.parentNode.insertBefore(box, anchor);
     }
-    let bar = document.getElementById("fmz-fl-bar");
-    if (!bar) {
-      bar = document.createElement("div");
-      bar.id = "fmz-fl-bar";
-      bar.style.cssText = "margin:6px 0 8px;padding:6px 10px;border-radius:8px;background:#0f172a;color:#e2e8f0;font-size:13px;line-height:1.6";
-      bar.innerHTML = 'Mes fourmis disponibles : <input type="text" inputmode="numeric" placeholder="illimité" style="width:110px"><div style="white-space:pre-line"></div>';
-      const input = bar.querySelector("input");
-      try { input.value = localStorage.getItem(FLOOD_ANTS_KEY) || ""; } catch (e) {}
-      input.addEventListener("change", () => {
-        try { localStorage.setItem(FLOOD_ANTS_KEY, input.value.replace(/\D/g, "")); localStorage.removeItem(FLOOD_ANTS_AT_KEY); } catch (e) {}
-        mbLastCalc = 0;
-        applyMemberBubbles();
-      });
-      tables[0].parentNode.insertBefore(bar, tables[0]);
-    }
-    const ants = Number(bar.querySelector("input").value.replace(/\D/g, "")) || 0;
-    const res = planFloods(rows.map((r) => r.name), me, now, ants);
-    let text = res.total ? `Floods à lancer maintenant, dans l'ordre : +${formatNumber(res.total)} cm²` : "Aucun flood à lancer maintenant.";
-    if (res.bonus) text += `\nBonus si tu repasses à ${new Date(res.bonus.launchAt).toLocaleTimeString("fr-FR")} : ${res.bonus.name} (+${formatNumber(res.bonus.take)})`;
-    let readAt = 0;
-    try { readAt = Number(localStorage.getItem(FLOOD_ANTS_AT_KEY)) || 0; } catch (e) {}
-    text += readAt ? `\nArmée relevée le ${new Date(readAt).toLocaleString("fr-FR")}`
-      : (ants ? "\nArmée saisie à la main" : "\nOuvre une page d'attaque pour relever ton armée.");
-    const out = bar.lastElementChild;
-    if (out.textContent !== text) out.textContent = text;
-    rows.forEach(({ name, cell }) => {
-      const f = res.plan.get(normalizePseudo(name));
-      cell.classList.toggle("fmz-mb-flood", !!f);
-      if (f) cell.setAttribute("data-fmz-flood", f.map((x) => `Flood ${x.n} : ${formatNumber(x.take)}`).join("\n"));
-      else cell.removeAttribute("data-fmz-flood");
+    const names = floodRead(localStorage, FLOOD_NAMES_KEY, Object.keys(readRankMap()));
+    const now = Date.now(), res = total ? planFloods(names, getDevUser(), now, total) : null;
+    const rows = [];
+    if (res) res.plan.forEach((floods, key) => {
+      const name = names.find((n) => normalizePseudo(n) === key) || key;
+      floods.forEach((f) => rows.push({ ...f, name }));
     });
+    rows.sort((a, b) => a.n - b.n);
+    let html = `<b>🌊 Floods conseillés</b> · armée : ${formatNumber(total)}`;
+    if (!names.length) html += "<div>Ouvre d'abord la page Membres pour lire les rangs.</div>";
+    else if (!rows.length) html += "<div>Aucun flood à lancer maintenant.</div>";
+    else html += `<div>À lancer dans l'ordre : +${formatNumber(res.total)} cm²</div>` + rows.map((f) =>
+      `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-top:1px solid rgba(148,163,184,.15)"><span><b>Flood ${f.n}</b> · ${esc(f.name)}<br>${formatNumber(f.take)} fourmis</span><button type="button" data-flood-target="${esc(f.name)}" data-flood-ants="${f.take}" style="padding:7px 12px;border:0;border-radius:8px;background:#047857;color:#fff;font-weight:700">Attaquer</button></div>`).join("");
+    if (res && res.bonus) html += `<div style="color:#93c5fd">Bonus à ${new Date(res.bonus.launchAt).toLocaleTimeString("fr-FR")} : ${esc(res.bonus.name)} (+${formatNumber(res.bonus.take)})</div>`;
+    if (box.dataset.html !== html) { box.dataset.html = html; box.innerHTML = html; }
   }
+
+  document.addEventListener("click", (e) => {
+    const btn = e.target && e.target.closest && e.target.closest("[data-flood-target]");
+    if (!btn) return;
+    e.preventDefault();
+    const target = btn.getAttribute("data-flood-target");
+    floodWrite(sessionStorage, FLOOD_JOB_KEY, { target, ants: Number(btn.getAttribute("data-flood-ants")), at: Date.now() });
+    const id = floodRead(localStorage, FLOOD_IDS_KEY, {})[normalizePseudo(target)];
+    window.location.href = id ? `/ennemie.php?Attaquer=${id}&lieu=1` : `/Membre.php?Pseudo=${encodeURIComponent(target)}`;
+  }, true);
+
+  // Mémorise les noms des membres et leur numéro d'attaque dès qu'un lien est visible
+  function learnFloodTargets() {
+    const ids = floodRead(localStorage, FLOOD_IDS_KEY, {});
+    const idOf = (a) => (String(a && a.getAttribute("href")).match(/attaquer=(\d+)/i) || [])[1];
+    if (isMembersPageView() && isOwnMembersUrl()) {
+      const names = [];
+      document.querySelectorAll("table").forEach((tbl) => {
+        const cols = !tbl.closest(floodOwnUi) && memberTableCols(tbl);
+        if (!cols) return;
+        Array.from(tbl.rows).slice(1).forEach((row) => {
+          const cell = row.cells[cols.pseudo], name = cell ? (cell.innerText || "").replace(/\s+/g, " ").trim() : "";
+          if (!isCleanPlayerName(name)) return;
+          names.push(name);
+          const id = idOf(row.querySelector('a[href*="ttaquer="]'));
+          if (id) ids[normalizePseudo(name)] = id;
+        });
+      });
+      if (names.length) floodWrite(localStorage, FLOOD_NAMES_KEY, names);
+    }
+    const job = floodRead(sessionStorage, FLOOD_JOB_KEY, null);
+    if (job && /membre\.php/i.test(window.location.pathname) && Date.now() - job.at < 60000) {
+      const link = Array.from(document.querySelectorAll('a[href*="ennemie.php"]'))
+        .find((a) => !a.closest(floodOwnUi) && idOf(a) && /terrain/i.test(a.textContent || ""));
+      if (link) { ids[normalizePseudo(job.target)] = idOf(link); floodWrite(localStorage, FLOOD_IDS_KEY, ids); link.click(); return; }
+    }
+    floodWrite(localStorage, FLOOD_IDS_KEY, ids);
+  }
+
+  // Page d'attaque : répartit la quantité du flood dans les champs, des plus petites unités aux plus grosses
+  function fillFloodAttack() {
+    const job = floodRead(sessionStorage, FLOOD_JOB_KEY, null);
+    if (!IS_ENNEMIE || !job || Date.now() - job.at > 180000) return;
+    const title = (document.body.innerText.match(/vous allez attaquer\s+(.+?)\s*!/i) || [])[1];
+    if (!title || normalizePseudo(title) !== normalizePseudo(job.target)) return;
+    const inputs = [];
+    document.querySelectorAll("tr").forEach((tr) => {
+      const first = tr.querySelector("td, th");
+      const input = tr.querySelector("input[type='text'], input[type='number'], input:not([type])");
+      if (first && input && !tr.closest(floodOwnUi) && ATTACK_UNIT_LABELS.includes(foldName(first.textContent))) inputs.push(input);
+    });
+    if (!inputs.length) return;
+    let left = job.ants;
+    inputs.forEach((input) => {
+      const q = Math.min(left, Number(String(input.defaultValue).replace(/\D/g, "")) || 0);
+      input.value = q;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      left -= q;
+    });
+    try { sessionStorage.removeItem(FLOOD_JOB_KEY); } catch (e) {}
+    showImportedToast(`Flood pré-rempli : ${formatNumber(job.ants - left)} fourmis sur ${job.target}. Vérifie puis attaque.`);
+  }
+
+  const floodTick = (f) => { try { f(); } catch (e) { console.warn("[fmz] floods", e); } };
+  setTimeout(() => [learnFloodTargets, fillFloodAttack, renderFloodBox].forEach(floodTick), 1500);
+  setInterval(() => floodTick(renderFloodBox), 5000);
 
   // ===== Page Membres : bulle bleue (attaque possible) ou rouge (attaque échouée) devant chaque pseudo + légende =====
   const MB_STYLE_ID = "fmz-mb-style";
@@ -5750,7 +5798,6 @@
         #fmz-mb-legend{display:flex;flex-direction:column;gap:4px;margin:6px 0 8px;padding:6px 10px;font-size:13px;line-height:1.4;background:rgba(0,0,0,.07);border-radius:8px}
         #fmz-mb-legend div{display:flex;align-items:center;gap:8px}
         #fmz-mb-legend .fmz-mb-dot{flex:none;margin:0}
-        td.fmz-mb-flood::before{content:attr(data-fmz-flood);display:block;white-space:pre;margin-bottom:3px;padding:2px 5px;border-radius:6px;background:#0f172a;color:#93c5fd;font-size:11px;font-weight:700;line-height:1.35;text-align:center}
         td.fmz-mb-online::after{content:"● en ligne";display:block;font-size:11px;font-weight:700;color:#15803d;white-space:nowrap}
       `;
       document.head.appendChild(st);
@@ -5807,7 +5854,6 @@
         dot.title = title;
       }
     }
-    try { paintFloodPlan(tables, me); } catch (e) { console.warn("[fmz] floods conseillés", e); }
   }
 
   // « En ligne » sous le pseudo : ajouté en CSS (::after) pour ne pas modifier le texte lu par le script
