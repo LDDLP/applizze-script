@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Le Dôme De La Paix - Fourmizzz S5 (Ressources, Armee, Commerce & Alliance)
 // @namespace    https://s5.fourmizzz.fr/
-// @version      1.22.0
+// @version      1.24.1
 // @updateURL    https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @downloadURL  https://raw.githubusercontent.com/LDDLP/applizze-script/main/fourmizzz.user.js
 // @description  Outils d'alliance centralisés sur S5 : chasses en tête du Dôme avec TDC + chassé, attaques compactes avec filtres et tri, TDC attaquant/cible en rouge/vert, règle 50%-300% / 20% max, ordres de convois (partage des ressources), fiche joueur dédiée, import auto construction/laboratoire et animations UI fluides.
@@ -29,7 +29,7 @@
         return String(GM_info.script.version);
       }
     } catch (e) {}
-    return "1.22.0";
+    return "1.24.1";
   })();
 
   const PATH = window.location.pathname.toLowerCase();
@@ -5570,7 +5570,7 @@
       if (terrain === -1 && (h.includes("terrain") || h.includes("tdc") || h.includes("cm²") || h.includes("cm2") || h.includes("superficie"))) terrain = idx;
     });
     if (pseudo === -1 || terrain === -1 || rank === -1) return null;
-    return { pseudo, rank };
+    return { pseudo, rank, terrain };
   }
 
   function renderRankLegend(counts, total, anchorTable) {
@@ -5597,6 +5597,143 @@
       `<span style="margin-left:auto;color:#333">${total} membres</span>`;
   }
 
+  // ===== Page Membres : floods conseillés =====
+  // Tout se lance maintenant : cibles prises par trajet croissant (chaque flood arrive après le précédent),
+  // et on cherche le nombre de floods par cible qui rapporte le plus de TDC.
+  function planFloods(names, me, now, ants) {
+    const meKey = normalizePseudo(me), ranks = readRankMap(), va = getPlayerAttackSpeed(me);
+    const height = (name) => {
+      const r = ranks[normalizePseudo(name)];
+      const m = String((r && r.tag) || "").toUpperCase().match(/^(C|P|G)(\d*)/);
+      return !m ? null : m[1] === "C" ? 0 : (m[1] === "P" ? 100 : 200) - Number(m[2] || 0);
+    };
+    const res = { plan: new Map(), total: 0, bonus: null };
+    const mine = height(me), base = Number(getPlayerTdc(me)) || 0;
+    if (mine == null || !base) return res;
+    const running = getAllAllianceAttacks(now).filter((a) => normalizePseudo(a.attacker) === meKey && Number(a.arrivalAt) > now);
+    const lastArrival = running.reduce((t, a) => Math.max(t, Number(a.arrivalAt)), 0);
+    const at = (arrival, extra) => simulateTimeline(now, [], arrival, extra).finalTdc;
+    const all = names.map((name) => {
+      const h = height(name), travel = h != null && h < mine ? estimateAttackTravelSeconds(me, name, va) : null;
+      return travel && { name, key: normalizePseudo(name), ms: travel.seconds * 1000 };
+    }).filter(Boolean).sort((a, b) => a.ms - b.ms);
+    all.forEach((t) => {
+      const sim = at(now + t.ms);
+      t.tdc = Number(sim.get(t.key) ?? getPlayerTdc(t.name)) || 0;
+      t.mine = Number(sim.get(meKey) ?? base);
+    });
+    let states = [{ gain: 0, left: ants > 0 ? ants : Infinity, hits: [] }];
+    for (const t of all.filter((x) => x.tdc > 0 && now + x.ms > lastArrival)) {
+      const best = new Map();
+      const keep = (st) => {
+        const k = Math.floor(st.gain / Math.max(1, base * 0.01)), old = best.get(k);
+        if (!old || st.gain > old.gain || (st.gain === old.gain && st.hits.length < old.hits.length)) best.set(k, st);
+      };
+      for (const st of states) {
+        keep(st);
+        let cur = st, tdc = t.tdc;
+        for (let i = 0; i < 10 && cur.left > 0; i++) {
+          const a = t.mine + cur.gain, take = Math.min(Math.floor(tdc * 0.2), cur.left);
+          if (take <= 0 || tdc < a * 0.5 || tdc > a * 3) break;
+          cur = { gain: cur.gain + take, left: cur.left - take, hits: [...cur.hits, { t, take }] };
+          tdc -= take;
+          keep(cur);
+        }
+      }
+      states = [...best.values()];
+    }
+    // On écarte les plans qui feraient échouer une attaque déjà en route
+    const failing = (extra) => new Set([...simulateTimeline(now, [], Infinity, extra).attacks].filter(([, e]) => e.willFail).map(([k]) => k));
+    const before = failing([]);
+    const toAttack = (h, i) => ({ id: "fmz-plan-" + i, attacker: me, target: h.t.name, ants: h.take, arrivalAt: now + h.t.ms + i * 1000 });
+    const chosen = states.sort((a, b) => b.gain - a.gain).slice(0, 100)
+      .find((st) => [...failing(st.hits.map(toAttack))].every((k) => before.has(k) || k.startsWith("fmz-plan-")));
+    if (!chosen) return res;
+    const planned = chosen.hits.map(toAttack);
+    chosen.hits.forEach((h, i) => {
+      if (!res.plan.has(h.t.key)) res.plan.set(h.t.key, []);
+      res.plan.get(h.t.key).push({ n: running.length + i + 1, take: h.take });
+    });
+    res.total = chosen.gain;
+    // Bonus : une cible trop proche pour maintenant, à lancer plus tard
+    const end = planned.reduce((m, a) => Math.max(m, a.arrivalAt), lastArrival);
+    for (const t of all) {
+      const launchAt = end + 1000 - t.ms;
+      if (launchAt <= now + 60000) continue;
+      const sim = at(end + 1000, planned), tdc = sim.get(t.key) ?? t.tdc, a = sim.get(meKey) ?? base;
+      const take = Math.floor(tdc * 0.2);
+      if (take > 0 && tdc >= a * 0.5 && tdc <= a * 3 && (!res.bonus || take > res.bonus.take)) res.bonus = { name: t.name, take, launchAt };
+    }
+    return res;
+  }
+
+  const FLOOD_ANTS_KEY = "fmz_flood_ants";
+  const FLOOD_ANTS_AT_KEY = "fmz_flood_ants_at";
+
+  // Page d'attaque : le formulaire est pré-rempli avec l'armée disponible, on la mémorise.
+  // On lit la valeur d'origine (defaultValue), pas ce qui a été modifié à la main.
+  function saveFloodArmy() {
+    if (!IS_ENNEMIE) return;
+    let total = 0;
+    document.querySelectorAll("tr").forEach((tr) => {
+      if (tr.closest(".fmz-inline, #fmz-gb-root, #fmz-gb-left-dock")) return;
+      const first = tr.querySelector("td, th");
+      if (!first || !ATTACK_UNIT_LABELS.includes(foldName(first.textContent))) return;
+      tr.querySelectorAll("input[type='text'], input[type='number'], input:not([type])").forEach((el) => {
+        total += Number(String(el.defaultValue || "").replace(/\D/g, "")) || 0;
+      });
+    });
+    if (!total) return;
+    try {
+      localStorage.setItem(FLOOD_ANTS_KEY, String(total));
+      localStorage.setItem(FLOOD_ANTS_AT_KEY, String(Date.now()));
+    } catch (e) {}
+  }
+  setTimeout(() => { try { saveFloodArmy(); } catch (e) {} }, 1500);
+
+  function paintFloodPlan(tables, me) {
+    const now = Date.now(), rows = [];
+    for (const tbl of tables) {
+      const cols = memberTableCols(tbl);
+      Array.from(tbl.rows || []).slice(1).forEach((row) => {
+        const p = row.cells && row.cells[cols.pseudo], t = row.cells && row.cells[cols.terrain];
+        const name = p ? (p.innerText || "").replace(/\s+/g, " ").trim() : "";
+        if (t && isCleanPlayerName(name)) rows.push({ name, cell: t });
+      });
+    }
+    let bar = document.getElementById("fmz-fl-bar");
+    if (!bar) {
+      bar = document.createElement("div");
+      bar.id = "fmz-fl-bar";
+      bar.style.cssText = "margin:6px 0 8px;padding:6px 10px;border-radius:8px;background:#0f172a;color:#e2e8f0;font-size:13px;line-height:1.6";
+      bar.innerHTML = 'Mes fourmis disponibles : <input type="text" inputmode="numeric" placeholder="illimité" style="width:110px"><div style="white-space:pre-line"></div>';
+      const input = bar.querySelector("input");
+      try { input.value = localStorage.getItem(FLOOD_ANTS_KEY) || ""; } catch (e) {}
+      input.addEventListener("change", () => {
+        try { localStorage.setItem(FLOOD_ANTS_KEY, input.value.replace(/\D/g, "")); localStorage.removeItem(FLOOD_ANTS_AT_KEY); } catch (e) {}
+        mbLastCalc = 0;
+        applyMemberBubbles();
+      });
+      tables[0].parentNode.insertBefore(bar, tables[0]);
+    }
+    const ants = Number(bar.querySelector("input").value.replace(/\D/g, "")) || 0;
+    const res = planFloods(rows.map((r) => r.name), me, now, ants);
+    let text = res.total ? `Floods à lancer maintenant, dans l'ordre : +${formatNumber(res.total)} cm²` : "Aucun flood à lancer maintenant.";
+    if (res.bonus) text += `\nBonus si tu repasses à ${new Date(res.bonus.launchAt).toLocaleTimeString("fr-FR")} : ${res.bonus.name} (+${formatNumber(res.bonus.take)})`;
+    let readAt = 0;
+    try { readAt = Number(localStorage.getItem(FLOOD_ANTS_AT_KEY)) || 0; } catch (e) {}
+    text += readAt ? `\nArmée relevée le ${new Date(readAt).toLocaleString("fr-FR")}`
+      : (ants ? "\nArmée saisie à la main" : "\nOuvre une page d'attaque pour relever ton armée.");
+    const out = bar.lastElementChild;
+    if (out.textContent !== text) out.textContent = text;
+    rows.forEach(({ name, cell }) => {
+      const f = res.plan.get(normalizePseudo(name));
+      cell.classList.toggle("fmz-mb-flood", !!f);
+      if (f) cell.setAttribute("data-fmz-flood", f.map((x) => `Flood ${x.n} : ${formatNumber(x.take)}`).join("\n"));
+      else cell.removeAttribute("data-fmz-flood");
+    });
+  }
+
   // ===== Page Membres : bulle bleue (attaque possible) ou rouge (attaque échouée) devant chaque pseudo + légende =====
   const MB_STYLE_ID = "fmz-mb-style";
   let mbLastCalc = 0;
@@ -5613,6 +5750,7 @@
         #fmz-mb-legend{display:flex;flex-direction:column;gap:4px;margin:6px 0 8px;padding:6px 10px;font-size:13px;line-height:1.4;background:rgba(0,0,0,.07);border-radius:8px}
         #fmz-mb-legend div{display:flex;align-items:center;gap:8px}
         #fmz-mb-legend .fmz-mb-dot{flex:none;margin:0}
+        td.fmz-mb-flood::before{content:attr(data-fmz-flood);display:block;white-space:pre;margin-bottom:3px;padding:2px 5px;border-radius:6px;background:#0f172a;color:#93c5fd;font-size:11px;font-weight:700;line-height:1.35;text-align:center}
         td.fmz-mb-online::after{content:"● en ligne";display:block;font-size:11px;font-weight:700;color:#15803d;white-space:nowrap}
       `;
       document.head.appendChild(st);
@@ -5669,6 +5807,7 @@
         dot.title = title;
       }
     }
+    try { paintFloodPlan(tables, me); } catch (e) { console.warn("[fmz] floods conseillés", e); }
   }
 
   // « En ligne » sous le pseudo : ajouté en CSS (::after) pour ne pas modifier le texte lu par le script
